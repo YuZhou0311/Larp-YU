@@ -833,6 +833,16 @@ impl Drop for State {
     }
 }
 
+fn retained_vec_bytes<T>(values: &Vec<T>) -> usize {
+    values.capacity().saturating_mul(std::mem::size_of::<T>())
+}
+
+fn retained_map_bytes<K, V>(values: &crate::host::FastMap<K, V>) -> usize {
+    values
+        .capacity()
+        .saturating_mul(std::mem::size_of::<(K, V)>())
+}
+
 impl State {
     /// The list's submission has run (submissions are waited for): the
     /// dynamic slots its lists and root views took, and what those slots
@@ -1074,6 +1084,18 @@ impl Built {
         reuse_built_vec(&mut self.before);
         reuse_built_vec(&mut self.before_bytes);
         reuse_built_vec(&mut self.found);
+    }
+
+    fn retained_bytes(&self) -> usize {
+        retained_vec_bytes(&self.entries)
+            + retained_vec_bytes(&self.owing)
+            + retained_vec_bytes(&self.at)
+            + retained_vec_bytes(&self.words)
+            + retained_vec_bytes(&self.bytes)
+            + retained_vec_bytes(&self.records)
+            + retained_vec_bytes(&self.before)
+            + retained_vec_bytes(&self.before_bytes)
+            + retained_vec_bytes(&self.found)
     }
 }
 
@@ -2413,6 +2435,66 @@ impl State {
         input_copies.reuse();
         *kept_pipelines_list = 0;
         kept_pipelines.reuse();
+    }
+
+    /// Estimated retained allocation bytes after `clear`, including nested
+    /// descriptor-table scratch. This is used only when recycling a state.
+    pub(crate) fn retained_bytes(&self) -> usize {
+        let mut bytes = std::mem::size_of::<Self>()
+            + retained_vec_bytes(&self.graphics)
+            + retained_vec_bytes(&self.compute)
+            + retained_vec_bytes(&self.targets)
+            + retained_vec_bytes(&self.target_handles)
+            + retained_vec_bytes(&self.target_views)
+            + retained_vec_bytes(&self.viewports)
+            + retained_vec_bytes(&self.scissors)
+            + retained_vec_bytes(&self.dynamic)
+            + retained_vec_bytes(&self.held)
+            + retained_vec_bytes(&self.sent.had[0])
+            + retained_vec_bytes(&self.sent.had[1])
+            + retained_map_bytes(&self.root_uav_slots)
+            + retained_vec_bytes(&self.table_slots[0])
+            + retained_vec_bytes(&self.table_slots[1])
+            + retained_map_bytes(&self.persistent)
+            + retained_vec_bytes(&self.built_pool)
+            + retained_vec_bytes(&self.singles.1)
+            + retained_map_bytes(&self.list_views)
+            + retained_vec_bytes(&self.upload_blocks)
+            + retained_vec_bytes(&self.scratch.values)
+            + retained_vec_bytes(&self.scratch.made)
+            + retained_vec_bytes(&self.scratch.addresses)
+            + retained_vec_bytes(&self.scratch.constants)
+            + retained_vec_bytes(&self.scratch.rtvs)
+            + retained_vec_bytes(&self.scratch.words)
+            + retained_vec_bytes(&self.scratch.starts)
+            + retained_vec_bytes(&self.scratch.selected)
+            + retained_vec_bytes(&self.memo.slots)
+            + retained_vec_bytes(&self.input_copies);
+        for bits in [
+            &self.seen.named,
+            &self.seen.read,
+            &self.seen.write,
+            &self.seen.texture,
+            &self.seen.owned_read,
+            &self.seen.owned_write,
+            &self.seen.object_read,
+        ] {
+            bytes += retained_vec_bytes(&bits.words) + retained_vec_bytes(&bits.set);
+        }
+        for slot in self.table_slots.iter().flatten() {
+            bytes += std::mem::size_of::<Built>() + slot.built.retained_bytes();
+        }
+        for built in &self.built_pool {
+            bytes += std::mem::size_of::<Built>() + built.retained_bytes();
+        }
+        if let Some(built) = &self.lent {
+            bytes += std::mem::size_of::<Built>() + built.retained_bytes();
+        }
+        #[cfg(feature = "diagnostics")]
+        {
+            bytes += retained_vec_bytes(&self.views.bound) + retained_vec_bytes(&self.views.keys);
+        }
+        bytes
     }
 
     /// The list handed `[at, at + len)` out to the title (`list.rs`,
@@ -7957,5 +8039,34 @@ mod hud_scissors_reuse_tests {
         map_hud_scissors_into(&mut output, &[], viewport);
         assert!(output.is_empty());
         assert_eq!(output.capacity(), capacity);
+    }
+}
+
+#[cfg(test)]
+mod retained_capacity_tests {
+    use super::*;
+
+    #[test]
+    fn retained_bytes_counts_state_and_nested_container_capacities() {
+        let mut state = State::default();
+        state.scratch.values.reserve_exact(128);
+        state.seen.named.words.reserve_exact(64);
+        state.root_uav_slots.reserve(8);
+
+        let mut built = Built::default();
+        built.entries.reserve_exact(128);
+        let nested_bytes = std::mem::size_of::<Built>() + built.retained_bytes();
+        state.table_slots[0].push(SlotTable {
+            built: Box::new(built),
+            ..Default::default()
+        });
+
+        let expected = std::mem::size_of::<State>()
+            + retained_vec_bytes(&state.scratch.values)
+            + retained_vec_bytes(&state.seen.named.words)
+            + retained_map_bytes(&state.root_uav_slots)
+            + retained_vec_bytes(&state.table_slots[0])
+            + nested_bytes;
+        assert!(state.retained_bytes() >= expected);
     }
 }

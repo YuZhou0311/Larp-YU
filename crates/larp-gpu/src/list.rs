@@ -288,14 +288,62 @@ static IDLE: std::sync::Mutex<(Vec<Idle>, u64)> = std::sync::Mutex::new((Vec::ne
 const IDLE_MOST: (usize, u64) = (1024, 256 << 20);
 
 /// Draw states of lists that have run, cleared (`State::clear`), for the
-/// title's lists whose state goes with their submission ([`detach`]): a
-/// state taken new there grew its vectors and maps again in every
-/// recording. At most [`IDLE_MOST`]'s count of them.
-static SPARE_STATES: std::sync::Mutex<Vec<crate::draw::State>> = std::sync::Mutex::new(Vec::new());
+/// title's lists whose state goes with their submission ([`detach`]). The
+/// pool is bounded by both state count and estimated retained allocation bytes.
+// Keep ordinary list state warm without letting outlier lists pin a large heap.
+const SPARE_STATE_BYTES_MOST: usize = 1 << 20;
+const SPARE_STATES_BYTES_MOST: usize = 64 << 20;
+
+#[derive(Default)]
+struct SpareStates {
+    states: Vec<(crate::draw::State, usize)>,
+    bytes: usize,
+}
+
+impl SpareStates {
+    fn take(&mut self) -> Option<crate::draw::State> {
+        let (state, bytes) = self.states.pop()?;
+        self.bytes -= bytes;
+        Some(state)
+    }
+
+    fn keep(&mut self, state: crate::draw::State, bytes: usize) -> Result<(), crate::draw::State> {
+        if bytes > SPARE_STATE_BYTES_MOST
+            || self.states.len() >= IDLE_MOST.0
+            || self.bytes.saturating_add(bytes) > SPARE_STATES_BYTES_MOST
+        {
+            return Err(state);
+        }
+        self.bytes += bytes;
+        self.states.push((state, bytes));
+        Ok(())
+    }
+}
+
+static SPARE_STATES: std::sync::Mutex<SpareStates> = std::sync::Mutex::new(SpareStates {
+    states: Vec::new(),
+    bytes: 0,
+});
 
 /// A cleared draw state ([`SPARE_STATES`]), or a new one.
 fn spare_state() -> crate::draw::State {
-    SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner()).pop().unwrap_or_default()
+    SPARE_STATES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+        .unwrap_or_default()
+}
+
+/// Keep only a reasonably sized state. Drop rejected allocations after the
+/// pool mutex is released, so allocator work does not extend its critical section.
+fn keep_spare_state(state: crate::draw::State) {
+    let bytes = state.retained_bytes();
+    let rejected = SPARE_STATES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .keep(state, bytes)
+        .err();
+    drop(rejected);
 }
 
 /// A host list that has run and was given back ([`IDLE`]), if one is kept.
@@ -369,13 +417,8 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
             projected += 1;
         }
         if !states.is_empty() {
-            let mut spare = SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner());
             for state in states {
-                if spare.len() < IDLE_MOST.0 {
-                    spare.push(state);
-                } else {
-                    break;
-                }
+                keep_spare_state(state);
             }
         }
         if !to_idle.is_empty() {
@@ -397,10 +440,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         // (the state cleared as dropping it did, and kept for another).
         if let Some(mut state) = _state {
             state.clear();
-            let mut spare = SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner());
-            if spare.len() < IDLE_MOST.0 {
-                spare.push(state);
-            }
+            keep_spare_state(state);
         }
         drop(_uploads);
         if !ran.contains(&i) {
@@ -3388,5 +3428,43 @@ mod shading_rate_tests {
         assert_eq!(newer[126], state::shading_rate as *const ());
         assert_eq!(newer[127], state::shading_rate_image as *const ());
         assert_eq!(newer[129], state::dispatch_mesh as *const ());
+    }
+}
+
+#[cfg(test)]
+mod spare_state_pool_tests {
+    use super::*;
+
+    #[test]
+    fn spare_state_pool_enforces_per_state_and_total_byte_budgets() {
+        let mut pool = SpareStates::default();
+        assert!(
+            pool.keep(crate::draw::State::default(), SPARE_STATE_BYTES_MOST + 1)
+                .is_err()
+        );
+
+        for _ in 0..(SPARE_STATES_BYTES_MOST / SPARE_STATE_BYTES_MOST) {
+            assert!(
+                pool.keep(crate::draw::State::default(), SPARE_STATE_BYTES_MOST)
+                    .is_ok()
+            );
+        }
+        assert_eq!(pool.bytes, SPARE_STATES_BYTES_MOST);
+        assert!(pool.keep(crate::draw::State::default(), 1).is_err());
+
+        let state = pool.take().expect("a pooled state");
+        assert_eq!(pool.bytes, SPARE_STATES_BYTES_MOST - SPARE_STATE_BYTES_MOST);
+        assert!(pool.keep(state, SPARE_STATE_BYTES_MOST).is_ok());
+        assert_eq!(pool.bytes, SPARE_STATES_BYTES_MOST);
+    }
+
+    #[test]
+    fn spare_state_pool_still_enforces_the_state_count_limit() {
+        let mut pool = SpareStates::default();
+        for _ in 0..IDLE_MOST.0 {
+            assert!(pool.keep(crate::draw::State::default(), 0).is_ok());
+        }
+        assert_eq!(pool.states.len(), IDLE_MOST.0);
+        assert!(pool.keep(crate::draw::State::default(), 0).is_err());
     }
 }
