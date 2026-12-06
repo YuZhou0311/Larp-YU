@@ -2536,6 +2536,56 @@ const HELD_LATELY: usize = 8;
 
 /// A host command list, recorded from allocators of the threads that open
 /// it (`crate::allocators`).
+/// Fast thread-local direct-mapped cache of `(list_id, refresh_epoch, shadow, address, len_flag)`
+/// entries already inserted into `HostList`'s `deferred.refreshed`. Because `list_id` is unique
+/// per list lifetime and `refresh_epoch` increments on every `deferred.refreshed.clear()`, a hit
+/// is guaranteed to still be present in `deferred.refreshed` with zero lock acquisition.
+const REFRESH_CACHE_SIZE: usize = 64;
+
+#[derive(Clone, Copy, Default)]
+struct RefreshCacheEntry {
+    list_id: u64,
+    epoch: u64,
+    shadow: usize,
+    address: usize,
+    len_flag: usize,
+}
+
+thread_local! {
+    static REFRESH_CACHE: std::cell::RefCell<[RefreshCacheEntry; REFRESH_CACHE_SIZE]> =
+        const { std::cell::RefCell::new([RefreshCacheEntry { list_id: 0, epoch: 0, shadow: 0, address: 0, len_flag: 0 }; REFRESH_CACHE_SIZE]) };
+}
+
+#[inline(always)]
+fn refresh_cache_idx(shadow: usize, address: usize, len_flag: usize) -> usize {
+    let h = (shadow >> 6)
+        .wrapping_mul(0x9E37_79B9_7F4A_7C15usize)
+        ^ (address >> 4).wrapping_mul(0xBF58_476D_1CE4_E5B9usize)
+        ^ len_flag;
+    (h ^ (h >> 32)) & (REFRESH_CACHE_SIZE - 1)
+}
+
+#[inline(always)]
+fn refresh_cache_hit(list_id: u64, epoch: u64, shadow: usize, address: usize, len_flag: usize) -> bool {
+    let idx = refresh_cache_idx(shadow, address, len_flag);
+    REFRESH_CACHE.with(|c| {
+        let e = c.borrow()[idx];
+        e.list_id == list_id
+            && e.epoch == epoch
+            && e.shadow == shadow
+            && e.address == address
+            && e.len_flag == len_flag
+    })
+}
+
+#[inline(always)]
+fn refresh_cache_put(list_id: u64, epoch: u64, shadow: usize, address: usize, len_flag: usize) {
+    let idx = refresh_cache_idx(shadow, address, len_flag);
+    REFRESH_CACHE.with(|c| {
+        c.borrow_mut()[idx] = RefreshCacheEntry { list_id, epoch, shadow, address, len_flag };
+    });
+}
+
 pub(crate) struct HostList {
     pub(crate) list: ID3D12GraphicsCommandList,
     /// The same list as `ID3D12GraphicsCommandList7`, for its `Barrier`
@@ -11586,7 +11636,7 @@ impl HostList {
             .copies
             .push(Step::Copy(dst as usize, src as usize, len, from));
         deferred.refreshed.clear();
-        self.refresh_epoch.fetch_add(1, Ordering::Relaxed);
+        self.refresh_epoch.fetch_add(1, Ordering::Release);
     }
 
     /// `len` bytes of the host copy `shadow` from title
@@ -11762,13 +11812,20 @@ impl HostList {
         len: usize,
         ask: Ask,
     ) {
+        let ptr = std::sync::Arc::as_ptr(shadow) as usize;
+        let (list_id, epoch) = self.refresh_key();
+        if refresh_cache_hit(list_id, epoch, ptr, address, len) {
+            return;
+        }
         let mut deferred = self.deferred();
-        let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
+        let key = (ptr, address, len);
         if deferred.refreshed.insert(key) {
             deferred
                 .copies
                 .push(Step::Refresh(shadow.clone(), address, len, ask));
         }
+        let cur_epoch = self.refresh_epoch.load(Ordering::Acquire);
+        refresh_cache_put(list_id, cur_epoch, ptr, address, len);
     }
 
     /// Brings exactly `[address, address + len)` of a buffer's host copy up
@@ -11782,12 +11839,20 @@ impl HostList {
         len: usize,
         ask: Ask,
     ) {
+        let ptr = std::sync::Arc::as_ptr(shadow) as usize;
+        let tagged = len | (1usize << 63);
+        let (list_id, epoch) = self.refresh_key();
+        if refresh_cache_hit(list_id, epoch, ptr, address, tagged) {
+            return;
+        }
         let mut deferred = self.deferred();
         // Apart from a plain refresh of the same range.
-        let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len | 1 << 63);
+        let key = (ptr, address, tagged);
         if deferred.refreshed.insert(key) {
             deferred.copies.push(Step::Exact(shadow.clone(), address, len, ask));
         }
+        let cur_epoch = self.refresh_epoch.load(Ordering::Acquire);
+        refresh_cache_put(list_id, cur_epoch, ptr, address, tagged);
     }
 
     /// Shaders of the list write `[address, address + len)` of a buffer's
@@ -12199,7 +12264,7 @@ impl HostList {
     /// `refreshed` was emptied since. While the key is the same, a refresh
     /// the list asked for is in `refreshed`.
     pub(crate) fn refresh_key(&self) -> (u64, u64) {
-        (self.id(), self.refresh_epoch.load(Ordering::Relaxed))
+        (self.id(), self.refresh_epoch.load(Ordering::Acquire))
     }
 
     /// Diagnostics (the repeat check): whether the list asked a refresh of
@@ -12308,7 +12373,7 @@ impl HostList {
         let mut deferred = self.deferred();
         deferred.copies.push(Step::Run(Box::new(work)));
         deferred.refreshed.clear();
-        self.refresh_epoch.fetch_add(1, Ordering::Relaxed);
+        self.refresh_epoch.fetch_add(1, Ordering::Release);
     }
 
     /// As [`HostList::defer`], for work that writes only host memory.
