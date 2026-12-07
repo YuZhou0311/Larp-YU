@@ -85,7 +85,8 @@ use std::time::{Duration, Instant};
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_FENCE_FLAG_NONE, D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES,
     D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE2D,
-    D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_NONE,
+    D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_NONE,
     D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
     D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET,
     D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATES, ID3D12CommandAllocator, ID3D12Fence,
@@ -1568,7 +1569,11 @@ impl Presenting {
             ..Default::default()
         };
         let kept = texture(&desc, PICTURE_REST)?;
-        let generated = (0..count).map(|_| texture(&desc, PICTURE_REST)).collect::<Option<Vec<_>>>()?;
+        let gen_desc = D3D12_RESOURCE_DESC {
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS | D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+            ..desc
+        };
+        let generated = (0..count).map(|_| texture(&gen_desc, PICTURE_REST)).collect::<Option<Vec<_>>>()?;
         // As the title's, less what only its own use needs: a copy is
         // written by copies and read by the draw.
         let over = over_descs
@@ -1711,6 +1716,7 @@ fn make_ngx(list: &ID3D12GraphicsCommandList, picture: (u32, u32, i32), render: 
 /// What one of NGX's evaluations is told, besides its index.
 struct Evaluation<'a> {
     feature: &'a NgxFeature,
+    backbuffer: &'a ID3D12Resource,
     pictures: &'a Pictures,
     inputs: &'a Inputs,
     view: &'a View,
@@ -1721,6 +1727,18 @@ struct Evaluation<'a> {
     /// The colour without the interface (`crate::hudless`), read as
     /// `DLSSG.HUDLess`; none: the input stays empty.
     hudless: Option<&'a ID3D12Resource>,
+}
+
+/// Whether NGX frame generation generates from the HUD-free picture (`bare`)
+/// and recomposites the untouched HUD on top via [`crate::mvfg::interface`]
+/// (`LARP_FG_HUD_RECOMPOSITE=1`, off by default so NGX uses native `DLSSG.HUDLess`
+/// cleanly without overwriting semi-transparent HUD regions).
+fn hud_recomposite() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LARP_FG_HUD_RECOMPOSITE")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"))
+    })
 }
 
 /// Evaluates NGX's generated frame `index` (from 1) on `list`; the result
@@ -1735,8 +1753,9 @@ fn evaluate(list: &ID3D12GraphicsCommandList, e: &Evaluation, index: u32) -> u32
     let [right, up, forward, at] = view.axes();
     let (width, height) = (inputs.render[0].max(1) as f32, inputs.render[1].max(1) as f32);
     let scale = |v: f32| if v == 0.0 { 1.0 } else { v };
+    let pic_size = [e.pictures.made_for.0, e.pictures.made_for.1];
     let _held = crate::dlss::lock();
-    map.set_resource(c"DLSSG.Backbuffer", e.pictures.kept.as_raw());
+    map.set_resource(c"DLSSG.Backbuffer", e.backbuffer.as_raw());
     map.set_resource(c"DLSSG.MVecs", inputs.copies.vectors.as_raw());
     map.set_resource(c"DLSSG.Depth", inputs.copies.depth.as_raw());
     map.set_resource(
@@ -1789,15 +1808,24 @@ fn evaluate(list: &ID3D12GraphicsCommandList, e: &Evaluation, index: u32) -> u32
     map.set_u32(c"DLSSG.MvecDilated", 0);
     map.set_u32(c"DLSSG.MvecJittered", u32::from(inputs.vectors_jittered));
     map.set_u32(c"DLSSG.MenuDetectionEnabled", 0);
+    map.set_u32(c"DLSSG.UserInterfaceRecompositionEnabled", u32::from(e.hudless.is_some()));
     // The title's textures may be larger than the part a frame uses.
     for (base, size, used) in [
         ([c"DLSSG.MVecsSubrectBaseX", c"DLSSG.MVecsSubrectBaseY"], [c"DLSSG.MVecsSubrectWidth", c"DLSSG.MVecsSubrectHeight"], inputs.vectors_size),
         ([c"DLSSG.DepthSubrectBaseX", c"DLSSG.DepthSubrectBaseY"], [c"DLSSG.DepthSubrectWidth", c"DLSSG.DepthSubrectHeight"], inputs.render),
+        ([c"DLSSG.BackbufferSubrectBaseX", c"DLSSG.BackbufferSubrectBaseY"], [c"DLSSG.BackbufferSubrectWidth", c"DLSSG.BackbufferSubrectHeight"], pic_size),
+        ([c"DLSSG.OutputInterpolatedSubrectBaseX", c"DLSSG.OutputInterpolatedSubrectBaseY"], [c"DLSSG.OutputInterpolatedSubrectWidth", c"DLSSG.OutputInterpolatedSubrectHeight"], pic_size),
     ] {
         map.set_u32(base[0], 0);
         map.set_u32(base[1], 0);
         map.set_u32(size[0], used[0]);
         map.set_u32(size[1], used[1]);
+    }
+    if e.hudless.is_some() {
+        map.set_u32(c"DLSSG.HUDLessSubrectBaseX", 0);
+        map.set_u32(c"DLSSG.HUDLessSubrectBaseY", 0);
+        map.set_u32(c"DLSSG.HUDLessSubrectWidth", pic_size[0]);
+        map.set_u32(c"DLSSG.HUDLessSubrectHeight", pic_size[1]);
     }
     // SAFETY: an open list of ours, a live feature and its map; the
     // matrices the map points to live until the call returns.
@@ -2087,6 +2115,9 @@ pub(crate) fn present(
     // here whether or not this frame is generated: a copy of an earlier
     // frame's composite is never taken for a later one's.
     let hudless = crate::hudless::presented(&shown.texture);
+    // The rectangles the hero composite's scissor left unwritten (a
+    // cinematic's bars), for the frames generated from it.
+    let bars = crate::hudless::take_bars(shown.texture.as_raw() as usize, size);
     let target = wanted();
     if target.1 == 0 && generated_each() == 0 {
         // Off, and nothing of ours is left.
@@ -2162,7 +2193,10 @@ pub(crate) fn present(
     let wanted = Made {
         generator,
         picture,
-        render: inputs.render,
+        render: match generator {
+            Generator::Mvfg => inputs.vectors_size,
+            _ => inputs.render,
+        },
         flags: match generator {
             Generator::Dlss | Generator::Mvfg => 0,
             Generator::Fsr | Generator::Ditto => {
@@ -2183,7 +2217,7 @@ pub(crate) fn present(
     };
     let reset = p.anew || inputs.reset || p.earlier.is_none();
     let earlier = p.earlier.unwrap_or(view);
-    let mut feature = p.feature.clone().filter(|f| f.made_for == wanted);
+    let mut feature = p.feature.clone().filter(|f| feature_fits(&f.made_for, &wanted));
     let mut made = None;
     // Why the generation failed, if it did.
     let mut failure: Option<String> = None;
@@ -2233,17 +2267,24 @@ pub(crate) fn present(
                 list.ResourceBarrier(&to_write);
                 // The colour without the interface, read by the evaluation
                 // (ours, a copy's destination at rest).
-                if let Some(hudless) = &hudless {
+                let hudless_tex = hudless.as_ref().map(|h| &h.texture);
+                if let Some(tex) = hudless_tex {
                     list.ResourceBarrier(&[transition(
-                        hudless,
+                        tex,
                         D3D12_RESOURCE_STATE_COPY_DEST,
                         D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
                     )]);
                 }
+                let mut recomposite: Option<(&ID3D12Resource, &[ID3D12Resource])> = None;
                 match &feature.of {
                     Of::Ngx(ngx) => {
+                        let bare = hud_recomposite()
+                            .then_some(hudless_tex)
+                            .flatten()
+                            .filter(|h| hudless_bare_fits(h, &pictures.kept));
                         let evaluation = Evaluation {
                             feature: ngx,
+                            backbuffer: bare.unwrap_or(&pictures.kept),
                             pictures: &pictures,
                             inputs: &inputs,
                             view: &view,
@@ -2251,7 +2292,7 @@ pub(crate) fn present(
                             earlier_to_clip: single(&earlier.clip_to_clip_of(&view)),
                             reset,
                             count: each,
-                            hudless: hudless.as_ref(),
+                            hudless: if bare.is_some() { None } else { hudless_tex },
                         };
                         for index in 1..=each {
                             let result = evaluate(list, &evaluation, index);
@@ -2267,18 +2308,19 @@ pub(crate) fn present(
                                 break;
                             }
                         }
+                        if failure.is_none() {
+                            recomposite = bare.map(|b| (b, pictures.generated.as_slice()));
+                        }
                     }
                     Of::Fsr(context) => {
                         // DittoSR's generation ignores the picture without the
                         // interface its configuration names, and moves all it is
                         // given: it is given that picture, and the interface is
                         // put back over its frame, unmoved ([`crate::mvfg::interface`]).
-                        let bare = hudless.as_ref().filter(|h| {
-                            context.library() == crate::ffx::Library::Ditto && crate::mvfg::interface_ready() && {
-                                let (a, b) = (h.GetDesc(), pictures.kept.GetDesc());
-                                (a.Width, a.Height, a.Format) == (b.Width, b.Height, b.Format)
-                            }
-                        });
+                        let bare = (context.library() == crate::ffx::Library::Ditto)
+                            .then_some(hudless_tex)
+                            .flatten()
+                            .filter(|h| hudless_bare_fits(h, &pictures.kept));
                         let [right, up, forward, position] = view.axes();
                         let frame = crate::fsrfg::Frame {
                             swap_chain,
@@ -2299,24 +2341,22 @@ pub(crate) fn present(
                             up,
                             right,
                             forward,
-                            hudless: hudless.as_ref(),
+                            hudless: hudless_tex,
                         };
                         failure = context.generate(list, &frame).err();
-                        if let (None, Some(bare)) = (&failure, bare) {
-                            let generated = &pictures.generated[..1];
-                            if let Err(why) = crate::mvfg::interface(list, &pictures.kept, bare, generated, size, format) {
-                                static SAID: AtomicBool = AtomicBool::new(false);
-                                if !SAID.swap(true, Relaxed) {
-                                    tracing::warn!("DittoSR frame generation: the interface not put back ({why})");
-                                }
-                            }
+                        if failure.is_none() {
+                            recomposite = bare.map(|b| (b, &pictures.generated[..1]));
                         }
                     }
                     Of::Mvfg(context) => {
+                        // Its generation is given the picture without the
+                        // interface too, and what differs is put back over
+                        // its frames, unmoved ([`crate::mvfg::interface`]).
+                        let bare = hudless_tex.filter(|h| hudless_bare_fits(h, &pictures.kept));
                         let frame = crate::mvfg::Frame {
                             depth: &inputs.copies.depth,
                             vectors: &inputs.copies.vectors,
-                            picture: &pictures.kept,
+                            picture: bare.unwrap_or(&pictures.kept),
                             outputs: &pictures.generated,
                             size,
                             format,
@@ -2327,17 +2367,53 @@ pub(crate) fn present(
                             reset,
                         };
                         failure = context.generate(list, &frame).err();
+                        if failure.is_none() {
+                            recomposite = bare.map(|b| (b, pictures.generated.as_slice()));
+                        }
+                    }
+                }
+                let mut generated_state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+                if failure.is_none() {
+                    let paint_bars = !bars.is_empty();
+                    if let Some((bare, outputs)) = recomposite {
+                        // Paint unwritten letterbox bars BEFORE `mvfg::interface` so any
+                        // subtitles or HUD elements inside the bars (`kept != bare`) are
+                        // preserved cleanly on top instead of overwritten with black.
+                        if paint_bars {
+                            repaint_bars(
+                                host,
+                                list,
+                                &pictures.generated,
+                                &bars,
+                                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                            );
+                        }
+                        if let Err(why) = crate::mvfg::interface(list, &pictures.kept, bare, outputs, size, format) {
+                            static SAID: AtomicBool = AtomicBool::new(false);
+                            if !SAID.swap(true, Relaxed) {
+                                tracing::warn!("{} frame generation: the interface not put back ({why})", generator.name());
+                            }
+                        }
+                    } else if paint_bars {
+                        repaint_bars(
+                            host,
+                            list,
+                            &pictures.generated,
+                            &bars,
+                            D3D12_RESOURCE_STATE_RENDER_TARGET,
+                        );
+                        generated_state = D3D12_RESOURCE_STATE_RENDER_TARGET;
                     }
                 }
                 let to_show: Vec<_> = pictures
                     .generated
                     .iter()
-                    .map(|g| transition(g, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, PICTURE_REST))
+                    .map(|g| transition(g, generated_state, PICTURE_REST))
                     .collect();
                 list.ResourceBarrier(&to_show);
-                if let Some(hudless) = &hudless {
+                if let Some(tex) = hudless_tex {
                     list.ResourceBarrier(&[transition(
-                        hudless,
+                        tex,
                         D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
                         D3D12_RESOURCE_STATE_COPY_DEST,
                     )]);
@@ -2346,8 +2422,8 @@ pub(crate) fn present(
             list.ResourceBarrier(&[transition(&pictures.kept, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, PICTURE_REST)]);
         }
     });
-    // What the list names, until it has run.
-    p.retire(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone(), hudless.clone())));
+    // What the list names, until it has run (including the `HudlessCopy` read lease).
+    p.retire(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone(), hudless)));
     match made {
         Some(Some(new)) => {
             if let Some(old) = p.feature.replace(new) {
@@ -2966,5 +3042,80 @@ mod pacing_tests {
         // At 2x (`each == 1`), even `FeatureNotSupported` cannot step down further.
         assert!(!apply_dlss_step_down(1, NGX_FAIL_FEATURE_NOT_SUPPORTED));
         assert_eq!(DLSS_MAX_CAP.load(Relaxed), MOST_GENERATED);
+    }
+}
+
+fn feature_fits(existing: &Made, wanted: &Made) -> bool {
+    if wanted.generator == Generator::Mvfg {
+        existing.generator == wanted.generator
+            && existing.picture == wanted.picture
+            && existing.flags == wanted.flags
+            && wanted.render[0] <= existing.render[0]
+            && wanted.render[1] <= existing.render[1]
+    } else {
+        existing == wanted
+    }
+}
+
+fn hudless_bare_fits(hudless: &ID3D12Resource, kept: &ID3D12Resource) -> bool {
+    if !crate::mvfg::interface_ready() {
+        return false;
+    }
+    // SAFETY: live D3D12 resources from the active frame.
+    let (a, b) = unsafe { (hudless.GetDesc(), kept.GetDesc()) };
+    (a.Width, a.Height, a.Format) == (b.Width, b.Height, b.Format)
+}
+
+/// Paints unwritten letterbox `bars` onto every generated texture via `ClearRenderTargetView`,
+/// leaving each resource in `end_state` (`UNORDERED_ACCESS` before `mvfg::interface`, or
+/// `RENDER_TARGET` when transitioning directly to `PICTURE_REST`).
+unsafe fn repaint_bars(
+    host: &Host,
+    list: &ID3D12GraphicsCommandList,
+    outputs: &[ID3D12Resource],
+    bars: &[windows::Win32::Foundation::RECT],
+    end_state: D3D12_RESOURCE_STATES,
+) {
+    debug_assert!(outputs.len() <= MOST_GENERATED as usize);
+    for (i, g) in outputs.iter().enumerate() {
+        // SAFETY: live command list, output texture in UAV state, and dedicated host RTV slot.
+        unsafe {
+            list.ResourceBarrier(&[transition(
+                g,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_RENDER_TARGET,
+            )]);
+            let rtv = host.rtv(i as u32, Some(g), None);
+            list.ClearRenderTargetView(rtv, &[0.0, 0.0, 0.0, 1.0], Some(bars));
+            if end_state != D3D12_RESOURCE_STATE_RENDER_TARGET {
+                list.ResourceBarrier(&[transition(g, D3D12_RESOURCE_STATE_RENDER_TARGET, end_state)]);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod mvfg_reuse_tests {
+    use super::{Generator, Made, feature_fits};
+
+    #[test]
+    fn mvfg_reuses_context_when_vectors_size_shrinks_and_rebuilds_on_growth() {
+        let base = Made {
+            generator: Generator::Mvfg,
+            picture: (3840, 2160, 28),
+            render: [2560, 1440],
+            flags: 0,
+        };
+        // Shrinking or equal vector dimensions fit existing pyramid context.
+        assert!(feature_fits(&base, &base));
+        assert!(feature_fits(&base, &Made { render: [1920, 1080], ..base }));
+        // Expanding either axis requires rebuilding the MVFG context.
+        assert!(!feature_fits(&base, &Made { render: [2561, 1440], ..base }));
+        assert!(!feature_fits(&base, &Made { render: [2560, 1441], ..base }));
+        // Output resolution or format changes still force rebuild.
+        assert!(!feature_fits(&base, &Made { picture: (2560, 1440, 28), ..base }));
+        // Non-MVFG generators require exact match.
+        let dlss = Made { generator: Generator::Dlss, ..base };
+        assert!(!feature_fits(&dlss, &Made { render: [1920, 1080], ..dlss }));
     }
 }
