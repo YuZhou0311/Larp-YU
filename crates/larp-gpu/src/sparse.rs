@@ -179,8 +179,48 @@ fn registry() -> std::sync::MutexGuard<'static, Registry> {
     SPARSE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Whether [`send`] has work: set under [`SPARSE`]'s lock, read without it.
-static PENDING: AtomicBool = AtomicBool::new(false);
+/// Whether [`send`] has immediate work (`to_map` or `dead` non-empty), and the
+/// earliest microsecond timestamp at which an idle chunk becomes due for
+/// unmapping (`u64::MAX` when `idle` is empty). Both are updated under
+/// [`SPARSE`]'s lock and read without it so [`send`] skips locking during the
+/// 2-second [`IDLE_US`] grace period.
+static HAS_URGENT: AtomicBool = AtomicBool::new(false);
+static NEXT_IDLE_US: AtomicU64 = AtomicU64::new(u64::MAX);
+
+#[inline]
+fn idle_deadline(idle: &VecDeque<(u64, u64, u32)>) -> u64 {
+    idle.front().map_or(u64::MAX, |&(at, ..)| at.saturating_add(IDLE_US))
+}
+
+#[inline]
+fn send_due(urgent: bool, next_idle: u64, now_us: impl FnOnce() -> u64) -> Option<u64> {
+    if !urgent && next_idle == u64::MAX {
+        return None;
+    }
+    let now = now_us();
+    if !urgent && now < next_idle {
+        return None;
+    }
+    Some(now)
+}
+
+#[inline]
+fn aligned_width(size: u64, chunk: u64) -> Option<u64> {
+    if chunk == 0 || !chunk.is_multiple_of(TILE) {
+        return None;
+    }
+    let width = size.max(1).checked_next_multiple_of(chunk)?;
+    (width / chunk <= u64::from(u32::MAX)).then_some(width)
+}
+
+#[inline]
+fn span_chunk_range(width: u64, chunk: u64, at: u64, len: u64) -> Option<(u32, u32)> {
+    if at >= width || chunk == 0 {
+        return None;
+    }
+    let end = at.saturating_add(len.max(1)).min(width);
+    Some(((at / chunk) as u32, ((end - 1) / chunk) as u32))
+}
 
 /// The device's tiled resources tier, asked once (-1: not yet).
 static TIER: AtomicI32 = AtomicI32::new(-1);
@@ -272,13 +312,10 @@ impl Sparse {
     /// whole.
     pub(crate) fn new(size: u64, chunk: u64, state: D3D12_RESOURCE_STATES, class: Class) -> Option<Arc<Sparse>> {
         let host = crate::host::host()?;
-        if tier(&host.device) < class.tier() || chunk == 0 || !chunk.is_multiple_of(TILE) {
+        if tier(&host.device) < class.tier() {
             return None;
         }
-        let width = size.max(1).next_multiple_of(chunk);
-        if width / chunk > u64::from(u32::MAX) {
-            return None;
-        }
+        let width = aligned_width(size, chunk)?;
         let desc = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
             Width: width,
@@ -325,48 +362,64 @@ impl Sparse {
     /// where a piece cannot be had: nothing is taken. `None` too for bytes past its end (not
     /// reached: its users' ranges lie in it).
     pub(crate) fn span(self: &Arc<Self>, at: u64, len: u64) -> Option<Span> {
-        if at >= self.width {
-            return None;
-        }
-        let end = (at + len.max(1)).min(self.width);
-        let (first, last) = ((at / self.chunk) as u32, ((end - 1) / self.chunk) as u32);
+        let (first, last) = span_chunk_range(self.width, self.chunk, at, len)?;
         let host = crate::host::host()?;
-        let mut r = registry();
-        let Registry { buffers, to_map, .. } = &mut *r;
-        let entry = buffers.get_mut(&self.id)?;
-        for c in first..=last {
-            if let Some(k) = entry.chunks.get_mut(&c) {
-                k.users += 1;
-                k.idle_at = None;
-                continue;
-            }
-            match crate::heaps::tiles(&host.device, crate::heaps::Kind::Card, self.class.pool(), self.chunk) {
-                Some(tiles) => {
-                    entry.chunks.insert(c, Chunk { users: 1, tiles, mapped: false, idle_at: None });
-                    to_map.insert((self.id, c));
-                    HELD[self.class as usize].fetch_add(self.chunk, Ordering::Relaxed);
-                }
-                None => {
-                    if c > first {
-                        release(&mut r, self.id, first, c - 1);
+        // Allocate any missing chunk memory (`crate::heaps::tiles`, which may
+        // create a 128 MiB D3D12 heap) outside `SPARSE`'s mutex so other
+        // threads' spans, drops, and `send()` are never stalled behind a driver
+        // heap allocation.
+        let mut spare: Vec<crate::heaps::Tiles> = Vec::new();
+        loop {
+            let need = {
+                let mut r = registry();
+                let Registry { buffers, to_map, .. } = &mut *r;
+                let entry = buffers.get_mut(&self.id)?;
+                let missing = (first..=last).filter(|c| !entry.chunks.contains_key(c)).count();
+                if missing <= spare.len() {
+                    for c in first..=last {
+                        if let Some(k) = entry.chunks.get_mut(&c) {
+                            k.users += 1;
+                            k.idle_at = None;
+                            continue;
+                        }
+                        let tiles = spare.pop().expect("spare holds at least `missing` pieces");
+                        entry.chunks.insert(c, Chunk { users: 1, tiles, mapped: false, idle_at: None });
+                        to_map.insert((self.id, c));
+                        HELD[self.class as usize].fetch_add(self.chunk, Ordering::Relaxed);
                     }
-                    REFUSED[self.class as usize].fetch_add(1, Ordering::Relaxed);
-                    static SAID: std::sync::Once = std::sync::Once::new();
-                    SAID.call_once(|| {
-                        tracing::warn!(
-                            bytes = self.chunk,
-                            "no heap memory for a chunk of a reserved buffer: what would use it is refused (said once, \
-                             counted)"
-                        );
-                    });
-                    return None;
+                    if !to_map.is_empty() {
+                        HAS_URGENT.store(true, Ordering::Release);
+                    }
+                    0
+                } else {
+                    missing - spare.len()
+                }
+            };
+            if need == 0 {
+                // Any leftover pieces (e.g. a racing `span` filled a chunk
+                // first) are returned to `heaps` outside `SPARSE`'s lock.
+                drop(spare);
+                return Some(Span { sparse: self.clone(), first, last });
+            }
+            for _ in 0..need {
+                match crate::heaps::tiles(&host.device, crate::heaps::Kind::Card, self.class.pool(), self.chunk) {
+                    Some(tiles) => spare.push(tiles),
+                    None => {
+                        drop(spare);
+                        REFUSED[self.class as usize].fetch_add(1, Ordering::Relaxed);
+                        static SAID: std::sync::Once = std::sync::Once::new();
+                        SAID.call_once(|| {
+                            tracing::warn!(
+                                bytes = self.chunk,
+                                "no heap memory for a chunk of a reserved buffer: what would use it is refused (said \
+                                 once, counted)"
+                            );
+                        });
+                        return None;
+                    }
                 }
             }
         }
-        if !r.to_map.is_empty() {
-            PENDING.store(true, Ordering::Release);
-        }
-        Some(Span { sparse: self.clone(), first, last })
     }
 }
 
@@ -389,7 +442,7 @@ impl Drop for Sparse {
             } else {
                 entry.dead = true;
                 r.dead.push(self.id);
-                PENDING.store(true, Ordering::Release);
+                HAS_URGENT.store(true, Ordering::Release);
                 None
             }
         };
@@ -429,7 +482,7 @@ fn release(r: &mut Registry, id: u64, first: u32, last: u32) {
         if k.mapped {
             k.idle_at = Some(now);
             idle.push_back((now, id, c));
-            PENDING.store(true, Ordering::Release);
+            NEXT_IDLE_US.store(idle_deadline(idle), Ordering::Release);
         } else {
             entry.chunks.remove(&c);
             to_map.remove(&(id, c));
@@ -452,10 +505,11 @@ struct Op {
 /// [`IDLE_US`], and every mapped chunk of a buffer that ended, mapped to NULL, its piece going
 /// back once this submission has finished (and an ended buffer with it).
 pub(crate) fn send(host: &crate::host::Host) {
-    if !PENDING.load(Ordering::Acquire) {
+    let urgent = HAS_URGENT.load(Ordering::Acquire);
+    let next_idle = NEXT_IDLE_US.load(Ordering::Acquire);
+    let Some(now) = send_due(urgent, next_idle, crate::host::now_us) else {
         return;
-    }
-    let now = crate::host::now_us();
+    };
     let (mut maps, mut unmaps) = (Vec::new(), Vec::new());
     // Whether a chunk of the pieces' buffers is among those mapped (module comment).
     let mut geometry = false;
@@ -483,7 +537,7 @@ pub(crate) fn send(host: &crate::host::Host) {
             MAPS[e.class as usize].fetch_add(1, Ordering::Relaxed);
         }
         while let Some(&(at, id, c)) = idle.front() {
-            if at + IDLE_US > now {
+            if at.saturating_add(IDLE_US) > now {
                 break;
             }
             idle.pop_front();
@@ -514,7 +568,8 @@ pub(crate) fn send(host: &crate::host::Host) {
             BUFFERS[class].fetch_sub(1, Ordering::Relaxed);
             ended.push(e.resource);
         }
-        PENDING.store(!to_map.is_empty() || !idle.is_empty() || !dead.is_empty(), Ordering::Release);
+        HAS_URGENT.store(!to_map.is_empty() || !dead.is_empty(), Ordering::Release);
+        NEXT_IDLE_US.store(idle_deadline(idle), Ordering::Release);
     }
     if !unmaps.is_empty() {
         host.tiles_send(true, |queue| update(queue, &mut unmaps));
@@ -601,5 +656,58 @@ pub(crate) fn counts(class: Class) -> Counts {
         refused: get(&REFUSED),
         maps: MAPS[i].swap(0, Ordering::Relaxed),
         unmaps: UNMAPS[i].swap(0, Ordering::Relaxed),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn aligned_width_and_span_chunk_range_guard_overflow() {
+        assert_eq!(aligned_width(0, TILE), Some(TILE));
+        assert_eq!(aligned_width(1, TILE), Some(TILE));
+        assert_eq!(aligned_width(TILE * 4, TILE), Some(TILE * 4));
+        assert_eq!(aligned_width(u64::MAX, TILE), None);
+        assert_eq!(aligned_width(TILE, 0), None);
+        assert_eq!(aligned_width(TILE, TILE + 1), None);
+
+        let width = 8 * TILE;
+        assert_eq!(span_chunk_range(width, TILE, 0, 0), Some((0, 0)));
+        assert_eq!(span_chunk_range(width, TILE, 0, TILE), Some((0, 0)));
+        assert_eq!(span_chunk_range(width, TILE, 0, TILE + 1), Some((0, 1)));
+        assert_eq!(span_chunk_range(width, TILE, width, 1), None);
+        // `at + len` overflowing u64 clamps cleanly to `width` instead of panicking.
+        assert_eq!(span_chunk_range(width, TILE, 2 * TILE, u64::MAX), Some((2, 7)));
+    }
+
+    #[test]
+    fn send_due_skips_during_idle_window_and_wakes_on_deadline_or_urgent() {
+        let mut clock_calls = 0usize;
+        assert_eq!(
+            send_due(false, u64::MAX, || {
+                clock_calls += 1;
+                100
+            }),
+            None
+        );
+        assert_eq!(clock_calls, 0, "empty queue should not even read the clock");
+
+        // Before idle deadline with no urgent work -> skip.
+        assert_eq!(send_due(false, 2_500_000, || 1_000_000), None);
+        // At exact idle deadline -> due.
+        assert_eq!(send_due(false, 2_500_000, || 2_500_000), Some(2_500_000));
+        // Urgent work overrides future idle deadline.
+        assert_eq!(send_due(true, 2_500_000, || 1_000_000), Some(1_000_000));
+        assert_eq!(send_due(true, u64::MAX, || 500), Some(500));
+
+        // Idle deadline helper saturates cleanly.
+        let mut q = VecDeque::new();
+        assert_eq!(idle_deadline(&q), u64::MAX);
+        q.push_back((1_000, 1, 0));
+        assert_eq!(idle_deadline(&q), 1_000 + IDLE_US);
+        q.clear();
+        q.push_back((u64::MAX - 10, 1, 0));
+        assert_eq!(idle_deadline(&q), u64::MAX);
     }
 }
