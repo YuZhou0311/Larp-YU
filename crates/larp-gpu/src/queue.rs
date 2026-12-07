@@ -320,23 +320,30 @@ fn ensure_async_worker() {
     });
 }
 
-fn enqueue_async_op(op: QueueOp, is_present: bool, tracks_work: bool) {
+fn enqueue_async_op(op: QueueOp, is_present: bool, tracks_work: bool) -> u64 {
     ensure_async_worker();
     if tracks_work {
         ASYNC_PENDING_WORK.fetch_add(1, Ordering::AcqRel);
     }
     let mut st = lock(&ASYNC_STATE);
-    if is_present {
+    let pace_target = if is_present {
         while st.pending_presents >= 1 {
             st = ASYNC_STATE_CHANGED.wait(st).unwrap_or_else(|e| e.into_inner());
         }
         st.pending_presents += 1;
-    }
+        // Every earlier Present has finished on `larp-queue`, so `last_gen_sent()`
+        // is Frame N-1's `gen_fence` value; waiting for it on the title's Present
+        // thread keeps 1 frame in flight while leaving `larp-queue` 100% awake.
+        crate::dlssfg::last_gen_sent()
+    } else {
+        0
+    };
     st.next_seq += 1;
     let seq = st.next_seq;
     st.ops.push_back((seq, tracks_work, op));
     drop(st);
     ASYNC_WORK_READY.notify_one();
+    pace_target
 }
 
 fn wait_no_pending_present() {
@@ -1423,10 +1430,13 @@ extern "system" fn present(
     let _timed = crate::framewaits::call(crate::framewaits::Call::Present);
     let copied = copy_planes(planes, plane_parameters);
     if use_async_submit() {
-        enqueue_async_op(QueueOp::Present { planes: copied }, true, true);
+        let pace_target = enqueue_async_op(QueueOp::Present { planes: copied }, true, true);
+        crate::dlssfg::wait_for_gen_pace(pace_target);
         return S_OK;
     }
+    let pace_target = crate::dlssfg::last_gen_sent();
     present_copied(&copied);
+    crate::dlssfg::wait_for_gen_pace(pace_target);
     S_OK
 }
 /// Diagnostics: logs a presented frame that is black after one that was
