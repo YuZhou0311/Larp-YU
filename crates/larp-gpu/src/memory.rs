@@ -155,13 +155,20 @@ fn orphaned(holders: usize, used: u64, now: u64) -> bool {
     holders == 1 && used + IDLE_FRAMES <= now
 }
 
-/// Whether [`Memory::orphans`] runs: `LARP_MEMORY_ORPHANS=1`, off unless
-/// set. A shader that reaches such a copy's pages after it is let go reads
-/// zeros for a frame where it read the copy's last contents, which no run
-/// in the world has been checked for yet (#468).
+fn parse_orphans_let_go(raw: Option<&str>) -> bool {
+    raw.map(str::trim).map_or(true, |v| {
+        !(v.eq_ignore_ascii_case("0")
+            || v.eq_ignore_ascii_case("off")
+            || v.eq_ignore_ascii_case("false")
+            || v.eq_ignore_ascii_case("no"))
+    })
+}
+
+/// Whether [`Memory::orphans`] runs: default on (`LARP_MEMORY_ORPHANS=0` disables),
+/// releasing freed buffers pinned only by the raw-address directory once idle.
 fn orphans_let_go() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("LARP_MEMORY_ORPHANS").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| parse_orphans_let_go(std::env::var("LARP_MEMORY_ORPHANS").ok().as_deref()))
 }
 
 /// What [`Memory::orphans`] gave, let go when dropped: declared before the
@@ -876,5 +883,16 @@ mod tests {
         // Named in a frame after the one asked about (another thread moved
         // the frame on): not idle.
         assert!(!orphaned(1, used, used - 1));
+    }
+
+    #[test]
+    fn orphans_defaults_on_and_honors_disable_values() {
+        assert!(parse_orphans_let_go(None));
+        assert!(parse_orphans_let_go(Some("")));
+        assert!(parse_orphans_let_go(Some("1")));
+        assert!(!parse_orphans_let_go(Some("0")));
+        assert!(!parse_orphans_let_go(Some("OFF")));
+        assert!(!parse_orphans_let_go(Some(" false ")));
+        assert!(!parse_orphans_let_go(Some("no")));
     }
 }

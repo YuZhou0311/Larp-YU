@@ -779,7 +779,17 @@ struct Inputs {
     camera: Option<Camera>,
 }
 
-static COPIES: Mutex<Option<Arc<InputCopies>>> = Mutex::new(None);
+/// Ring pool of input copies so pipelined frames (async `late()` and Streamline's
+/// 4-frame ring) never overwrite depth/motion vectors while an earlier FG evaluation
+/// is still reading them on the GPU.
+const COPY_RING: usize = 4;
+
+struct CopyPool {
+    slots: Vec<Arc<InputCopies>>,
+    next: usize,
+}
+
+static COPIES: Mutex<CopyPool> = Mutex::new(CopyPool { slots: Vec::new(), next: 0 });
 
 /// Inputs by the title list their dispatch was recorded into, until that
 /// list is submitted; and whether there are any.
@@ -838,14 +848,32 @@ pub(crate) fn texture(desc: &D3D12_RESOURCE_DESC, state: D3D12_RESOURCE_STATES) 
     }
 }
 
-/// Our copies for a depth and a motion vector texture of the title: the
-/// ones there are if they fit, else new ones.
+/// Our copies for a depth and a motion vector texture of the title: picks an idle
+/// slot from the ring pool (`strong_count == 1`), allocating up to [`COPY_RING`]
+/// slots so in-flight frames never race on the same depth/motion-vector textures.
 fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<InputCopies>> {
     let (depth_desc, depth_key) = describe(depth);
     let (vectors_desc, vectors_key) = describe(vectors);
-    let mut slot = held(&COPIES);
-    if let Some(copies) = slot.as_ref().filter(|c| c.made_for == [depth_key, vectors_key]) {
-        return Some(copies.clone());
+    let key = [depth_key, vectors_key];
+    let mut pool = held(&COPIES);
+    pool.slots.retain(|c| c.made_for == key);
+    let len = pool.slots.len();
+    if len > 0 {
+        // Prefer a slot held only by the pool (no command list, pending/submitted
+        // frame, or Streamline ring references it).
+        let start = pool.next % len;
+        for step in 0..len {
+            let idx = (start + step) % len;
+            if Arc::strong_count(&pool.slots[idx]) == 1 {
+                pool.next = (idx + 1) % len;
+                return Some(pool.slots[idx].clone());
+            }
+        }
+        if len >= COPY_RING {
+            let idx = pool.next % len;
+            pool.next = (idx + 1) % len;
+            return Some(pool.slots[idx].clone());
+        }
     }
     // As the title's, less what only its own use needs: a copy is written
     // by copies and read by the feature.
@@ -857,15 +885,17 @@ fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<
     let made = Arc::new(InputCopies {
         depth: texture(&like(depth_desc), INPUT_REST)?,
         vectors: texture(&like(vectors_desc), INPUT_REST)?,
-        made_for: [depth_key, vectors_key],
+        made_for: key,
     });
     COPIES_MADE.fetch_add(1, Relaxed);
     tracing::debug!(
+        slot = pool.slots.len(),
         depth = format_args!("{}x{} format {}", depth_key.0, depth_key.1, depth_key.2),
         motion_vectors = format_args!("{}x{} format {}", vectors_key.0, vectors_key.1, vectors_key.2),
         "frame generation: copies of the frame's depth and motion vectors made"
     );
-    *slot = Some(made.clone());
+    pool.slots.push(made.clone());
+    pool.next = pool.slots.len() % COPY_RING;
     Some(made)
 }
 
@@ -1660,7 +1690,9 @@ fn evaluate(list: &ID3D12GraphicsCommandList, e: &Evaluation, index: u32) -> u32
     map.set_f32(c"DLSSG.CameraFar", view.far);
     map.set_f32(c"DLSSG.CameraFOV", view.fov);
     map.set_f32(c"DLSSG.CameraAspectRatio", view.aspect);
-    map.set_u32(c"DLSSG.ColorBuffersHDR", u32::from(e.pictures.made_for.2 == DXGI_FORMAT_R16G16B16A16_FLOAT.0));
+    let is_hdr = e.pictures.made_for.2 == DXGI_FORMAT_R16G16B16A16_FLOAT.0
+        || (crate::hdr::hdr_active() && e.pictures.made_for.2 == windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R10G10B10A2_UNORM.0);
+    map.set_u32(c"DLSSG.ColorBuffersHDR", u32::from(is_hdr));
     map.set_u32(c"DLSSG.DepthInverted", u32::from(inputs.depth_inverted));
     map.set_u32(c"DLSSG.CameraMotionIncluded", 1);
     map.set_u32(c"DLSSG.Reset", u32::from(e.reset && index == 1));
@@ -1882,7 +1914,9 @@ fn forget_inputs() {
         PENDING_ANY.store(false, Relaxed);
     }
     *held(&SUBMITTED) = None;
-    *held(&COPIES) = None;
+    let mut pool = held(&COPIES);
+    pool.slots.clear();
+    pool.next = 0;
 }
 
 /// Takes up `wanted`, the generator and count asked for, at this present

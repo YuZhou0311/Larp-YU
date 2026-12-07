@@ -348,8 +348,51 @@ const DLSS_MV_LOW_RES: i32 = 1 << 1;
 const DLSS_MV_JITTERED: i32 = 1 << 2;
 const DLSS_DEPTH_INVERTED: i32 = 1 << 3;
 const DLSS_AUTO_EXPOSURE: i32 = 1 << 6;
-/// `NVSDK_NGX_DLSS_Hint_Render_Preset_M`: the preset requested by default.
-const PRESET_M: u32 = 13;
+/// `NVSDK_NGX_DLSS_Hint_Render_Preset_K`: the preset requested by default
+/// (faster and temporally steadier on reflections/foliage than Preset M;
+/// overridable via `LARP_DLSS_PRESET`).
+const PRESET_K: u32 = 11;
+
+fn parse_bias_mask(raw: Option<&str>) -> bool {
+    raw.map(str::trim).map_or(true, |v| {
+        !(v.eq_ignore_ascii_case("0")
+            || v.eq_ignore_ascii_case("off")
+            || v.eq_ignore_ascii_case("false")
+            || v.eq_ignore_ascii_case("no"))
+    })
+}
+
+/// Whether the title's FidelityFX reactive/transparency masks are forwarded to
+/// DLSS (`DLSS.Input.Bias.Current.Color.Mask` / `TransparencyMask`). Enabled by
+/// default (`LARP_DLSS_BIAS_MASK=0` disables); automatically disabled if NGX
+/// rejects the format.
+fn want_bias_mask() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| parse_bias_mask(std::env::var("LARP_DLSS_BIAS_MASK").ok().as_deref()))
+}
+
+fn sanitize_pre_exposure(v: f32) -> f32 {
+    if v.is_finite() && v > 0.0 { v } else { 1.0 }
+}
+
+/// Set if NGX refuses an evaluation with the bias/transparency masks bound.
+static BIAS_MASK_REFUSED: AtomicBool = AtomicBool::new(false);
+
+/// `FfxApiResourceState` bits as D3D12 legacy states (`ffxGetDX12StateFromResourceState`).
+fn ffx_legacy_state(state: u32) -> u32 {
+    const MAP: [(u32, u32); 9] = [
+        (crate::ffx::STATE_UNORDERED_ACCESS, 0x8),
+        (crate::ffx::STATE_COMPUTE_READ, 0x40),
+        (1 << 3, 0x80),  // pixel read
+        (1 << 4, 0x800), // copy source
+        (1 << 5, 0x400), // copy destination
+        (1 << 6, 0x200), // indirect argument
+        (1 << 8, 0x4),   // render target
+        (1 << 9, 0x10),  // depth attachment
+        (1 << 0, 0),     // common
+    ];
+    MAP.iter().filter(|(bit, _)| state & bit != 0).fold(0, |s, (_, legacy)| s | legacy)
+}
 
 /// `NVSDK_NGX_SUCCEED`.
 pub(crate) fn succeeded(result: u32) -> bool {
@@ -890,7 +933,7 @@ fn probe(allocate: GetParams, destroy: DestroyParams) -> Option<Layout> {
     None
 }
 
-/// The preset asked (`LARP_DLSS_PRESET`: a letter or the number), else M.
+/// The preset asked (`LARP_DLSS_PRESET`: a letter or the number), else K.
 fn preset() -> u32 {
     match std::env::var("LARP_DLSS_PRESET") {
         Ok(v) => {
@@ -899,11 +942,11 @@ fn preset() -> u32 {
                 Ok(n) => n,
                 Err(_) => match v.to_ascii_uppercase().as_bytes() {
                     [c @ b'A'..=b'O'] => u32::from(c - b'A') + 1,
-                    _ => PRESET_M,
+                    _ => PRESET_K,
                 },
             }
         }
-        Err(_) => PRESET_M,
+        Err(_) => PRESET_K,
     }
 }
 
@@ -1538,6 +1581,7 @@ pub(crate) fn output_resource<'a>(list: &crate::host::HostList, resource: This) 
     if resource.is_null() {
         return None;
     }
+    let _ = crate::resource::alias_of(resource).is_some_and(|source| crate::texture::alias(list, resource, source));
     crate::list::uses(list, resource, UNORDERED_ACCESS);
     crate::resource::host_resource(resource)
 }
@@ -1566,14 +1610,35 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     // SAFETY: made by `create_context`, alive until the title destroys it.
     let ctx = unsafe { &*ctx.cast::<Context>() };
     let title_list = read::<usize>(desc, 0x10) as This;
-    // `FfxApiResource`: the resource first, 0x30 bytes each.
+    // `FfxApiResource`: the resource first, state at +0x28, 0x30 bytes each.
     let resource = |offset: usize| read::<usize>(desc, offset) as This;
-    let (color, depth, vectors, exposure, out) =
-        (resource(0x18), resource(0x48), resource(0x78), resource(0xA8), resource(0x138));
-    let mut jitter: [f32; 2] = [read(desc, 0x168), read(desc, 0x16C)];
-    if ctx.fsr.is_none() && NGX.get().is_some_and(|ngx| ngx.negate_jitter) {
-        jitter = [-jitter[0], -jitter[1]];
-    }
+    let res_state = |offset: usize| read::<u32>(desc, offset + 0x28);
+    let named: [This; 7] = [
+        resource(0x18),  // color
+        resource(0x48),  // depth
+        resource(0x78),  // motion vectors
+        resource(0xA8),  // exposure
+        resource(0xD8),  // reactive mask
+        resource(0x108), // transparency & composition mask
+        resource(0x138), // output
+    ];
+    let states: [u32; 7] = [
+        res_state(0x18),
+        res_state(0x48),
+        res_state(0x78),
+        res_state(0xA8),
+        res_state(0xD8),
+        res_state(0x108),
+        res_state(0x138),
+    ];
+    let (color, depth, vectors, exposure, reactive, transparency, out) =
+        (named[0], named[1], named[2], named[3], named[4], named[5], named[6]);
+    let raw_jitter: [f32; 2] = [read(desc, 0x168), read(desc, 0x16C)];
+    let jitter: [f32; 2] = if ctx.fsr.is_none() && NGX.get().is_some_and(|ngx| ngx.negate_jitter) {
+        [-raw_jitter[0], -raw_jitter[1]]
+    } else {
+        raw_jitter
+    };
     let scale: [f32; 2] = [read(desc, 0x170), read(desc, 0x174)];
     let render: [u32; 2] = [read(desc, 0x178), read(desc, 0x17C)];
     let upscale: [u32; 2] = [read(desc, 0x180), read(desc, 0x184)];
@@ -1633,8 +1698,38 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     let (title_depth, title_vectors) = (depth, vectors);
     crate::list::with_state(title_list, |list, state| {
         ran = true;
+        // Transition any resource whose FidelityFX state lacks compute-read (inputs)
+        // or unordered-access (output), matching `fsr.rs:416-470` (notably reactive
+        // and transparency masks left in UAV state by the title's mask pass).
+        let needs = |i: usize| {
+            if i == 6 {
+                crate::ffx::STATE_UNORDERED_ACCESS
+            } else {
+                crate::ffx::STATE_COMPUTE_READ
+            }
+        };
+        let mut moved: [(usize, u32, u32); 7] = [(0, 0, 0); 7];
+        let mut moved_len = 0usize;
+        for i in 0..7 {
+            if !named[i].is_null()
+                && crate::resource::host_side(named[i]).is_some()
+                && states[i] & needs(i) == 0
+            {
+                let from = ffx_legacy_state(states[i]);
+                let to = ffx_legacy_state(needs(i));
+                crate::barriers::title_transition(list, named[i] as usize, u32::MAX, from, to);
+                moved[moved_len] = (i, from, to);
+                moved_len += 1;
+            }
+        }
+        let restore_barriers = |list: &crate::host::HostList| {
+            for &(i, from, to) in &moved[..moved_len] {
+                crate::barriers::title_transition(list, named[i] as usize, u32::MAX, to, from);
+            }
+        };
         let found = (input(list, color), input(list, depth), input(list, vectors), output(list, out));
         let (Some(color), Some(depth), Some(vectors), Some(out)) = found else {
+            restore_barriers(list);
             SKIPPED.fetch_add(1, Relaxed);
             static SAID: AtomicBool = AtomicBool::new(false);
             if !SAID.swap(true, Relaxed) {
@@ -1652,6 +1747,29 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         let exposure = input(list, exposure);
         if exposure.is_none() {
             NO_EXPOSURE.fetch_add(1, Relaxed);
+        }
+        let reactive_res = input_resource(list, reactive);
+        let transparency_res = input_resource(list, transparency);
+        {
+            static LOGGED_MASKS: AtomicBool = AtomicBool::new(false);
+            if !LOGGED_MASKS.swap(true, Relaxed) {
+                let fmt_of = |r: Option<&ID3D12Resource>| -> String {
+                    r.map_or_else(|| "none".to_owned(), |t| {
+                        // SAFETY: live host resource.
+                        let d = unsafe { t.GetDesc() };
+                        format!("{}x{} fmt={}", d.Width, d.Height, d.Format.0)
+                    })
+                };
+                tracing::info!(
+                    reactive = %fmt_of(reactive_res),
+                    reactive_state = format_args!("{:#x}", states[4]),
+                    transparency = %fmt_of(transparency_res),
+                    transparency_state = format_args!("{:#x}", states[5]),
+                    barriers_emitted = moved_len,
+                    bias_mask_enabled = want_bias_mask(),
+                    "DLSS: first dispatch mask & barrier inspection"
+                );
+            }
         }
         let raw = list.list.as_raw();
         let wanted_render = [ctx.max_render[0].max(render[0]), ctx.max_render[1].max(render[1])];
@@ -1691,6 +1809,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         // The context's share of a feature replaced goes outside the lock.
         drop(old);
         let Some(feature) = feature else {
+            restore_barriers(list);
             if made_here {
                 // A failed creation may have set heaps, a root signature or
                 // a pipeline of NGX's: the title's next draw sets its own.
@@ -1699,9 +1818,25 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             }
             return;
         };
-        crate::cardzones::own(list, "layer: upscaler (DLSS)");
         let map = Map { params: feature.params as *mut Params, layout: ngx.layout };
         crate::cardzones::own(list, CARD_UPSCALING);
+        let use_masks = want_bias_mask() && !BIAS_MASK_REFUSED.load(Relaxed);
+        let bias_ptr = if use_masks {
+            reactive_res
+                .or(transparency_res)
+                .map_or(std::ptr::null_mut(), ID3D12Resource::as_raw)
+        } else {
+            std::ptr::null_mut()
+        };
+        let transp_ptr = if use_masks {
+            transparency_res
+                .map(ID3D12Resource::as_raw)
+                .filter(|&p| p != bias_ptr)
+                .unwrap_or(std::ptr::null_mut())
+        } else {
+            std::ptr::null_mut()
+        };
+        let safe_pre_exposure = sanitize_pre_exposure(pre_exposure);
         let (result, reset) = {
             let _held = lock();
             if feature.history.skipped(dispatch) && !reset {
@@ -1720,6 +1855,10 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             map.set_resource(c"Depth", depth);
             map.set_resource(c"MotionVectors", vectors);
             map.set_resource(c"ExposureTexture", exposure.unwrap_or(std::ptr::null_mut()));
+            map.set_resource(c"DLSS.Input.Bias.Current.Color.Mask", bias_ptr);
+            map.set_u32(c"DLSS.Input.Bias.Current.Color.SubrectBase.X", 0);
+            map.set_u32(c"DLSS.Input.Bias.Current.Color.SubrectBase.Y", 0);
+            map.set_resource(c"TransparencyMask", transp_ptr);
             map.set_f32(c"Jitter.Offset.X", jitter[0]);
             map.set_f32(c"Jitter.Offset.Y", jitter[1]);
             map.set_f32(c"MV.Scale.X", if scale[0] == 0.0 { 1.0 } else { scale[0] });
@@ -1728,14 +1867,26 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             map.set_f32(c"Sharpness", 0.0);
             map.set_u32(c"DLSS.Render.Subrect.Dimensions.Width", render[0]);
             map.set_u32(c"DLSS.Render.Subrect.Dimensions.Height", render[1]);
-            map.set_f32(c"DLSS.Pre.Exposure", if pre_exposure == 0.0 { 1.0 } else { pre_exposure });
+            map.set_f32(c"DLSS.Pre.Exposure", safe_pre_exposure);
             map.set_f32(c"DLSS.Exposure.Scale", 1.0);
             map.set_f32(c"FrameTimeDeltaInMsec", frame_ms);
             // SAFETY: an open host list, a live feature and its map.
-            let result = unsafe { (ngx.evaluate)(raw, feature.handle as *const c_void, map.params, std::ptr::null()) };
+            let mut result = unsafe { (ngx.evaluate)(raw, feature.handle as *const c_void, map.params, std::ptr::null()) };
+            if !succeeded(result) && (!bias_ptr.is_null() || !transp_ptr.is_null()) {
+                tracing::warn!(
+                    result = %result_text(result),
+                    "DLSS: evaluation rejected reactive/transparency mask; disabling bias mask and retrying"
+                );
+                BIAS_MASK_REFUSED.store(true, Relaxed);
+                map.set_resource(c"DLSS.Input.Bias.Current.Color.Mask", std::ptr::null_mut());
+                map.set_resource(c"TransparencyMask", std::ptr::null_mut());
+                // SAFETY: retry without optional masks on the same live feature.
+                result = unsafe { (ngx.evaluate)(raw, feature.handle as *const c_void, map.params, std::ptr::null()) };
+            }
             feature.history.evaluated(dispatch, result);
             (result, reset)
         };
+        restore_barriers(list);
         // NGX left the list in a state of its own.
         state.after_foreign(list);
         // The list's run needs the feature: released only after it.
@@ -1756,7 +1907,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     render,
                     upscale,
                     vectors_scale: scale,
-                    jitter,
+                    jitter: raw_jitter,
                     reset,
                     planes: [read(desc, 0x19C), read(desc, 0x1A0)],
                     fov: read(desc, 0x1A4),
@@ -1786,7 +1937,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
 
 #[cfg(test)]
 mod tests {
-    use super::{History, parse_negate_jitter};
+    use super::{History, ffx_legacy_state, parse_bias_mask, parse_negate_jitter, sanitize_pre_exposure};
 
     const NGX_SUCCESS: u32 = 1;
     const NGX_FAIL: u32 = 0xBAD0_0000;
@@ -1837,6 +1988,35 @@ mod tests {
         assert!(history.skipped(3));
         history.evaluated(3, NGX_FAIL);
         assert!(!history.skipped(4));
+    }
+
+    #[test]
+    fn bias_mask_defaults_on_and_honors_disable_values() {
+        assert!(parse_bias_mask(None));
+        assert!(parse_bias_mask(Some("")));
+        assert!(parse_bias_mask(Some("1")));
+        assert!(parse_bias_mask(Some("true")));
+        assert!(!parse_bias_mask(Some("0")));
+        assert!(!parse_bias_mask(Some("OFF")));
+        assert!(!parse_bias_mask(Some(" false ")));
+        assert!(!parse_bias_mask(Some("no")));
+    }
+
+    #[test]
+    fn ffx_legacy_state_maps_compute_uav_and_pixel_bits() {
+        assert_eq!(ffx_legacy_state(crate::ffx::STATE_UNORDERED_ACCESS), 0x8);
+        assert_eq!(ffx_legacy_state(crate::ffx::STATE_COMPUTE_READ), 0x40);
+        assert_eq!(ffx_legacy_state(crate::ffx::STATE_COMPUTE_READ | (1 << 3)), 0xC0);
+        assert_eq!(ffx_legacy_state(1 << 0), 0);
+    }
+
+    #[test]
+    fn pre_exposure_falls_back_to_one_when_invalid() {
+        assert_eq!(sanitize_pre_exposure(0.0), 1.0);
+        assert_eq!(sanitize_pre_exposure(-2.0), 1.0);
+        assert_eq!(sanitize_pre_exposure(f32::NAN), 1.0);
+        assert_eq!(sanitize_pre_exposure(f32::INFINITY), 1.0);
+        assert_eq!(sanitize_pre_exposure(0.25), 0.25);
     }
 }
 

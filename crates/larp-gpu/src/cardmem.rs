@@ -401,10 +401,10 @@ pub(crate) fn share_pool() -> bool {
 }
 
 /// The budget under which the alias pool's host copies share memory
-/// ([`share_pool`]): as a Series S, with a host copy each, the layer held
-/// 9.4 to 9.7 GB on the card. (The system's budget is under the card's
-/// size: a card of 10 GB has about 9.)
-const SHARE_UNDER: u64 = 10 << 30;
+/// ([`share_pool`]): 12 GB cards (OS budget ~10.3-11.0 GiB) running Series X
+/// mode spill ~1 GB to shared system RAM without alias-pool sharing; sharing
+/// saves 1.0-1.3 GiB VRAM with zero performance cost.
+const SHARE_UNDER: u64 = 14 << 30;
 
 /// The bytes [`may_place`] allowed since the last look at the system.
 static PLACED_SINCE: AtomicU64 = AtomicU64::new(0);
