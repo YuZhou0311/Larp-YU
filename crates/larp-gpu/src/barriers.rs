@@ -92,7 +92,7 @@ use crate::host::HostList;
 pub(crate) const SYNC_NONE: u32 = 0;
 pub(crate) const SYNC_ALL: u32 = 0x1;
 const SYNC_DEPTH_STENCIL: u32 = 0x20;
-const SYNC_COMPUTE_SHADING: u32 = 0x80;
+pub(crate) const SYNC_COMPUTE_SHADING: u32 = 0x80;
 pub(crate) const SYNC_COPY: u32 = 0x200;
 pub(crate) const SYNC_EXECUTE_INDIRECT: u32 = 0x800;
 pub(crate) const SYNC_ALL_SHADING: u32 = 0x1000;
@@ -114,7 +114,7 @@ pub(crate) const LAYOUT_RENDER_TARGET: u32 = 2;
 pub(crate) const LAYOUT_UNORDERED_ACCESS: u32 = 3;
 pub(crate) const LAYOUT_DEPTH_STENCIL_WRITE: u32 = 4;
 const LAYOUT_DEPTH_STENCIL_READ: u32 = 5;
-const LAYOUT_SHADER_RESOURCE: u32 = 6;
+pub(crate) const LAYOUT_SHADER_RESOURCE: u32 = 6;
 pub(crate) const LAYOUT_COPY_SOURCE: u32 = 7;
 pub(crate) const LAYOUT_COPY_DEST: u32 = 8;
 const LAYOUT_RESOLVE_SOURCE: u32 = 9;
@@ -316,6 +316,19 @@ pub(crate) fn bracket(texture: &crate::resource::HostTexture, access: u32) -> (V
     #[cfg(feature = "diagnostics")]
     stats::add(stats::BRACKETS, there.len() as u64);
     (there, back)
+}
+
+/// A texture barrier on subresource range `sub` of `texture` taking it from
+/// `(sync[0], access[0], layout[0])` to `(sync[1], access[1], layout[1])`.
+pub(crate) fn texture(
+    texture: &ID3D12Resource,
+    sub: [u32; 6],
+    sync: [u32; 2],
+    access: [u32; 2],
+    layout: [u32; 2],
+) -> Texture {
+    use windows::core::Interface;
+    Texture { sync, access, layout, resource: texture.as_raw(), sub, flags: 0 }
 }
 
 /// The two barriers that take the subresources `sub` of `texture` from

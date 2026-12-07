@@ -1773,7 +1773,8 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 crate::ffx::STATE_COMPUTE_READ
             }
         };
-        let mut moved: [(usize, u32, u32); 7] = [(0, 0, 0); 7];
+        let mut enter = [crate::barriers::Transition { resource: 0, subresource: u32::MAX, before: 0, after: 0 }; 7];
+        let mut restore = enter;
         let mut moved_len = 0usize;
         for i in 0..7 {
             if !named[i].is_null()
@@ -1782,14 +1783,27 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             {
                 let from = ffx_legacy_state(states[i]);
                 let to = ffx_legacy_state(needs(i));
-                crate::barriers::title_transition(list, named[i] as usize, u32::MAX, from, to);
-                moved[moved_len] = (i, from, to);
+                enter[moved_len] = crate::barriers::Transition {
+                    resource: named[i] as usize,
+                    subresource: u32::MAX,
+                    before: from,
+                    after: to,
+                };
+                restore[moved_len] = crate::barriers::Transition {
+                    resource: named[i] as usize,
+                    subresource: u32::MAX,
+                    before: to,
+                    after: from,
+                };
                 moved_len += 1;
             }
         }
+        if moved_len > 0 {
+            crate::barriers::title_transitions(list, &enter[..moved_len]);
+        }
         let restore_barriers = |list: &crate::host::HostList| {
-            for &(i, from, to) in &moved[..moved_len] {
-                crate::barriers::title_transition(list, named[i] as usize, u32::MAX, to, from);
+            if moved_len > 0 {
+                crate::barriers::title_transitions(list, &restore[..moved_len]);
             }
         };
         let found = (input(list, color), input(list, depth), input(list, vectors), output(list, out));
@@ -1887,6 +1901,9 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             return;
         };
         let map = Map { params: feature.params as *mut Params, layout: ngx.layout };
+        let hdr = ctx.flags & FFX_HDR != 0;
+        let prepared_sharpen = crate::sharpen::prepare(list, out, hdr);
+        let dlss_out = prepared_sharpen.as_ref().map_or(out, crate::sharpen::Prepared::target);
         crate::cardzones::own(list, CARD_UPSCALING);
         let use_masks = want_bias_mask() && !BIAS_MASK_REFUSED.load(Relaxed);
         let bias_ptr = if use_masks {
@@ -1918,7 +1935,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             }
             let reset = feature.history.needs_reset(dispatch, reset);
             map.set_resource(c"Color", color);
-            map.set_resource(c"Output", out);
+            map.set_resource(c"Output", dlss_out);
             map.set_resource(c"Depth", depth);
             map.set_resource(c"MotionVectors", vectors);
             map.set_resource(c"ExposureTexture", exposure.unwrap_or(std::ptr::null_mut()));
@@ -1956,6 +1973,15 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             feature.history.evaluated(dispatch, result);
             (result, reset)
         };
+        if succeeded(result) {
+            if let Some(prepared) = prepared_sharpen {
+                prepared.sharpen(list, state, out);
+            } else {
+                crate::sharpen::note_dlss(hdr);
+            }
+        } else if let Some(prepared) = prepared_sharpen {
+            prepared.abort(list);
+        }
         restore_barriers(list);
         // NGX left the list in a state of its own.
         state.after_foreign(list);
@@ -1965,7 +1991,6 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             EVALUATED.fetch_add(1, Relaxed);
             RESETS.fetch_add(u64::from(reset), Relaxed);
             code = FFX_OK;
-            crate::sharpen::record(list, state, out, ctx.flags & FFX_HDR != 0);
             // The frame's depth, motion vectors and camera, for the frame
             // generated at its present.
             crate::dlssfg::dispatched(

@@ -55,7 +55,10 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::Interface;
 
-use crate::barriers::{ACCESS_COPY_DEST, ACCESS_COPY_SOURCE, LAYOUT_COMMON, LAYOUT_UNORDERED_ACCESS};
+use crate::barriers::{
+    ACCESS_COMMON, ACCESS_SHADER_RESOURCE, ACCESS_UNORDERED_ACCESS, LAYOUT_COMMON, LAYOUT_SHADER_RESOURCE,
+    LAYOUT_UNORDERED_ACCESS, SYNC_ALL, SYNC_COMPUTE_SHADING,
+};
 use crate::host::HostList;
 
 /// The strength asked for, 0 (off) to 1, as an `f32`'s bits.
@@ -339,7 +342,7 @@ impl Pass {
             MipLevels: 1,
             Alignment: 0,
             Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
-            Flags: D3D12_RESOURCE_FLAG_NONE,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
             ..*desc
         };
         let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
@@ -392,77 +395,155 @@ fn usable(device: &ID3D12Device, format: DXGI_FORMAT) -> bool {
         && support.Support2.0 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE.0 != 0
 }
 
-/// A DLSS evaluation was recorded into `list` (`crate::dlss` `dispatch`),
-/// writing `output` (the host texture of the title's output) in linear HDR
-/// (`hdr`, the context's FFX_HDR) or not: where a strength is asked, the
-/// pass is recorded behind it (module comment), and the title's state is
-/// set again by its next draw or dispatch.
-pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, output: *mut c_void, hdr: bool) {
+/// Prepared zero-copy NIS sharpening target: DLSS renders directly into
+/// `scratch` (in `LAYOUT_UNORDERED_ACCESS`), then [`Prepared::sharpen`]
+/// transitions `scratch` once to `LAYOUT_SHADER_RESOURCE` and runs NIS
+/// writing directly into the title's `output` (already in UAV state),
+/// avoiding a full-frame 4K `CopyTextureRegion` and output barriers.
+pub(crate) struct Prepared {
+    pass: &'static Pass,
+    pipeline: &'static ID3D12PipelineState,
+    scratch: ID3D12Resource,
+    width: u32,
+    height: u32,
+    format: DXGI_FORMAT,
+    strength: f32,
+    hdr: bool,
+}
+
+impl Prepared {
+    /// Raw `ID3D12Resource*` for DLSS to write its upscaled picture into.
+    pub(crate) fn target(&self) -> *mut c_void {
+        self.scratch.as_raw()
+    }
+
+    /// Runs NIS sharpening reading from `self.scratch` (written by DLSS) and
+    /// writing directly into the title's `output` (already in UAV layout).
+    pub(crate) fn sharpen(self, list: &HostList, state: &mut crate::draw::State, output: *mut c_void) {
+        note_dlss(self.hdr);
+        // SAFETY: the host texture of the title's output, alive while the
+        // title's resource is, through this call.
+        let Some(output) = (unsafe { ID3D12Resource::from_raw_borrowed(&output) }) else {
+            self.abort(list);
+            return;
+        };
+        let Some(host) = crate::host::host() else {
+            self.abort(list);
+            return;
+        };
+        let constants = config(self.strength, self.width, self.height, self.hdr);
+        let slot = self.pass.next.fetch_add(1, Relaxed) % (VIEWS / 2) * 2;
+        let cpu = |at: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: self.pass.cpu + ((slot + at) * self.pass.step) as usize };
+        let read = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: self.format,
+            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture2D: D3D12_TEX2D_SRV { MostDetailedMip: 0, MipLevels: 1, ..Default::default() },
+            },
+        };
+        let write = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+            Format: self.format,
+            ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
+            Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_UAV { MipSlice: 0, PlaneSlice: 0 } },
+        };
+        let to_srv = crate::barriers::texture(
+            &self.scratch,
+            FIRST,
+            [SYNC_ALL, SYNC_COMPUTE_SHADING],
+            [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+            [LAYOUT_UNORDERED_ACCESS, LAYOUT_SHADER_RESOURCE],
+        );
+        let to_common = crate::barriers::texture(
+            &self.scratch,
+            FIRST,
+            [SYNC_COMPUTE_SHADING, SYNC_ALL],
+            [ACCESS_SHADER_RESOURCE, ACCESS_COMMON],
+            [LAYOUT_SHADER_RESOURCE, LAYOUT_COMMON],
+        );
+        crate::cardzones::own(list, "layer: NIS sharpening of DLSS's picture");
+        #[cfg(feature = "diagnostics")]
+        list.note_op(|| "NIS sharpening (ours, zero-copy): DLSS output sharpened directly into title output".to_owned());
+        let l = &list.list;
+        // SAFETY: an open list; slots of our heap; the output, live, and our
+        // scratch texture, which the list keeps; our heap, root signature and
+        // pipeline, live as long as the process; constants of the root
+        // signature's count.
+        unsafe {
+            host.device.CreateShaderResourceView(&self.scratch, Some(&read), cpu(0));
+            crate::shows::wrote(cpu(0), Some(&self.scratch), "as NIS's view of DLSS's upscaled picture");
+            host.device.CreateUnorderedAccessView(output, None::<&ID3D12Resource>, Some(&write), cpu(1));
+            crate::shows::wrote(cpu(1), Some(output), "as NIS's view of the upscaled picture");
+            crate::barriers::record_textures(l, &[to_srv]);
+            l.SetDescriptorHeaps(&[Some(self.pass.views.clone())]);
+            l.SetComputeRootSignature(&self.pass.root);
+            l.SetPipelineState(self.pipeline);
+            l.SetComputeRoot32BitConstants(0, CONSTANTS, (&raw const constants).cast(), 0);
+            l.SetComputeRootDescriptorTable(1, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: self.pass.gpu + u64::from(slot * self.pass.step) });
+            l.Dispatch(self.width.div_ceil(BLOCK), self.height.div_ceil(BLOCK), 1);
+            crate::barriers::record_textures(l, &[to_common]);
+        }
+        list.keep(&self.scratch);
+        state.after_foreign(list);
+        PASSES.fetch_add(1, Relaxed);
+    }
+
+    /// Restores `self.scratch` to `LAYOUT_COMMON` if DLSS evaluation failed
+    /// after [`prepare`] transitioned it to `LAYOUT_UNORDERED_ACCESS`.
+    pub(crate) fn abort(self, list: &HostList) {
+        let to_common = crate::barriers::texture(
+            &self.scratch,
+            FIRST,
+            [SYNC_ALL, SYNC_ALL],
+            [ACCESS_UNORDERED_ACCESS, ACCESS_COMMON],
+            [LAYOUT_UNORDERED_ACCESS, LAYOUT_COMMON],
+        );
+        crate::barriers::record_textures(&list.list, &[to_common]);
+        list.keep(&self.scratch);
+    }
+}
+
+/// Notes that a DLSS evaluation ran (for status/diagnostics when sharpening is off).
+pub(crate) fn note_dlss(hdr: bool) {
     LAST_DLSS.store(crate::frame::current().max(1), Relaxed);
     HDR.store(hdr, Relaxed);
+}
+
+/// Prepares a zero-copy scratch target before DLSS evaluates, if NIS sharpening
+/// is active and usable for `output`'s size and format. Returns `None` when
+/// sharpening is off or unavailable (DLSS then writes straight into `output`).
+pub(crate) fn prepare(list: &HostList, output: *mut c_void, hdr: bool) -> Option<Prepared> {
     let strength = strength();
     if strength <= 0.0 || GIVEN_UP.get().is_some() {
-        return;
+        return None;
     }
     // SAFETY: the host texture of the title's output, alive while the
     // title's resource is, through this call.
-    let Some(output) = (unsafe { ID3D12Resource::from_raw_borrowed(&output) }) else { return };
-    let Some(host) = crate::host::host() else { return };
-    let Some(pass) = pass(&host.device) else { return };
-    let Some(pipeline) = pass.pipeline(&host.device, hdr) else { return };
+    let output = unsafe { ID3D12Resource::from_raw_borrowed(&output) }?;
+    let host = crate::host::host()?;
+    let pass = pass(&host.device)?;
+    let pipeline = pass.pipeline(&host.device, hdr)?;
     // SAFETY: a live resource.
     let desc = unsafe { output.GetDesc() };
-    let Some(copy) = pass.copy(&host.device, &desc, hdr) else { return };
-    let (width, height) = (desc.Width as u32, desc.Height);
-    let constants = config(strength, width, height, hdr);
-    let slot = pass.next.fetch_add(1, Relaxed) % (VIEWS / 2) * 2;
-    let cpu = |at: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: pass.cpu + ((slot + at) * pass.step) as usize };
-    let read = D3D12_SHADER_RESOURCE_VIEW_DESC {
-        Format: desc.Format,
-        ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
-        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-            Texture2D: D3D12_TEX2D_SRV { MostDetailedMip: 0, MipLevels: 1, ..Default::default() },
-        },
-    };
-    let write = D3D12_UNORDERED_ACCESS_VIEW_DESC {
-        Format: desc.Format,
-        ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
-        Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_UAV { MipSlice: 0, PlaneSlice: 0 } },
-    };
-    let location = |texture: &ID3D12Resource| D3D12_TEXTURE_COPY_LOCATION {
-        // SAFETY: a borrowed pointer the location never releases.
-        pResource: unsafe { std::mem::transmute_copy(texture) },
-        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
-    };
-    let [output_there, output_back] = crate::barriers::around(output, FIRST, LAYOUT_UNORDERED_ACCESS, ACCESS_COPY_SOURCE);
-    let [copy_there, copy_back] = crate::barriers::around(&copy, FIRST, LAYOUT_COMMON, ACCESS_COPY_DEST);
-    crate::cardzones::own(list, "layer: NIS sharpening of DLSS's picture");
-    #[cfg(feature = "diagnostics")]
-    list.note_op(|| "NIS sharpening (ours): DLSS's output copied, sharpened back into it".to_owned());
-    let l = &list.list;
-    // SAFETY: an open list; slots of our heap; the output, live, and our
-    // texture, which the list keeps; our heap, root signature and pipeline,
-    // live as long as the process; constants of the root signature's count.
-    unsafe {
-        host.device.CreateShaderResourceView(&copy, Some(&read), cpu(0));
-        crate::shows::wrote(cpu(0), Some(&copy), "as NIS's view of its copy of the upscaled picture");
-        host.device.CreateUnorderedAccessView(output, None::<&ID3D12Resource>, Some(&write), cpu(1));
-        crate::shows::wrote(cpu(1), Some(output), "as NIS's view of the upscaled picture");
-        crate::barriers::record_textures(l, &[output_there, copy_there]);
-        l.CopyTextureRegion(&location(&copy), 0, 0, 0, &location(output), None);
-        crate::barriers::record_textures(l, &[output_back, copy_back]);
-        l.SetDescriptorHeaps(&[Some(pass.views.clone())]);
-        l.SetComputeRootSignature(&pass.root);
-        l.SetPipelineState(pipeline);
-        l.SetComputeRoot32BitConstants(0, CONSTANTS, (&raw const constants).cast(), 0);
-        l.SetComputeRootDescriptorTable(1, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: pass.gpu + u64::from(slot * pass.step) });
-        l.Dispatch(width.div_ceil(BLOCK), height.div_ceil(BLOCK), 1);
-    }
-    list.keep(&copy);
-    state.after_foreign(list);
-    PASSES.fetch_add(1, Relaxed);
+    let scratch = pass.copy(&host.device, &desc, hdr)?;
+    let to_uav = crate::barriers::texture(
+        &scratch,
+        FIRST,
+        [SYNC_ALL, SYNC_ALL],
+        [ACCESS_COMMON, ACCESS_UNORDERED_ACCESS],
+        [LAYOUT_COMMON, LAYOUT_UNORDERED_ACCESS],
+    );
+    crate::barriers::record_textures(&list.list, &[to_uav]);
+    Some(Prepared {
+        pass,
+        pipeline,
+        scratch,
+        width: desc.Width as u32,
+        height: desc.Height,
+        format: desc.Format,
+        strength,
+        hdr,
+    })
 }
 
 /// For the settings menu: which sharpener runs, or why none.
