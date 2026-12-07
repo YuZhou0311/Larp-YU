@@ -473,6 +473,15 @@ pub(super) fn recorded(last: &HostList, copies: Vec<Copy>, frame: u64) {
 }
 
 /// The hash of the object's title memory now; `None` if not readable.
+const MAX_RETAINED_SCRATCH: usize = 1024 * 1024;
+
+fn shrink_scratch(buf: &mut Vec<u8>) {
+    if buf.capacity() > MAX_RETAINED_SCRATCH {
+        buf.clear();
+        buf.shrink_to(MAX_RETAINED_SCRATCH);
+    }
+}
+
 fn title_hash(rb: &Readback) -> Option<[u8; 32]> {
     thread_local! {
         static SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -480,7 +489,9 @@ fn title_hash(rb: &Readback) -> Option<[u8; 32]> {
     SCRATCH.with(|s| {
         let mut s = s.borrow_mut();
         s.resize(rb.len, 0);
-        crate::host::read_title(rb.start as *const u8, &mut s).then(|| *blake3::hash(&s).as_bytes())
+        let hash = crate::host::read_title(rb.start as *const u8, &mut s).then(|| *blake3::hash(&s).as_bytes());
+        shrink_scratch(&mut s);
+        hash
     })
 }
 
@@ -843,4 +854,24 @@ pub(super) fn report(frames: f64) {
         ever[VERIFY_EQUAL] + ever[VERIFY_DIFFERENT],
         ever[VERIFY_DIFFERENT],
     );
+}
+
+#[cfg(test)]
+mod scratch_tests {
+    use super::*;
+
+    #[test]
+    fn shrink_scratch_drops_oversized_capacity_only() {
+        let mut small = Vec::with_capacity(64 * 1024);
+        small.resize(64 * 1024, 1);
+        shrink_scratch(&mut small);
+        assert!(small.capacity() <= MAX_RETAINED_SCRATCH);
+        assert_eq!(small.len(), 64 * 1024);
+
+        let mut big = Vec::with_capacity(MAX_RETAINED_SCRATCH + 4096);
+        big.resize(MAX_RETAINED_SCRATCH + 1, 1);
+        shrink_scratch(&mut big);
+        assert!(big.is_empty());
+        assert!(big.capacity() <= MAX_RETAINED_SCRATCH);
+    }
 }
