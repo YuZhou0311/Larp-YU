@@ -305,14 +305,14 @@ fn holds(layout: u32, access: u32) -> bool {
 pub(crate) fn bracket(texture: &crate::resource::HostTexture, access: u32) -> (Vec<Texture>, Vec<Texture>) {
     let mut there = Vec::new();
     let mut back = Vec::new();
-    for (sub, layout) in texture.layouts() {
+    texture.for_each_layout(|sub, layout| {
         if holds(layout, access) {
-            continue;
+            return;
         }
         let [to, from] = around(&texture.texture, sub, layout, access);
         there.push(to);
         back.push(from);
-    }
+    });
     #[cfg(feature = "diagnostics")]
     stats::add(stats::BRACKETS, there.len() as u64);
     (there, back)

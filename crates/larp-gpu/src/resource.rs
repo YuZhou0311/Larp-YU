@@ -1244,6 +1244,17 @@ impl Layouts {
     }
 }
 
+/// Visits compact or per-subresource layouts without building a Vec.
+fn visit_layouts(all: u32, each: &[u32], mut visit: impl FnMut([u32; 6], u32)) {
+    if each.is_empty() {
+        visit(crate::barriers::WHOLE, all);
+    } else {
+        for (i, &layout) in each.iter().enumerate() {
+            visit([i as u32, 0, 0, 0, 0, 0], layout);
+        }
+    }
+}
+
 /// What a title texture has on the host: its host copy and, for a depth
 /// texture shaders also write, the colour twin.
 pub(crate) type Made = (std::sync::Arc<HostTexture>, Option<std::sync::Arc<Twin>>);
@@ -1986,9 +1997,16 @@ impl HostTexture {
         self.rest
     }
 
-    /// The layout each of its subresources has after the lists submitted
-    /// so far ([`HostTexture::layouts`]), as barrier ranges: the whole
-    /// texture, or each subresource by its index.
+    /// Visits the compact or per-subresource layouts under the texture's lock
+    /// without allocating the temporary Vec returned by `layouts`.
+    /// Each item is a whole-texture or one-subresource barrier range.
+
+    pub(crate) fn for_each_layout(&self, visit: impl FnMut([u32; 6], u32)) {
+        let layouts = self.layouts.lock().unwrap_or_else(|e| e.into_inner());
+        visit_layouts(layouts.all, &layouts.each, visit);
+    }
+
+    /// Returns the texture's layouts as barrier ranges in an allocated Vec.
     pub(crate) fn layouts(&self) -> Vec<([u32; 6], u32)> {
         let layouts = self.layouts.lock().unwrap_or_else(|e| e.into_inner());
         if layouts.each.is_empty() {
@@ -3602,6 +3620,17 @@ static RESOURCE_FUNCTIONS: Table<32> = {
 #[cfg(test)]
 mod texture_at_cache_tests {
     use super::*;
+
+    #[test]
+    fn layout_visiting_preserves_whole_and_per_subresource_ranges() {
+        let mut got = Vec::new();
+        visit_layouts(7, &[], |sub, layout| got.push((sub, layout)));
+        assert_eq!(got, vec![(crate::barriers::WHOLE, 7)]);
+
+        got.clear();
+        visit_layouts(7, &[2, 4], |sub, layout| got.push((sub, layout)));
+        assert_eq!(got, vec![([0, 0, 0, 0, 0, 0], 2), ([1, 0, 0, 0, 0, 0], 4)]);
+    }
 
     #[test]
     fn texture_at_cache_defaults_off_and_honors_enable_values() {
