@@ -703,6 +703,46 @@ pub(crate) fn pcl_marker(frame: u64, kind: u32) -> i32 {
 
 // Frame generation at the present.
 
+/// Gap between tagged presents above which DLSS-G optical flow history is reset.
+const STALL_RESET_GAP: std::time::Duration = std::time::Duration::from_millis(100);
+/// Consecutive presents with status 0 and <= 1 frame shown before auto-rearming DLSS-G.
+const STUCK_FRAMES: u32 = 90;
+/// Cap on auto-rearm attempts (avoids cycling while the window is unfocused).
+const MAX_REARM_TRIES: u32 = 3;
+
+/// Whether a `slDLSSGGetState` return code populated valid state (`RESULT_OK`
+/// or `RESULT_WARN_OUT_OF_VRAM`, matching `slDLSSGSetOptions`).
+fn dlssg_state_ok(code: i32) -> bool {
+    code == abi::RESULT_OK || code == abi::RESULT_WARN_OUT_OF_VRAM
+}
+
+/// Whether `slSetConstants` should force `reset = TRUE` because FG is resuming
+/// from off or following a present gap longer than [`STALL_RESET_GAP`].
+fn should_reset_constants(was_on: bool, gap: Option<std::time::Duration>) -> bool {
+    !was_on || gap.is_some_and(|d| d > STALL_RESET_GAP)
+}
+
+/// Updates the stuck-FG watchdog after `slDLSSGGetState`. Returns `true` when
+/// DLSS-G should be cycled off/on to recover from a silent 1x stall.
+fn stuck_step(stuck: &mut u32, rearm_tries: &mut u32, status: u32, presented: u32) -> bool {
+    if presented > 1 {
+        *stuck = 0;
+        *rearm_tries = 0;
+        return false;
+    }
+    if status != 0 {
+        *stuck = 0;
+        return false;
+    }
+    *stuck = stuck.saturating_add(1);
+    if *stuck >= STUCK_FRAMES && *rearm_tries < MAX_REARM_TRIES {
+        *stuck = 0;
+        *rearm_tries += 1;
+        return true;
+    }
+    false
+}
+
 #[derive(Default)]
 struct State {
     /// Frame generation on, and the frames generated to each it was asked.
@@ -714,6 +754,14 @@ struct State {
     most: u32,
     /// True after `slDLSSGSetOptions` stepped down from a rejected higher count.
     stepped_down: bool,
+    /// Timestamp of the last tagged present (used to force reset after stalls).
+    last_tagged: Option<std::time::Instant>,
+    /// Consecutive presents with status 0 and <= 1 frame shown.
+    stuck: u32,
+    /// Number of auto-rearm cycles attempted since the last >1x present.
+    rearm_tries: u32,
+    /// Set by `after_present` when a silent 1x stall triggers a rearm cycle.
+    rearm_pending: bool,
     /// The input copies tagged last: kept until a later present.
     kept: Vec<Box<dyn std::any::Any + Send>>,
     /// Render, motion-vector and output sizes of the last usable present.
@@ -748,6 +796,7 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
         if wanted != 0 {
             once!(warn, "Streamline: a present without a Reflex frame number (Reflex refused?): frame generation needs Reflex");
         }
+        state.last_tagged = None;
         switch(functions, state, false, wanted, size);
         return;
     }
@@ -759,7 +808,13 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
     let sizes = inputs.as_ref().map(|f| [f.render, f.vectors_size, size]);
     let tagged = inputs.as_ref().is_some_and(|f| {
-        let constants = f.constants(previous_sizes != sizes);
+        let now = std::time::Instant::now();
+        let gap = state.last_tagged.map(|t| now.saturating_duration_since(t));
+        let mut constants = f.constants(previous_sizes != sizes);
+        if should_reset_constants(state.on && !state.rearm_pending, gap) {
+            constants.reset = abi::TRUE;
+        }
+        state.last_tagged = Some(now);
         // SAFETY: constants for this frame and viewport.
         let code = unsafe { (sl.set_constants)(&constants, token, &viewport) };
         if code != 0 {
@@ -794,6 +849,9 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
         );
         true
     });
+    if !tagged {
+        state.last_tagged = None;
+    }
     if !tagged && state.on {
         // A menu, load or rejected input invalidates the previous tags.
         let tags = [abi::BUFFER_DEPTH, abi::BUFFER_MOTION_VECTORS]
@@ -828,7 +886,7 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
         // SAFETY: a structure to fill, options informing the estimate.
         let code = functions.dlssg_get_state.map_or(-1, |get| unsafe { get(&viewport, &mut s, &options) });
         crate::mfg::try_unlock_loaded_providers();
-        let native_most = if code == 0 { s.num_frames_to_generate_max.clamp(1, 5) } else { 1 };
+        let native_most = if dlssg_state_ok(code) { s.num_frames_to_generate_max.clamp(1, 5) } else { 1 };
         state.native_most = native_most;
         state.most = crate::mfg::effective_max_generated(native_most).clamp(1, 5);
         tracing::info!(most = state.most, native_most, code, "Streamline: DLSS Frame Generation: most frames generated to each on this card");
@@ -839,7 +897,8 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
         }
     }
     let generated = if on { wanted.min(state.most.max(1)) } else { 0 };
-    if on == state.on && generated == state.generated {
+    let rearm = std::mem::take(&mut state.rearm_pending);
+    if !rearm && on == state.on && generated == state.generated {
         return;
     }
     if on {
@@ -856,6 +915,16 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
         // SAFETY: filled options for viewport 0, on the presenting thread.
         unsafe { set_options(&viewport, &options) }
     };
+    if rearm && state.on && on {
+        let off_code = try_set(false, 0);
+        tracing::warn!(
+            off_code,
+            attempt = state.rearm_tries,
+            "Streamline: cycling DLSS Frame Generation off/on after silent 1x stall"
+        );
+        state.on = false;
+        state.generated = 0;
+    }
     let was_on = state.on;
     let code = try_set(on, generated);
     tracing::info!(on, times = if on { generated + 1 } else { 1 }, code, result = abi::result_name(code), "Streamline: DLSS Frame Generation switched");
@@ -928,10 +997,11 @@ pub(crate) fn after_present() {
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
     // SAFETY: a structure to fill, no options.
     let code = unsafe { get_state(&viewport, &mut state, std::ptr::null()) };
-    if code != 0 {
+    if !dlssg_state_ok(code) {
         return;
     }
-    FG_PER.store(state.num_frames_actually_presented.max(1), Relaxed);
+    let shown = state.num_frames_actually_presented.max(1);
+    FG_PER.store(shown, Relaxed);
     SHOWN.fetch_add(u64::from(state.num_frames_actually_presented), Relaxed);
     let before = FG_STATUS.swap(state.status, Relaxed);
     if state.status != before {
@@ -939,6 +1009,12 @@ pub(crate) fn after_present() {
             status = format_args!("{:#x}", state.status),
             "Streamline: DLSS Frame Generation status changed (0 ok, 1 output too small, 2 Reflex not seen, 4 HDR format, 8 constants invalid, 16 back buffer index not asked)"
         );
+    }
+    let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(s) = guard.as_mut().filter(|s| s.on)
+        && stuck_step(&mut s.stuck, &mut s.rearm_tries, state.status, state.num_frames_actually_presented)
+    {
+        s.rearm_pending = true;
     }
 }
 
@@ -950,15 +1026,20 @@ pub(crate) fn resizing() {
     }
     let Some(set_options) = FUNCTIONS.get().and_then(|f| f.dlssg_set_options) else { return };
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(s) = state.as_mut().filter(|s| s.on) {
-        let options = abi::DlssgOptions::new(abi::DLSSG_OFF);
-        let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
-        // SAFETY: filled options.
-        unsafe { set_options(&viewport, &options) };
-        s.on = false;
-        s.generated = 0;
+    if let Some(s) = state.as_mut() {
+        s.last_tagged = None;
+        s.stuck = 0;
+        s.rearm_pending = false;
         s.previous_sizes = None;
-        FG_PER.store(1, Relaxed);
+        if s.on {
+            let options = abi::DlssgOptions::new(abi::DLSSG_OFF);
+            let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
+            // SAFETY: filled options.
+            unsafe { set_options(&viewport, &options) };
+            s.on = false;
+            s.generated = 0;
+            FG_PER.store(1, Relaxed);
+        }
     }
 }
 
@@ -1032,5 +1113,43 @@ mod tests {
         let sl_variant = Path::new(r"c:/larp/bin/streamline/");
         assert_eq!(plugin_search_paths(sl, Some(sl_variant)).len(), 1);
         assert_eq!(plugin_search_paths(sl, None).len(), 1);
+    }
+
+    #[test]
+    fn dlssg_state_ok_accepts_ok_and_vram_warning_only() {
+        assert!(dlssg_state_ok(abi::RESULT_OK));
+        assert!(dlssg_state_ok(abi::RESULT_WARN_OUT_OF_VRAM));
+        assert!(!dlssg_state_ok(-1));
+        assert!(!dlssg_state_ok(1));
+    }
+
+    #[test]
+    fn should_reset_constants_on_resume_and_stall_gaps() {
+        assert!(should_reset_constants(false, Some(std::time::Duration::from_millis(16))));
+        assert!(should_reset_constants(true, Some(std::time::Duration::from_millis(150))));
+        assert!(!should_reset_constants(true, Some(std::time::Duration::from_millis(16))));
+        assert!(!should_reset_constants(true, None));
+    }
+
+    #[test]
+    fn stuck_step_rearms_after_threshold_up_to_cap_and_resets_when_generating() {
+        let (mut stuck, mut tries) = (0, 0);
+        for attempt in 1..=MAX_REARM_TRIES {
+            for _ in 0..(STUCK_FRAMES - 1) {
+                assert!(!stuck_step(&mut stuck, &mut tries, 0, 1));
+            }
+            assert!(stuck_step(&mut stuck, &mut tries, 0, 1));
+            assert_eq!(tries, attempt);
+        }
+        // Further stuck frames are capped until FG actually generates >1 frame.
+        for _ in 0..(STUCK_FRAMES * 2) {
+            assert!(!stuck_step(&mut stuck, &mut tries, 0, 1));
+        }
+        assert_eq!(tries, MAX_REARM_TRIES);
+        // Non-zero status does not trigger rearm; generating >1 resets both counters.
+        assert!(!stuck_step(&mut stuck, &mut tries, 0, 2));
+        assert_eq!((stuck, tries), (0, 0));
+        assert!(!stuck_step(&mut stuck, &mut tries, 2, 1));
+        assert_eq!(stuck, 0);
     }
 }
