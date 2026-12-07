@@ -88,10 +88,12 @@ pub const BARRIERS: u32 = 256;
 /// Merges contiguous provably non-wrapping scalar `rawBufferLoad.f32` calls
 /// into wide `mask = 3/7/15` loads.
 pub const COALESCE: u32 = 512;
+/// Native SM 6.2 16-bit float (`half`) lowering where the host supports it.
+pub const NATIVE_F16: u32 = 1024;
 /// The passes over the module.
 pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIXED | LICM | COALESCE;
 /// Every pass.
-pub const ALL: u32 = MODULE | FIRST;
+pub const ALL: u32 = MODULE | FIRST | NATIVE_F16;
 
 /// Static IEEE-754 properties of an `f32` SSA value for bit-exact
 /// `v_mul_legacy_f32` select folding.
@@ -502,6 +504,28 @@ fn signed(bits: u32, x: u64) -> i64 {
     } else {
         x as i64
     }
+}
+
+/// Decodes IEEE-754 binary16 bits into `f32` (preserving Inf/NaN classification).
+fn f16_to_f32(bits: u16) -> f32 {
+    let sign = u32::from(bits & 0x8000) << 16;
+    let exp = u32::from((bits >> 10) & 0x1F);
+    let mant = u32::from(bits & 0x03FF);
+    let out = if exp == 0 {
+        if mant == 0 {
+            sign
+        } else {
+            let shift = mant.leading_zeros() - 21;
+            let e = 127 - 14 - shift;
+            let m = (mant << (shift + 13)) & 0x7F_FFFF;
+            sign | (e << 23) | m
+        }
+    } else if exp == 0x1F {
+        sign | 0x7F80_0000 | (mant << 13) | u32::from(mant != 0)
+    } else {
+        sign | ((exp + 112) << 23) | (mant << 13)
+    };
+    f32::from_bits(out)
 }
 
 /// What `v` stands for after the replacements so far.
@@ -2086,12 +2110,11 @@ impl Module {
                 let (V::Const(x), V::Const(y)) = (a, b) else {
                     return None;
                 };
-                let (Const::Float(x), Const::Float(y)) =
-                    (&self.consts[x as usize].1, &self.consts[y as usize].1)
-                else {
-                    return None;
+                let (x, y) = match (&self.consts[x as usize].1, &self.consts[y as usize].1) {
+                    (Const::Float(x), Const::Float(y)) => (f32::from_bits(*x), f32::from_bits(*y)),
+                    (Const::Half(x), Const::Half(y)) => (f16_to_f32(*x), f16_to_f32(*y)),
+                    _ => return None,
                 };
-                let (x, y) = (f32::from_bits(*x), f32::from_bits(*y));
                 let unordered = x.is_nan() || y.is_nan();
                 // Bits 0-2 of a predicate: equal, greater, less; bit 3:
                 // or unordered.
@@ -2752,6 +2775,7 @@ impl Module {
     fn const_bitcast(&mut self, v: V, from: Ty, to: Ty) -> Option<V> {
         let V::Const(c) = v else { return None };
         let to_float = matches!(self.types.get(to.0 as usize)?, TypeDef::Float);
+        let to_half = matches!(self.types.get(to.0 as usize)?, TypeDef::Half);
         match self.consts.get(c as usize)?.1 {
             Const::Int(bits) if to_float && self.int_bits(from) == Some(32) => {
                 let b32 = bits as u32;
@@ -2760,8 +2784,14 @@ impl Module {
                 }
                 Some(self.f32(b32))
             }
+            Const::Int(bits) if to_half && self.int_bits(from) == Some(16) => {
+                Some(self.f16(bits as u16))
+            }
             Const::Float(bits) if self.int_bits(to) == Some(32) => {
                 Some(self.int_const(to, i64::from(bits as i32)))
+            }
+            Const::Half(bits) if self.int_bits(to) == Some(16) => {
+                Some(self.i16(bits))
             }
             Const::Undef => Some(self.undef(to)),
             _ => None,

@@ -125,7 +125,7 @@ use crate::native::{HwStage, NativeProgram, RootType};
 use crate::{ShaderError, io, ir, resource, structure};
 
 pub use sampler::StaticSampler;
-pub use lower::{host_uses_wave32, set_host_max_wave};
+pub use lower::{host_native16, host_uses_wave32, set_host_max_wave, set_host_native16};
 pub use rect::rect_list_gs;
 pub use shader::{
     BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SHIFT_STRUCTURE, SLOT_SHIFTS, SLOT_STRIDES,
@@ -323,6 +323,7 @@ pub fn w32_barrier_opt() -> bool {
 ///   256 eliminates redundant intra-block TGSM barriers (`LARP_W32_BARRIER_OPT`).
 ///   512 merges contiguous provably non-wrapping scalar `rawBufferLoad.f32`
 ///   calls into wide loads.
+///   1024 native SM 6.2 16-bit float ops where the host supports them.
 ///
 /// Part of the translation: the shader cache keys on it (`larp-gpu`'s
 /// does).

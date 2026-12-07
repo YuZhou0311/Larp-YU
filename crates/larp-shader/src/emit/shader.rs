@@ -955,6 +955,8 @@ impl Shader {
             }
         } else if self.m.usage().native16 {
             self.flags |= flags::LOW_PRECISION | flags::NATIVE_LOW_PRECISION;
+        } else {
+            self.flags &= !(flags::LOW_PRECISION | flags::NATIVE_LOW_PRECISION);
         }
         // Adaptive Wave32 Mesh LocalSize=32 folding (must run after optimise() and before
         // metadata/PSV0 emission so declared threads match the folded module).
