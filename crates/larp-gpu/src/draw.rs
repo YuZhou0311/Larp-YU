@@ -7013,9 +7013,35 @@ impl State {
         let exempt = based
             .and(p.stages.first())
             .and_then(|stage| crate::indirect::bounded(stage.shader.hash.as_str()));
-        let parts = based
-            .filter(|_| exempt.is_none())
-            .zip(host_signature(DISPATCH, crate::indirect::PART_BYTES as u32));
+        let parts = based.filter(|_| exempt.is_none());
+        let split_signature = parts.and_then(|part| {
+            p.split_signature
+                .get_or_init(|| {
+                    let device = &crate::host::host()?.device;
+                    match crate::indirect::split_signature(device, &p.root, part) {
+                        Ok(signature) => {
+                            #[cfg(feature = "diagnostics")]
+                            crate::passes::signature(&signature, DISPATCH);
+                            once!("large compute dispatches: using GPU-counted ExecuteIndirect");
+                            Some(signature)
+                        }
+                        Err(error) => {
+                            once!(%error, "large compute dispatches: using individual commands");
+                            None
+                        }
+                    }
+                })
+                .as_ref()
+        });
+        let fallback_signature = if parts.is_some() && split_signature.is_none() {
+            let Some(signature) = host_signature(DISPATCH, 12) else {
+                why("no host split dispatch signature");
+                return false;
+            };
+            Some(signature)
+        } else {
+            None
+        };
         let (bounded, at) = {
             args.refresh(list, arguments, len, Ask::sized(Who::Indirect, len));
             if let Some((s, at)) = &counter {
@@ -7103,14 +7129,24 @@ impl State {
         // SAFETY: an open list with everything set; the scratch buffer and
         // host copies are kept alive by the list, and the signature is cached.
         unsafe {
-            if let Some(((param, dword), signature)) = &parts {
+            if let Some(signature) = split_signature {
+                list.keep(signature);
+                list.list.ExecuteIndirect(
+                    signature,
+                    crate::indirect::SPLIT,
+                    &bounded,
+                    at,
+                    &bounded,
+                    at + crate::indirect::SPLIT_COUNT_OFFSET,
+                );
+            } else if let (Some((param, dword)), Some(signature)) = (parts, &fallback_signature) {
                 for part in 0..crate::indirect::SPLIT {
-                    list.list.SetComputeRoot32BitConstant(*param, part * crate::indirect::PART, *dword);
-                    let at = at + u64::from(part) * crate::indirect::PART_BYTES;
+                    list.list.SetComputeRoot32BitConstant(param, part * crate::indirect::PART, dword);
+                    // Skip the group-base DWORD at the start of the record.
+                    let at = at + u64::from(part) * crate::indirect::PART_BYTES + 4;
                     list.list.ExecuteIndirect(signature, 1, &bounded, at, None, 0);
                 }
-                list.list.SetComputeRoot32BitConstant(*param, 0, *dword);
-                self.sent.forget(true, *param);
+                list.list.SetComputeRoot32BitConstant(param, 0, dword);
             } else {
                 list.list.ExecuteIndirect(
                     &signature,
@@ -7122,6 +7158,9 @@ impl State {
                 )
             }
         };
+        if let Some((param, _)) = parts {
+            self.sent.forget(true, param);
+        }
         #[cfg(feature = "diagnostics")]
         crate::passrec::after(list, recorded);
         #[cfg(feature = "diagnostics")]
