@@ -178,6 +178,41 @@ static ASKED_GENERATOR: AtomicU32 = AtomicU32::new(0);
 /// `nvngx_dlssg.dll` loads on Ada/Blackwell are never frozen at 2x.)
 static OFFERED: [OnceLock<Result<u32, String>>; 4] = [const { OnceLock::new() }; 4];
 
+/// `NVSDK_NGX_Result_FAIL_FeatureNotSupported` / `InvalidParameter`.
+const NGX_FAIL_FEATURE_NOT_SUPPORTED: u32 = 0xBAD0_0001;
+const NGX_FAIL_INVALID_PARAMETER: u32 = 0xBAD0_0005;
+
+/// Runtime NGX multi-frame cap; lowered to `1` (`2x`) only when NGX returns
+/// `FeatureNotSupported` (`0xBAD0_0001`) at `> 1` during evaluation so we step
+/// down cleanly instead of giving up. Reset on resize or when the user changes
+/// generator/count settings.
+static DLSS_MAX_CAP: AtomicU32 = AtomicU32::new(MOST_GENERATED);
+
+fn reset_dlss_max_cap() {
+    DLSS_MAX_CAP.store(MOST_GENERATED, Relaxed);
+}
+
+fn should_step_down(each: u32, result: u32) -> bool {
+    each > 1 && result == NGX_FAIL_FEATURE_NOT_SUPPORTED
+}
+
+/// Applies an NGX evaluation result to [`DLSS_MAX_CAP`]. Only
+/// `FeatureNotSupported` (`0xBAD0_0001`) at multi-frame (`each > 1`) lowers the
+/// cap to `1` (`2x`); `InvalidParameter` (`0xBAD0_0005`) and all other errors
+/// leave `DLSS_MAX_CAP` unchanged.
+fn apply_dlss_step_down(each: u32, result: u32) -> bool {
+    if should_step_down(each, result) {
+        DLSS_MAX_CAP.store(1, Relaxed);
+        true
+    } else {
+        false
+    }
+}
+
+fn dlss_cap_limit(mfg_effective_max: u32) -> u32 {
+    mfg_effective_max.min(DLSS_MAX_CAP.load(Relaxed)).clamp(1, MOST_GENERATED)
+}
+
 /// The versions of FSR frame generation AMD's runtime offers on the card,
 /// newest first; and the one it runs for the last context made.
 static FSR_VERSIONS: OnceLock<Vec<String>> = OnceLock::new();
@@ -206,7 +241,7 @@ fn offered_by(generator: Generator) -> Result<u32, String> {
     }
     let raw = OFFERED[generator.index()].get().cloned().unwrap_or_else(|| Err(NO_UPSCALER.to_owned()))?;
     Ok(match generator {
-        Generator::Dlss => crate::mfg::effective_max_generated(raw).clamp(1, MOST_GENERATED),
+        Generator::Dlss => dlss_cap_limit(crate::mfg::effective_max_generated(raw)),
         _ => raw,
     })
 }
@@ -245,6 +280,7 @@ pub fn offered() -> Result<(Generator, u32), String> {
 /// any thread at any time; taken at the title's next present. What will be
 /// generated: `count` within what [`offered`] says, 0 where it offers none.
 pub fn ask(count: u32) -> u32 {
+    reset_dlss_max_cap();
     ASKED.store(count.min(MOST_GENERATED), Relaxed);
     wanted().1
 }
@@ -253,6 +289,7 @@ pub fn ask(count: u32) -> u32 {
 /// default, DLSS where it can generate, else FSR), from any thread at any
 /// time; taken at the title's next present.
 pub fn ask_generator(which: Option<u32>) {
+    reset_dlss_max_cap();
     ASKED_GENERATOR.store(
         match which {
             Some(n @ (1..=4)) => n,
@@ -1201,6 +1238,53 @@ fn take_due(waiting: &mut VecDeque<(Instant, Shown)>, now: Instant) -> Option<(S
     None
 }
 
+/// At 3x–6x, shifting every pending deadline by `shift` can push `Shown::Kept`
+/// into the next title present. Preserve the original title-frame deadline and
+/// distribute remaining pictures evenly between `start + shift` and it.
+fn anchor_deadlines(waiting: &mut VecDeque<(Instant, Shown)>, start: Instant, shift: Duration) {
+    let n = waiting.len() as u32;
+    if n >= 2 {
+        let first = start + shift;
+        let last = waiting.back().expect("non-empty waiting queue").0;
+        if let Some(span) = last.checked_duration_since(first) {
+            for (i, (at, _)) in waiting.iter_mut().enumerate() {
+                *at = first + span * (i as u32 + 1) / n;
+            }
+            return;
+        }
+    }
+    for (at, _) in waiting {
+        *at += shift;
+    }
+}
+
+/// Queues generated frames and the title's `Shown::Kept` at even slots from
+/// `base`. After `catch_up` has just presented the previous frame's
+/// `Kept`, `Generated(0)` is also queued after a full slot (`interval / (each + 2)`)
+/// so two presents never land `< 1 ms` apart and trigger VRR/LFC flicker.
+fn schedule_frame_pictures(
+    waiting: &mut VecDeque<(Instant, Shown)>,
+    base: Instant,
+    interval: Duration,
+    each: u32,
+    after_catch_up: bool,
+) {
+    let each = each.max(1);
+    if after_catch_up {
+        let step = interval / (each + 2);
+        for k in 0..each {
+            waiting.push_back((base + step * (k + 1), Shown::Generated(k as usize)));
+        }
+        waiting.push_back((base + step * (each + 1), Shown::Kept));
+    } else {
+        let step = interval / (each + 1);
+        for k in 1..each {
+            waiting.push_back((base + step * k, Shown::Generated(k as usize)));
+        }
+        waiting.push_back((base + step * each, Shown::Kept));
+    }
+}
+
 #[cfg(test)]
 #[test]
 fn late_pacer_skips_only_superseded_generated_pictures() {
@@ -1431,9 +1515,11 @@ impl Presenting {
     }
 
     /// The title's next frame is here: of what still waits, the generated
-    /// pictures are let go and the title's own picture is shown now.
-    fn catch_up(&mut self, host: &Host) {
+    /// pictures are let go and the title's own picture is shown now. Returns
+    /// whether `Shown::Kept` was presented during catch-up.
+    fn catch_up(&mut self, host: &Host) -> bool {
         self.anchor = None;
+        let mut presented_kept = false;
         let waiting = std::mem::take(&mut self.waiting);
         for (_, shown) in waiting {
             match shown {
@@ -1443,9 +1529,11 @@ impl Presenting {
                 Shown::Kept => {
                     LATE.fetch_add(1, Relaxed);
                     self.show(host, Shown::Kept);
+                    presented_kept = true;
                 }
             }
         }
+        presented_kept
     }
 
     /// Waits until every list of ours has run (bounded: a removed device
@@ -2016,7 +2104,7 @@ pub(crate) fn present(
         p.swap_chain = swap_chain.clone();
     }
     // What still waits is shown in the window as it was when it was made.
-    p.catch_up(host);
+    let catch_up_at = p.catch_up(host).then(Instant::now);
     p.window = (window, format);
     TITLE_FRAMES.fetch_add(1, Relaxed);
     let now = Instant::now();
@@ -2099,6 +2187,8 @@ pub(crate) fn present(
     let mut made = None;
     // Why the generation failed, if it did.
     let mut failure: Option<String> = None;
+    let mut step_down_result: Option<u32> = None;
+    let mut invalid_param_index: Option<u32> = None;
     let swap_chain = p.swap_chain.as_raw();
     let frame_ms = p.step.as_secs_f32() * 1000.0;
     // The colour without the interface is only wanted where the interface is no
@@ -2166,7 +2256,14 @@ pub(crate) fn present(
                         for index in 1..=each {
                             let result = evaluate(list, &evaluation, index);
                             if !succeeded(result) {
-                                failure = Some(evaluation_failure(result));
+                                if should_step_down(each, result) {
+                                    step_down_result = Some(result);
+                                } else {
+                                    if result == NGX_FAIL_INVALID_PARAMETER {
+                                        invalid_param_index = Some(index);
+                                    }
+                                    failure = Some(evaluation_failure(result));
+                                }
                                 break;
                             }
                         }
@@ -2269,6 +2366,49 @@ pub(crate) fn present(
         );
         return aside(p, failed);
     }
+    let finish_kept_only = |mut presenting: MutexGuard<'_, Option<Presenting>>| {
+        if let Some(p) = presenting.as_mut() {
+            p.anew = true;
+            p.earlier = None;
+            if let Some(base) = catch_up_at {
+                p.anchor = None;
+                p.waiting.push_back((base + p.interval / 2, Shown::Kept));
+                drop(presenting);
+                WAITING.notify_one();
+                return true;
+            }
+            p.show(host, Shown::Kept);
+        }
+        true
+    };
+    if let Some(result) = step_down_result
+        && apply_dlss_step_down(each, result)
+    {
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Relaxed) {
+            tracing::warn!(
+                each,
+                result = %result_text(result),
+                "DLSS frame generation: stepping down to 2x after NGX refused {}x",
+                each + 1
+            );
+        }
+        return finish_kept_only(presenting);
+    }
+    if let Some(index) = invalid_param_index {
+        static SAID_INVALID_PARAM: AtomicBool = AtomicBool::new(false);
+        if !SAID_INVALID_PARAM.swap(true, Relaxed) {
+            tracing::warn!(
+                each,
+                index,
+                cap = DLSS_MAX_CAP.load(Relaxed),
+                result = %result_text(NGX_FAIL_INVALID_PARAMETER),
+                "DLSS frame generation: NGX evaluate returned InvalidParameter at {}x (frame {index}/{each}); \
+                 leaving DLSS_MAX_CAP unchanged (check NGX parameter wiring)",
+                each + 1
+            );
+        }
+    }
     if feature.is_none() || failure.is_some() {
         failed.fetch_add(1, Relaxed);
         if let Some(why) = failure {
@@ -2295,26 +2435,24 @@ pub(crate) fn present(
             }
         }
         // The title's picture is in ours: shown from there, once.
-        p.anew = true;
-        p.earlier = None;
-        p.show(host, Shown::Kept);
-        return true;
+        return finish_kept_only(presenting);
     }
     p.failures = 0;
     p.anew = false;
     p.earlier = Some(view);
     RESETS.fetch_add(u64::from(reset), Relaxed);
     GENERATED[generator.index()].fetch_add(u64::from(each), Relaxed);
-    // The first generated frame now; the others and the title's own at
-    // even steps of its frame time.
-    p.show(host, Shown::Generated(0));
-    // The steps start when the card has made that picture (`pacer`).
-    p.anchor = pace_from_made().then_some((p.sent, now));
-    let step = p.interval / (each + 1);
-    for k in 1..each {
-        p.waiting.push_back((now + step * k, Shown::Generated(k as usize)));
+    if let Some(base) = catch_up_at {
+        p.anchor = None;
+        schedule_frame_pictures(&mut p.waiting, base, p.interval, each, true);
+    } else {
+        // The first generated frame now; the others and the title's own at
+        // even steps of its frame time.
+        p.show(host, Shown::Generated(0));
+        // The steps start when the card has made that picture (`pacer`).
+        p.anchor = pace_from_made().then_some((p.sent, now));
+        schedule_frame_pictures(&mut p.waiting, now, p.interval, each, false);
     }
-    p.waiting.push_back((now + step * each, Shown::Kept));
     drop(presenting);
     WAITING.notify_one();
     true
@@ -2323,6 +2461,7 @@ pub(crate) fn present(
 /// The swap chain's buffers are about to be made again: nothing of ours
 /// waits to be shown, and no list of ours that names a buffer still runs.
 pub(crate) fn before_resize() {
+    reset_dlss_max_cap();
     let mut presenting = held(&PRESENTING);
     let Some(p) = presenting.as_mut() else { return };
     DROPPED.fetch_add(p.waiting.len() as u64, Relaxed);
@@ -2381,10 +2520,7 @@ fn pacer() {
             let most = anchor_wait_cap(p.interval, each);
             if made || took >= most {
                 p.anchor = None;
-                let shift = took.min(most);
-                for (at, _) in p.waiting.iter_mut() {
-                    *at += shift;
-                }
+                anchor_deadlines(&mut p.waiting, since, took.min(most));
             } else {
                 presenting = WAITING
                     .wait_timeout(presenting, Duration::from_micros(500))
@@ -2648,7 +2784,38 @@ impl ForStreamline {
 
 #[cfg(test)]
 mod pacing_tests {
-    use super::{Duration, anchor_wait_cap, clamp_step};
+    use std::collections::VecDeque;
+    use std::sync::{Mutex, MutexGuard};
+    use std::time::Instant;
+
+    use super::{
+        ASKED, ASKED_GENERATOR, DLSS_MAX_CAP, Duration, MOST_GENERATED,
+        NGX_FAIL_FEATURE_NOT_SUPPORTED, NGX_FAIL_INVALID_PARAMETER, Relaxed, Shown,
+        anchor_deadlines, anchor_wait_cap, apply_dlss_step_down, ask, ask_generator, before_resize,
+        clamp_step, dlss_cap_limit, reset_dlss_max_cap, schedule_frame_pictures, should_step_down,
+    };
+
+    static DLSS_CAP_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    struct CapTestGuard {
+        _guard: MutexGuard<'static, ()>,
+    }
+
+    impl CapTestGuard {
+        fn new() -> Self {
+            let guard = DLSS_CAP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            reset_dlss_max_cap();
+            Self { _guard: guard }
+        }
+    }
+
+    impl Drop for CapTestGuard {
+        fn drop(&mut self) {
+            reset_dlss_max_cap();
+            ASKED.store(0, Relaxed);
+            ASKED_GENERATOR.store(0, Relaxed);
+        }
+    }
 
     #[test]
     fn clamp_step_bounds_low_fps_and_spikes() {
@@ -2684,5 +2851,120 @@ mod pacing_tests {
         assert_eq!(anchor_wait_cap(Duration::from_millis(34), 1), Duration::from_millis(16));
         // At 4x (each=3), cap stays below 1/4 interval so 4x never overflows the next present.
         assert_eq!(anchor_wait_cap(Duration::from_millis(64), 3), Duration::from_millis(15));
+    }
+
+    #[test]
+    fn anchor_deadlines_preserves_title_deadline_across_2x_to_6x() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+
+        // 4x preserves Kept at 24 ms and distributes Generated(1), Generated(2).
+        let mut four_x = VecDeque::from([
+            (at(8), Shown::Generated(1)),
+            (at(16), Shown::Generated(2)),
+            (at(24), Shown::Kept),
+        ]);
+        anchor_deadlines(&mut four_x, start, Duration::from_millis(6));
+        assert_eq!(four_x.iter().map(|(t, _)| *t).collect::<Vec<_>>(), [at(12), at(18), at(24)]);
+
+        // 3x preserves Kept at 16 ms.
+        let mut three_x = VecDeque::from([(at(8), Shown::Generated(1)), (at(16), Shown::Kept)]);
+        anchor_deadlines(&mut three_x, start, Duration::from_millis(4));
+        assert_eq!(three_x.iter().map(|(t, _)| *t).collect::<Vec<_>>(), [at(10), at(16)]);
+
+        // 6x preserves Kept at 30 ms across 5 queued frames.
+        let mut six_x = VecDeque::from([
+            (at(6), Shown::Generated(1)),
+            (at(12), Shown::Generated(2)),
+            (at(18), Shown::Generated(3)),
+            (at(24), Shown::Generated(4)),
+            (at(30), Shown::Kept),
+        ]);
+        anchor_deadlines(&mut six_x, start, Duration::from_millis(5));
+        assert_eq!(
+            six_x.iter().map(|(t, _)| *t).collect::<Vec<_>>(),
+            [at(10), at(15), at(20), at(25), at(30)]
+        );
+
+        // 2x shifts Kept directly.
+        let mut two_x = VecDeque::from([(at(16), Shown::Kept)]);
+        anchor_deadlines(&mut two_x, start, Duration::from_millis(6));
+        assert_eq!(two_x.front().unwrap().0, at(22));
+    }
+
+    #[test]
+    fn catch_up_spaces_generated_zero_away_from_catch_up_kept() {
+        let base = Instant::now();
+        let interval = Duration::from_millis(33);
+        for each in 1..=5 {
+            let mut q = VecDeque::new();
+            schedule_frame_pictures(&mut q, base, interval, each, true);
+            assert_eq!(q.len(), each as usize + 1);
+            assert!(q.front().unwrap().1 == Shown::Generated(0));
+            assert!(q.back().unwrap().1 == Shown::Kept);
+            // First generated picture waits at least one full paced slot (> 1 ms)
+            // after catch-up Kept instead of presenting back-to-back.
+            assert!(q.front().unwrap().0.duration_since(base) >= Duration::from_millis(4));
+            assert!(q.back().unwrap().0 < base + interval);
+        }
+    }
+
+    #[test]
+    fn dlss_step_down_caps_multi_frame_and_resets_cleanly() {
+        let _cap_guard = CapTestGuard::new();
+
+        // Only `FeatureNotSupported` (`0xBAD0_0001`) at > 2x triggers step-down.
+        assert!(!should_step_down(1, NGX_FAIL_FEATURE_NOT_SUPPORTED));
+        assert!(!should_step_down(1, NGX_FAIL_INVALID_PARAMETER));
+        assert!(should_step_down(2, NGX_FAIL_FEATURE_NOT_SUPPORTED));
+        assert!(should_step_down(MOST_GENERATED, NGX_FAIL_FEATURE_NOT_SUPPORTED));
+        assert!(!should_step_down(2, NGX_FAIL_INVALID_PARAMETER));
+        assert!(!should_step_down(3, NGX_FAIL_INVALID_PARAMETER));
+        assert!(!should_step_down(3, 0xBAD0_000A));
+        assert!(!should_step_down(3, 0xBAD0_0010));
+
+        assert!(apply_dlss_step_down(3, NGX_FAIL_FEATURE_NOT_SUPPORTED));
+        assert_eq!(DLSS_MAX_CAP.load(Relaxed), 1);
+        assert_eq!(dlss_cap_limit(MOST_GENERATED), 1);
+
+        reset_dlss_max_cap();
+        assert_eq!(DLSS_MAX_CAP.load(Relaxed), MOST_GENERATED);
+        assert_eq!(dlss_cap_limit(MOST_GENERATED), MOST_GENERATED);
+
+        assert!(apply_dlss_step_down(2, NGX_FAIL_FEATURE_NOT_SUPPORTED));
+        assert_eq!(DLSS_MAX_CAP.load(Relaxed), 1);
+        before_resize();
+        assert_eq!(DLSS_MAX_CAP.load(Relaxed), MOST_GENERATED);
+
+        assert!(apply_dlss_step_down(4, NGX_FAIL_FEATURE_NOT_SUPPORTED));
+        assert_eq!(DLSS_MAX_CAP.load(Relaxed), 1);
+        let _ = ask(0);
+        assert_eq!(DLSS_MAX_CAP.load(Relaxed), MOST_GENERATED);
+
+        assert!(apply_dlss_step_down(3, NGX_FAIL_FEATURE_NOT_SUPPORTED));
+        assert_eq!(DLSS_MAX_CAP.load(Relaxed), 1);
+        ask_generator(Some(1));
+        assert_eq!(DLSS_MAX_CAP.load(Relaxed), MOST_GENERATED);
+
+        assert!(apply_dlss_step_down(3, NGX_FAIL_FEATURE_NOT_SUPPORTED));
+        assert_eq!(DLSS_MAX_CAP.load(Relaxed), 1);
+        ask_generator(None);
+        assert_eq!(DLSS_MAX_CAP.load(Relaxed), MOST_GENERATED);
+    }
+
+    #[test]
+    fn dlss_invalid_parameter_does_not_lower_cap() {
+        let _cap_guard = CapTestGuard::new();
+
+        for each in 1..=MOST_GENERATED {
+            assert!(!should_step_down(each, NGX_FAIL_INVALID_PARAMETER));
+            assert!(!apply_dlss_step_down(each, NGX_FAIL_INVALID_PARAMETER));
+            assert_eq!(DLSS_MAX_CAP.load(Relaxed), MOST_GENERATED);
+            assert_eq!(dlss_cap_limit(MOST_GENERATED), MOST_GENERATED);
+        }
+
+        // At 2x (`each == 1`), even `FeatureNotSupported` cannot step down further.
+        assert!(!apply_dlss_step_down(1, NGX_FAIL_FEATURE_NOT_SUPPORTED));
+        assert_eq!(DLSS_MAX_CAP.load(Relaxed), MOST_GENERATED);
     }
 }
