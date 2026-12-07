@@ -732,6 +732,7 @@ impl Read {
                 self.any_access += 1;
             }
         }
+        self.dedup_kept();
         #[cfg(feature = "diagnostics")]
         stats::add(stats::ANY_ACCESS, u64::from(self.any_access));
     }
@@ -787,6 +788,38 @@ impl Read {
     fn keep(&mut self, g: Global) {
         self.orders_indirect |= g.orders_indirect();
         self.kept.push(g);
+    }
+
+    /// Deduplicates `self.kept` in place without heap allocation, collapsing to
+    /// [`FULL`] whenever any entry is [`FULL`], and recomputes
+    /// `self.orders_indirect` across the resulting entries.
+    fn dedup_kept(&mut self) {
+        if self.kept.contains(&FULL) {
+            self.kept.truncate(1);
+            self.kept[0] = FULL;
+            self.orders_indirect = true;
+            return;
+        }
+        if self.kept.len() <= 16 {
+            let mut write = 0;
+            let mut orders_indirect = false;
+            for i in 0..self.kept.len() {
+                let g = self.kept[i];
+                if !self.kept[..write].contains(&g) {
+                    orders_indirect |= g.orders_indirect();
+                    if write != i {
+                        self.kept[write] = g;
+                    }
+                    write += 1;
+                }
+            }
+            self.kept.truncate(write);
+            self.orders_indirect = orders_indirect;
+            return;
+        }
+        self.kept.sort_unstable_by_key(|g| (g.sync[0], g.sync[1], g.access[0], g.access[1]));
+        self.kept.dedup_by_key(|g| (g.sync[0], g.sync[1], g.access[0], g.access[1]));
+        self.orders_indirect = self.kept.iter().any(Global::orders_indirect);
     }
 
     /// One entry of a group: kept, dropped, or made [`FULL`].
@@ -1602,5 +1635,283 @@ pub(crate) mod stats {
             c[SYNC_420],
             c[SYNC_418],
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_global(index: usize) -> Global {
+        // Bits 2..=7 (0x04..=0xfc) are all in `SYNC_IMAGE` and omit `SYNC_ALL` /
+        // `SYNC_EXECUTE_INDIRECT`, yielding 63 * 63 = 3,969 distinct non-indirect barriers.
+        let s0 = ((index % 63) as u32 + 1) << 2;
+        let s1 = (((index / 63) % 63) as u32 + 1) << 2;
+        Global { sync: [s0, s1], access: [ACCESS_COPY_DEST, ACCESS_SHADER_RESOURCE] }
+    }
+
+    fn raw_key(g: Global) -> (u32, u32, u32, u32) {
+        (g.sync[0], g.sync[1], g.access[0], g.access[1])
+    }
+
+    #[test]
+    fn read_deduplicates_kept_and_collapses_full() {
+        let mut r = Read::default();
+        let a = Global {
+            sync: [SYNC_COPY, SYNC_COMPUTE_SHADING],
+            access: [ACCESS_COPY_DEST, ACCESS_SHADER_RESOURCE],
+        };
+        let b = Global {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_COPY],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_COPY_SOURCE],
+        };
+        r.take(a);
+        r.take(a);
+        r.take(b);
+        r.take(a);
+        // `keep()` preserves requested entries so `stats::PASSED`, `widened`, and
+        // `any_access` continue counting the title's requested entries accurately.
+        assert_eq!(r.kept, vec![a, a, b, a]);
+        r.host_access();
+        assert_eq!(r.kept, vec![a, b]);
+        assert!(!r.orders_indirect);
+
+        // Two distinct entries that both rewrite to `[ACCESS_COMMON, ACCESS_COMMON]`
+        // in `host_access()` count toward `any_access` and deduplicate afterward.
+        let mut r2 = Read::default();
+        r2.take(Global {
+            sync: [SYNC_ALL, SYNC_COPY],
+            access: [ACCESS_DEPTH_STENCIL_WRITE, ACCESS_SHADER_RESOURCE],
+        });
+        r2.take(Global { sync: [SYNC_ALL, SYNC_COPY], access: [0x8, ACCESS_SHADER_RESOURCE] });
+        assert_eq!(r2.kept.len(), 2);
+        r2.host_access();
+        assert_eq!(r2.any_access, 2);
+        assert_eq!(
+            r2.kept,
+            vec![Global { sync: [SYNC_ALL, SYNC_COPY], access: [ACCESS_COMMON, ACCESS_COMMON] }]
+        );
+
+        // Duplicate entries widened for indirect clamp reads still count accurately in
+        // `widened` before deduplicating in `host_access()`.
+        let mut r_widen = Read::default();
+        let ind = Global {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_EXECUTE_INDIRECT],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_INDIRECT_ARGUMENT],
+        };
+        r_widen.take(ind);
+        r_widen.take(ind);
+        r_widen.widen();
+        assert_eq!(r_widen.widened, 2);
+        r_widen.host_access();
+        assert_eq!(r_widen.kept.len(), 1);
+        assert!(r_widen.orders_indirect);
+
+        // Any FULL barrier keeps raw count in `take()` and collapses to `[FULL]` in
+        // `host_access()`.
+        r.take(FULL);
+        r.take(b);
+        r.take(FULL);
+        assert_eq!(r.kept.len(), 5);
+        r.host_access();
+        assert_eq!(r.kept, vec![FULL]);
+        assert!(r.orders_indirect);
+
+        // Collapses to `[FULL]` even when FULL is produced during `host_access()`.
+        let mut r3 = Read::default();
+        r3.take(a);
+        r3.take(Global {
+            sync: [SYNC_ALL, SYNC_ALL],
+            access: [ACCESS_DEPTH_STENCIL_WRITE, ACCESS_SHADER_RESOURCE],
+        });
+        r3.host_access();
+        assert_eq!(r3.kept, vec![FULL]);
+        assert!(r3.orders_indirect);
+    }
+
+    #[test]
+    fn dedup_kept_collapses_repeated_full_in_place() {
+        let mut empty = Read::default();
+        empty.host_access();
+        assert!(empty.kept.is_empty());
+        assert!(!empty.orders_indirect);
+
+        // Repeated FULL-only entries collapse in place without reallocation.
+        let mut only_full = Read::default();
+        only_full.kept.reserve(8);
+        for _ in 0..4 {
+            only_full.take(FULL);
+        }
+        let ptr_before = only_full.kept.as_ptr();
+        let cap_before = only_full.kept.capacity();
+        only_full.host_access();
+        assert_eq!(only_full.kept, vec![FULL]);
+        assert!(only_full.orders_indirect);
+        assert_eq!(only_full.kept.as_ptr(), ptr_before);
+        assert_eq!(only_full.kept.capacity(), cap_before);
+
+        // Large (>16) set with repeated FULL barriers collapses in place.
+        let mut large_full = Read::default();
+        large_full.kept.reserve(128);
+        for i in 0..32 {
+            large_full.take(sample_global(i));
+        }
+        large_full.take(FULL);
+        for i in 32..64 {
+            large_full.take(sample_global(i));
+        }
+        large_full.take(FULL);
+        let ptr_before = large_full.kept.as_ptr();
+        let cap_before = large_full.kept.capacity();
+        large_full.host_access();
+        assert_eq!(large_full.kept, vec![FULL]);
+        assert!(large_full.orders_indirect);
+        assert_eq!(large_full.kept.as_ptr(), ptr_before);
+        assert_eq!(large_full.kept.capacity(), cap_before);
+
+        // Large (>16) set where `host_access()` rewrites an entry into FULL also collapses.
+        let mut large_rewritten_full = Read::default();
+        large_rewritten_full.kept.reserve(64);
+        for i in 0..32 {
+            large_rewritten_full.take(sample_global(i));
+        }
+        large_rewritten_full.take(Global {
+            sync: [SYNC_ALL, SYNC_ALL],
+            access: [ACCESS_DEPTH_STENCIL_WRITE, ACCESS_SHADER_RESOURCE],
+        });
+        let ptr_before = large_rewritten_full.kept.as_ptr();
+        let cap_before = large_rewritten_full.kept.capacity();
+        large_rewritten_full.host_access();
+        assert_eq!(large_rewritten_full.kept, vec![FULL]);
+        assert!(large_rewritten_full.orders_indirect);
+        assert_eq!(large_rewritten_full.kept.as_ptr(), ptr_before);
+        assert_eq!(large_rewritten_full.kept.capacity(), cap_before);
+    }
+
+    #[test]
+    fn dedup_kept_recomputes_orders_indirect_after_common_rewrite() {
+        // Non-FULL entry whose access pair is rejected by `global_takes()` and whose
+        // `SyncAfter` includes `SYNC_EXECUTE_INDIRECT`: before `host_access()`,
+        // `orders_indirect()` is false; rewriting access to `ACCESS_COMMON` makes it
+        // conservatively order execute-indirect.
+        let promoted = Global {
+            sync: [SYNC_COPY, SYNC_EXECUTE_INDIRECT],
+            access: [ACCESS_DEPTH_STENCIL_WRITE, ACCESS_SHADER_RESOURCE],
+        };
+        assert!(!promoted.orders_indirect());
+
+        // Small (<=16) path.
+        let mut small = Read::default();
+        small.take(sample_global(0));
+        small.take(promoted);
+        small.take(sample_global(0));
+        assert!(!small.orders_indirect);
+        small.widen();
+        assert!(!small.orders_indirect);
+        small.host_access();
+        assert!(small.orders_indirect);
+        assert_eq!(small.kept.len(), 2);
+
+        // Large (>16) path.
+        let mut large = Read::default();
+        for i in 0..32 {
+            large.take(sample_global(i));
+        }
+        large.take(promoted);
+        large.take(promoted);
+        assert!(!large.orders_indirect);
+        large.widen();
+        assert!(!large.orders_indirect);
+        large.host_access();
+        assert!(large.orders_indirect);
+        assert_eq!(large.kept.len(), 33);
+
+        // Large (>16) path with incompatible accesses that still do NOT order indirect.
+        let non_indirect_rewrite = Global {
+            sync: [SYNC_COPY, SYNC_COMPUTE_SHADING],
+            access: [ACCESS_DEPTH_STENCIL_WRITE, ACCESS_SHADER_RESOURCE],
+        };
+        let mut none_indirect = Read::default();
+        for i in 0..32 {
+            none_indirect.take(sample_global(i));
+        }
+        none_indirect.take(non_indirect_rewrite);
+        none_indirect.take(non_indirect_rewrite);
+        none_indirect.widen();
+        none_indirect.host_access();
+        assert!(!none_indirect.orders_indirect);
+        assert_eq!(none_indirect.kept.len(), 33);
+    }
+
+    #[test]
+    fn dedup_kept_small_preserves_order_and_large_sorts_in_place() {
+        // Boundary <= 16: preserve exact first-appearance order without allocation.
+        let mut small = Read::default();
+        small.kept.reserve(16);
+        let input_indices = [9, 3, 9, 1, 7, 3, 5, 1, 8, 2, 6, 4, 0, 8, 5, 2];
+        assert_eq!(input_indices.len(), 16);
+        for &idx in &input_indices {
+            small.take(sample_global(idx));
+        }
+        let ptr_before = small.kept.as_ptr();
+        let cap_before = small.kept.capacity();
+        small.host_access();
+        let expected_small: Vec<Global> =
+            [9, 3, 1, 7, 5, 8, 2, 6, 4, 0].into_iter().map(sample_global).collect();
+        assert_eq!(small.kept, expected_small);
+        assert!(!small.orders_indirect);
+        assert_eq!(small.kept.as_ptr(), ptr_before);
+        assert_eq!(small.kept.capacity(), cap_before);
+
+        // Boundary > 16 (17) and larger sets (256, 1024): O(n log n) in-place sort+dedup.
+        for unique_count in [17usize, 256, 1024] {
+            let mut r = Read::default();
+            r.kept.reserve(unique_count * 3);
+            for pass in 0..3 {
+                for i in 0..unique_count {
+                    let idx = if pass % 2 == 0 { unique_count - 1 - i } else { i };
+                    r.take(sample_global(idx));
+                }
+            }
+            let ptr_before = r.kept.as_ptr();
+            let cap_before = r.kept.capacity();
+            r.host_access();
+
+            assert_eq!(r.kept.as_ptr(), ptr_before, "reallocated for n={unique_count}");
+            assert_eq!(r.kept.capacity(), cap_before, "capacity changed for n={unique_count}");
+            assert_eq!(r.kept.len(), unique_count);
+            assert!(!r.orders_indirect);
+            assert!(r.kept.windows(2).all(|w| raw_key(w[0]) < raw_key(w[1])));
+
+            let mut expected: Vec<Global> = (0..unique_count).map(sample_global).collect();
+            expected.sort_unstable_by_key(|g| raw_key(*g));
+            assert_eq!(r.kept, expected);
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_dedup_kept_sizes() {
+        let mut r = Read::default();
+        r.kept.reserve(1024 * 2);
+        for &n in &[8usize, 16, 64, 256, 1024] {
+            let iters: u32 = if n <= 64 { 20_000 } else { 2_000 };
+            let mut total = std::time::Duration::ZERO;
+            for _ in 0..iters {
+                r.kept.clear();
+                r.orders_indirect = false;
+                for i in (0..n).rev() {
+                    r.kept.push(sample_global(i));
+                    r.kept.push(sample_global(i));
+                }
+                let t0 = std::time::Instant::now();
+                r.dedup_kept();
+                total += t0.elapsed();
+                std::hint::black_box(&r.kept);
+                assert_eq!(r.kept.len(), n);
+            }
+            let ns_per_call = total.as_nanos() as f64 / f64::from(iters);
+            eprintln!("dedup_kept n={n} (2x dupes): {ns_per_call:.1} ns/call");
+        }
     }
 }
