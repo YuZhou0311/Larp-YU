@@ -1332,6 +1332,7 @@ fn progress() {
                         created_without_blob = super::blobs::MADE.load(Ordering::Relaxed),
                         "pipelines: every queued one is made, the title gets its input"
                     );
+                    super::evict_cold_dxil();
                     if preload_asked(std::env::var("LARP_PRELOAD").ok().as_deref()) {
                         preload_done(made);
                     }

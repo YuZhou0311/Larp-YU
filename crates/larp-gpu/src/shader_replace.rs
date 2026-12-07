@@ -871,6 +871,33 @@ fn nvidia_shadow_policy(
     NvidiaShadowPolicy::UseO3
 }
 
+/// Selects the replacement file for `(hash, stage)` applying heap and NVIDIA
+/// Blackwell `-Od` policies (without logging).
+fn select_file(hash: &str, stage: &str) -> Option<&'static File> {
+    let base = entry(hash, stage)?;
+    let o3_variant = pick_heap_variant(base);
+    let od_variant = base.od.as_deref().and_then(pick_heap_variant);
+    if stage == "compute" && hash == "191ecaed66eea3b1" {
+        let env = std::env::var("LARP_NVIDIA_SHADOW_REPLACE").ok();
+        let host_info = crate::host::host();
+        let ver = host_info.and_then(|h| h.nvidia_driver_version());
+        let blackwell = host_info.is_some_and(|h| h.is_nvidia_blackwell());
+        match nvidia_shadow_policy(hash, stage, env.as_deref(), ver, blackwell, od_variant.is_some()) {
+            NvidiaShadowPolicy::SkipByOverride | NvidiaShadowPolicy::SkipMissingOd => None,
+            NvidiaShadowPolicy::UseOd => od_variant,
+            NvidiaShadowPolicy::UseO3 => o3_variant,
+        }
+    } else {
+        o3_variant
+    }
+}
+
+/// Returns the compiled DXIL bytes of an already-applied replacement shader,
+/// used to reload cold DXIL after post-warmup eviction without re-translating.
+pub(crate) fn bytes(hash: &str, stage: &str) -> Option<&'static [u8]> {
+    select_file(hash, stage).map(|f| f.bytes.as_slice())
+}
+
 /// Puts the replacement for program `hash` of `stage`, if the folder has a
 /// usable one, in place of `host`'s code, with the structure views it
 /// declares added to the interface. The file's path when it did.

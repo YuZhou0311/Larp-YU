@@ -120,6 +120,10 @@ fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<S
 /// A translated shader and the console resources its code reads.
 pub(crate) struct Translated {
     pub(crate) host: larp_shader::emit::HostShader,
+    /// Host DXIL bytecode moved out of `host.dxil` so post-warmup eviction can
+    /// reclaim ~1 GiB of cold bytecode RAM and lazily reload it on rare cold
+    /// PSO creations.
+    dxil: Mutex<Option<Arc<[u8]>>>,
     pub(crate) used: Vec<larp_shader::UsedResource>,
     /// Whether the shader's code can store to buffer memory ([`stores`]);
     /// true when its code is not known.
@@ -135,6 +139,16 @@ pub(crate) struct Translated {
     pub(crate) threads: Option<[u32; 3]>,
     /// Its code is a replacement's (`crate::shader_replace`), not the translation's.
     pub(crate) replaced: bool,
+}
+
+impl Translated {
+    /// Moves `host.dxil` into the evictable slot and returns its byte length.
+    fn move_dxil_to_slot(&mut self) -> usize {
+        let bytes = std::mem::take(&mut self.host.dxil);
+        let len = bytes.len();
+        *self.dxil.get_mut().unwrap_or_else(|e| e.into_inner()) = Some(Arc::from(bytes));
+        len
+    }
 }
 
 impl Shader {
@@ -186,7 +200,7 @@ impl Shader {
                     }
                     Err(_) => crate::shader_replace::untranslated(&self.hash, self.stage),
                 }
-                if let Ok(t) = &done {
+                if let Ok(t) = &mut done {
                     crate::halves::translated(&self.hash, self.stage, &t.host);
                     #[cfg(feature = "diagnostics")]
                     if let [made, left] = t.host.lds_meetings
@@ -204,8 +218,9 @@ impl Shader {
                              since they met"
                         );
                     }
+                    let dxil_len = t.move_dxil_to_slot();
                     KEPT[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    KEPT[3].fetch_add(t.host.dxil.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                    KEPT[3].fetch_add(dxil_len as u64, std::sync::atomic::Ordering::Relaxed);
                 }
                 match &done {
                     Ok(t) => tracing::trace!(
@@ -280,9 +295,11 @@ impl Shader {
                 let done = translate(&self.container, true);
                 drop(zone);
                 match done {
-                    Ok(t) => {
+                    Ok(mut t) => {
                         let first = depth_first(&self.container);
                         let stores = t.stores || t.stores_images;
+                        let dxil_len = t.move_dxil_to_slot();
+                        KEPT[3].fetch_add(dxil_len as u64, std::sync::atomic::Ordering::Relaxed);
                         tracing::trace!(
                             hash = %self.hash,
                             depth_tested_first_on_the_console = first,
@@ -304,6 +321,73 @@ impl Shader {
                 }
             },
         )
+    }
+    /// Returns the host DXIL bytecode for this shader (or its quad-mask
+    /// variant), reloading lazily from `shader_cache` or `shader_replace` if
+    /// cold bytecode was evicted after warmup.
+    pub(crate) fn dxil(&self, quad: bool) -> Option<Arc<[u8]>> {
+        let t = if quad { self.quad_translated()? } else { self.translated()? };
+        if let Some(bytes) = t.dxil.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            return Some(Arc::clone(bytes));
+        }
+        if t.replaced {
+            if let Some(bytes) = crate::shader_replace::bytes(&self.hash, self.stage) {
+                return Some(Arc::from(bytes));
+            }
+        }
+        if self.container.is_empty() {
+            return None;
+        }
+        let reloaded = if quad {
+            crate::shader_cache::host_shader_quad_masked(&self.container)
+        } else {
+            crate::shader_cache::host_shader(&self.container)
+        };
+        match reloaded {
+            Ok(host) => Some(Arc::from(host.dxil)),
+            Err(e) => {
+                tracing::warn!(stage = self.stage, hash = %self.hash, quad, error = %e, "shader: cold DXIL reload failed");
+                None
+            }
+        }
+    }
+}
+
+/// Drops cached host DXIL bytecodes across all translated shaders after
+/// startup pipeline warmup finishes. Shaders created lazily later reload their
+/// DXIL on demand from `shader_cache` or `shader_replace`.
+/// Disabled when `LARP_EVICT_DXIL=0`.
+pub(crate) fn evict_cold_dxil() {
+    if std::env::var("LARP_EVICT_DXIL").is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false")) {
+        return;
+    }
+    let shaders: Vec<Arc<Shader>> = {
+        let guard = SHADERS.lock().unwrap_or_else(|e| e.into_inner());
+        guard.as_ref().map_or_else(Vec::new, |m| m.values().cloned().collect())
+    };
+    let mut freed_slots = 0u64;
+    let mut freed_bytes = 0u64;
+    for shader in &shaders {
+        if shader.container.is_empty() {
+            continue;
+        }
+        for cell in [&shader.translated, &shader.quad] {
+            if let Some(Some(t)) = cell.get()
+                && let Some(bytes) = t.dxil.lock().unwrap_or_else(|e| e.into_inner()).take()
+            {
+                let len = bytes.len() as u64;
+                freed_slots += 1;
+                freed_bytes += len;
+                KEPT[3].fetch_sub(len, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+    }
+    if freed_bytes > 0 {
+        tracing::info!(
+            shaders = freed_slots,
+            mb = freed_bytes / (1 << 20),
+            "shaders: evicted cold host DXIL from RAM after pipeline warmup"
+        );
     }
 }
 
@@ -356,16 +440,19 @@ fn depth_first(container: &[u8]) -> bool {
 /// its first stage `first` (`larp_shader::emit::quad_mask_ps`): it reads
 /// nothing of the title's and stores nothing.
 pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
-    let host = match larp_shader::emit::quad_mask_ps(&first.translated()?.host.dxil) {
+    let first_dxil = first.dxil(false)?;
+    let mut host = match larp_shader::emit::quad_mask_ps(&first_dxil) {
         Ok(host) => host,
         Err(e) => {
             tracing::warn!(first = %first.hash, error = %e, "quad mask variant: no pixel stage made");
             return None;
         }
     };
+    let dxil = Arc::from(std::mem::take(&mut host.dxil));
     let translated = OnceLock::new();
     let _ = translated.set(Some(Translated {
         host,
+        dxil: Mutex::new(Some(dxil)),
         used: Vec::new(),
         stores: false,
         stores_by_address: false,
@@ -435,7 +522,16 @@ fn native_half(host: larp_shader::emit::HostShader, programs: Vec<larp_shader::N
         })
         .map(|p| p.used)
         .unwrap_or_default();
-    Translated { host, used, stores, stores_by_address, stores_images, threads, replaced: false }
+    Translated {
+        host,
+        dxil: Mutex::new(None),
+        used,
+        stores,
+        stores_by_address,
+        stores_images,
+        threads,
+        replaced: false,
+    }
 }
 
 /// The console's ray-tracing structure builder (`XboxBvhBuilder.dll`; its programs are the
