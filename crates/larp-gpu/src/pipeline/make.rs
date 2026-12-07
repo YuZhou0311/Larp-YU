@@ -428,6 +428,21 @@ struct SystemCommit {
     limit: u64,
 }
 
+/// The process's peak committed private memory and peak working set, for
+/// the startup phase line: two counters, no walk of the working set. `None`
+/// where the system does not report them.
+fn peak_memory() -> Option<(u64, u64)> {
+    use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let mut c = PROCESS_MEMORY_COUNTERS {
+        cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: our own process and a sized structure.
+    let filled = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) } != 0;
+    filled.then_some((c.PeakPagefileUsage as u64, c.PeakWorkingSetSize as u64))
+}
+
 impl SystemCommit {
     fn sample() -> Option<Self> {
         use windows_sys::Win32::System::ProcessStatus::{K32GetPerformanceInfo, PERFORMANCE_INFORMATION};
@@ -1172,13 +1187,13 @@ fn listed() {
     HOLD.store(true, Ordering::Relaxed);
     let spawned = std::thread::Builder::new().name("larp-pipelines-listed".into()).spawn(|| {
         let began = Instant::now();
-        let bytes = super::created::container_bytes();
-        let mut stored = super::created::ListedShaders::new(&bytes);
-        let list_bytes = super::created::list_bytes();
+        let catalog = super::created::shader_catalog();
+        let mut stored = super::created::ListedShaders::new(catalog.bytes());
+        let list_catalog = super::created::pipeline_catalog();
         let mut states = super::created::GraphicsStates::default();
         let with_variant = super::created::quads();
         let [mut queued, mut variants, mut without_shader] = [0u64; 3];
-        super::created::visit_listed(&list_bytes, |listed| {
+        super::created::visit_listed(list_catalog.bytes(), |listed| {
             let shaders: Option<Vec<Arc<Shader>>> = listed
                 .shaders()
                 .iter()
@@ -1196,12 +1211,17 @@ fn listed() {
                 variants += 1;
             }
         });
+        let (peak_private, peak_working) = peak_memory().unwrap_or((0, 0));
         tracing::info!(
+            catalog_bytes = catalog.len() as u64 + list_catalog.len() as u64,
+            catalog_mmap = catalog.mapped() && list_catalog.mapped(),
             listed = queued + without_shader,
             queued,
             quad_mask_variants = variants,
             without_a_stored_shader = without_shader,
             ms = began.elapsed().as_millis() as u64,
+            peak_private_mib = peak_private >> 20,
+            peak_working_mib = peak_working >> 20,
             "pipelines: those of the title's creations in earlier runs are queued"
         );
         LISTED_QUEUED.store(true, Ordering::Relaxed);
