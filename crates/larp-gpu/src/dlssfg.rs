@@ -83,14 +83,16 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, Once, OnceLock};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_FENCE_FLAG_NONE, D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES,
-    D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE2D,
-    D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
-    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_NONE,
-    D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-    D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET,
-    D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATES, ID3D12CommandAllocator, ID3D12Fence,
-    ID3D12GraphicsCommandList, ID3D12Resource,
+    D3D12_COMMAND_LIST_TYPE, D3D12_COMMAND_LIST_TYPE_COMPUTE, D3D12_COMMAND_LIST_TYPE_DIRECT,
+    D3D12_COMMAND_QUEUE_DESC, D3D12_COMMAND_QUEUE_FLAG_NONE, D3D12_COMMAND_QUEUE_PRIORITY_NORMAL,
+    D3D12_FENCE_FLAG_NONE, D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT,
+    D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+    D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+    D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST,
+    D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+    D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_PRESENT,
+    D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATES,
+    ID3D12CommandAllocator, ID3D12CommandQueue, ID3D12Fence, ID3D12GraphicsCommandList, ID3D12Resource,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::IDXGISwapChain3;
@@ -1272,13 +1274,51 @@ struct PendingFrame {
     waiting: VecDeque<(Instant, Shown)>,
 }
 
+/// Dedicated async command queue mode for FG evaluation (`LARP_FG_ASYNC_GEN`).
+/// Decouples frame-generation compute/OFA/Tensor evaluation from `queues[GRAPHICS]`
+/// so the GPU can overlap Frame N's FG evaluation with Frame N+1's rendering.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AsyncGenMode {
+    Off,
+    Direct,
+    Compute,
+}
+
+fn parse_async_gen(value: Option<&str>) -> AsyncGenMode {
+    match value.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("0" | "off" | "false" | "no") => AsyncGenMode::Off,
+        Some("direct") => AsyncGenMode::Direct,
+        Some("compute" | "1" | "on" | "true" | "yes") | None => AsyncGenMode::Compute,
+        Some(_) => AsyncGenMode::Compute,
+    }
+}
+
+fn async_gen_mode() -> AsyncGenMode {
+    static MODE: OnceLock<AsyncGenMode> = OnceLock::new();
+    *MODE.get_or_init(|| parse_async_gen(std::env::var("LARP_FG_ASYNC_GEN").ok().as_deref()))
+}
+
+struct AsyncGenQueue {
+    queue: ID3D12CommandQueue,
+    list_type: D3D12_COMMAND_LIST_TYPE,
+    copy_fence: ID3D12Fence,
+    copy_sent: u64,
+    copy_lists: Vec<OwnList>,
+    copy_retiring: Vec<(u64, Box<dyn std::any::Any + Send>)>,
+    async_lists: Vec<OwnList>,
+}
+
 /// Everything the presenting side has, under one lock: the thread that
 /// presents the title's frames and [`pacer`] take turns.
 struct Presenting {
     swap_chain: IDXGISwapChain3,
     /// The size and format of the swap chain's buffers.
     window: ([u32; 2], DXGI_FORMAT),
-    /// Signalled on `queues[GRAPHICS]` behind each FG generation list.
+    /// Optional dedicated queue for overlapping FG evaluation with next-frame rendering.
+    async_gen: Option<AsyncGenQueue>,
+    /// True when the last generation submission ran on `async_gen.queue`.
+    last_gen_async: bool,
+    /// Signalled behind each FG generation list (on `async_gen.queue` or `queues[GRAPHICS]`).
     gen_fence: ID3D12Fence,
     gen_sent: u64,
     gen_lists: Vec<OwnList>,
@@ -1333,9 +1373,57 @@ impl Presenting {
         let gen_fence = unsafe { host.device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE) }.ok()?;
         // SAFETY: plain object creation.
         let present_fence = unsafe { host.device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE) }.ok()?;
+        let async_gen = match async_gen_mode() {
+            AsyncGenMode::Off => None,
+            mode => {
+                let list_type = match mode {
+                    AsyncGenMode::Compute => D3D12_COMMAND_LIST_TYPE_COMPUTE,
+                    AsyncGenMode::Direct => D3D12_COMMAND_LIST_TYPE_DIRECT,
+                    AsyncGenMode::Off => unreachable!(),
+                };
+                let desc = D3D12_COMMAND_QUEUE_DESC {
+                    Type: list_type,
+                    Priority: D3D12_COMMAND_QUEUE_PRIORITY_NORMAL.0,
+                    Flags: D3D12_COMMAND_QUEUE_FLAG_NONE,
+                    NodeMask: 0,
+                };
+                // SAFETY: valid D3D12 device and queue/fence creation parameters.
+                let made = unsafe {
+                    host.device
+                        .CreateCommandQueue::<ID3D12CommandQueue>(&desc)
+                        .and_then(|queue| {
+                            let copy_fence = host.device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE)?;
+                            Ok(AsyncGenQueue {
+                                queue,
+                                list_type,
+                                copy_fence,
+                                copy_sent: 0,
+                                copy_lists: Vec::new(),
+                                copy_retiring: Vec::new(),
+                                async_lists: Vec::new(),
+                            })
+                        })
+                };
+                match made {
+                    Ok(ag) => {
+                        tracing::info!(
+                            mode = ?mode,
+                            "frame generation: dedicated async evaluation queue ready (LARP_FG_ASYNC_GEN=0 disables)"
+                        );
+                        Some(ag)
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, mode = ?mode, "frame generation: async evaluation queue unavailable; using graphics queue");
+                        None
+                    }
+                }
+            }
+        };
         Some(Presenting {
             swap_chain: swap_chain.clone(),
             window,
+            async_gen,
+            last_gen_async: false,
             gen_fence,
             gen_sent: 0,
             gen_lists: Vec::new(),
@@ -1358,6 +1446,14 @@ impl Presenting {
         })
     }
 
+    fn picture_rest(&self) -> D3D12_RESOURCE_STATES {
+        if self.async_gen.is_some() {
+            D3D12_RESOURCE_STATE_COMMON
+        } else {
+            PICTURE_REST
+        }
+    }
+
     /// With the card's time summed (`crate::cardzones::times`): every list
     /// of ours that has run lands its marks, in the order the lists ran.
     /// (A list landed already lands nothing.)
@@ -1369,6 +1465,16 @@ impl Presenting {
         let gen_finished = unsafe { self.gen_fence.GetCompletedValue() };
         for place in ran_in_order(self.gen_lists.iter().map(|l| l.sent), gen_finished) {
             self.gen_lists[place].zones.landed();
+        }
+        if let Some(ag) = &mut self.async_gen {
+            // SAFETY: our fence.
+            let copy_finished = unsafe { ag.copy_fence.GetCompletedValue() };
+            for place in ran_in_order(ag.copy_lists.iter().map(|l| l.sent), copy_finished) {
+                ag.copy_lists[place].zones.landed();
+            }
+            for place in ran_in_order(ag.async_lists.iter().map(|l| l.sent), gen_finished) {
+                ag.async_lists[place].zones.landed();
+            }
         }
         // SAFETY: our fences.
         let pres_finished = unsafe { self.present_fence.GetCompletedValue() };
@@ -1382,23 +1488,33 @@ impl Presenting {
         // SAFETY: reading fence completion values.
         let gen_done = unsafe { self.gen_fence.GetCompletedValue() };
         self.gen_retiring.retain(|(value, _)| *value > gen_done);
+        if let Some(ag) = &mut self.async_gen {
+            // SAFETY: reading fence completion value.
+            let copy_done = unsafe { ag.copy_fence.GetCompletedValue() };
+            ag.copy_retiring.retain(|(value, _)| *value > copy_done);
+        }
         // SAFETY: reading fence completion value.
         let pres_done = unsafe { self.present_fence.GetCompletedValue() };
         self.present_retiring.retain(|(value, _)| *value > pres_done);
     }
 
-    /// Acquires a recycled or newly created DIRECT command list from `lists`
-    /// whose last submission is `<= finished`.
-    fn acquire_list(host: &Host, lists: &mut Vec<OwnList>, finished: u64) -> Option<usize> {
+    /// Acquires a recycled or newly created command list of `list_type` from
+    /// `lists` whose last submission is `<= finished`.
+    fn acquire_list(
+        host: &Host,
+        lists: &mut Vec<OwnList>,
+        finished: u64,
+        list_type: D3D12_COMMAND_LIST_TYPE,
+    ) -> Option<usize> {
         if let Some(i) = lists.iter().position(|l| l.sent <= finished) {
             return Some(i);
         }
         // SAFETY: plain object creation.
         let made = unsafe {
             (|| -> windows::core::Result<OwnList> {
-                let allocator: ID3D12CommandAllocator = host.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
+                let allocator: ID3D12CommandAllocator = host.device.CreateCommandAllocator(list_type)?;
                 let list: ID3D12GraphicsCommandList =
-                    host.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
+                    host.device.CreateCommandList(0, list_type, &allocator, None)?;
                 list.Close()?;
                 Ok(OwnList {
                     allocator,
@@ -1420,6 +1536,126 @@ impl Presenting {
         }
     }
 
+    /// Waits briefly for `gen_fence` to reach `gen_sent` when switching between
+    /// the async FG queue and `queues[GRAPHICS]` so `gen_fence` signals remain monotonic.
+    fn wait_gen_switch(&self) {
+        let until = Instant::now() + Duration::from_secs(2);
+        loop {
+            // SAFETY: our fence.
+            let done = unsafe { self.gen_fence.GetCompletedValue() };
+            if done == u64::MAX || fence_reached(done, self.gen_sent) || Instant::now() >= until {
+                break;
+            }
+            std::thread::sleep(Duration::from_micros(100));
+        }
+    }
+
+    /// Records with `record` into a recycled copy list, runs it on
+    /// `queues[GRAPHICS]`, and signals `async_gen.copy_fence`.
+    fn run_copy_async(
+        &mut self,
+        host: &Host,
+        name: &'static str,
+        record: impl FnOnce(&ID3D12GraphicsCommandList, &crate::cardzones::OwnerLanded),
+    ) -> Option<u64> {
+        let finished = {
+            let ag = self.async_gen.as_mut()?;
+            // SAFETY: our fence.
+            let done = unsafe { ag.copy_fence.GetCompletedValue() };
+            if done == u64::MAX {
+                return None;
+            }
+            ag.copy_retiring.retain(|(value, _)| *value > done);
+            done
+        };
+        self.land();
+        let ag = self.async_gen.as_mut()?;
+        let index = Self::acquire_list(host, &mut ag.copy_lists, finished, D3D12_COMMAND_LIST_TYPE_DIRECT)?;
+        let own = &mut ag.copy_lists[index];
+        // SAFETY: the list's last run has finished; `record` records into
+        // an open list; the list is closed before it runs.
+        let ran = unsafe {
+            (|| -> windows::core::Result<()> {
+                own.allocator.Reset()?;
+                own.list.Reset(&own.allocator, None)?;
+                own.zones.begin(&own.list, name);
+                record(&own.list, &own.zones);
+                own.zones.close(host, &own.list);
+                own.list.Close()?;
+                host.run_own(&own.list, &ag.copy_fence, ag.copy_sent + 1)
+            })()
+        };
+        match ran {
+            Ok(()) => {
+                ag.copy_sent += 1;
+                own.sent = ag.copy_sent;
+                Some(ag.copy_sent)
+            }
+            Err(e) => {
+                own.zones.not_sent();
+                tracing::warn!(error = %e, "frame generation: copy list did not run");
+                None
+            }
+        }
+    }
+
+    /// Records with `record` into a recycled async generation list, waits on
+    /// `async_gen.copy_fence >= wait_copy` on `async_gen.queue`, runs it there,
+    /// and signals `gen_fence`.
+    fn run_gen_async(
+        &mut self,
+        host: &Host,
+        name: &'static str,
+        wait_copy: u64,
+        record: impl FnOnce(&ID3D12GraphicsCommandList, &crate::cardzones::OwnerLanded),
+    ) -> bool {
+        if !self.last_gen_async && self.gen_sent > 0 {
+            self.wait_gen_switch();
+        }
+        // SAFETY: our fence.
+        let finished = unsafe { self.gen_fence.GetCompletedValue() };
+        if finished == u64::MAX {
+            return false;
+        }
+        self.gen_retiring.retain(|(value, _)| *value > finished);
+        self.land();
+        let Some(ag) = self.async_gen.as_mut() else {
+            return false;
+        };
+        let Some(index) = Self::acquire_list(host, &mut ag.async_lists, finished, ag.list_type) else {
+            return false;
+        };
+        let own = &mut ag.async_lists[index];
+        // SAFETY: the list's last run has finished; `record` records into
+        // an open list; `ag.queue` waits on `copy_fence` before executing.
+        let ran = unsafe {
+            (|| -> windows::core::Result<()> {
+                own.allocator.Reset()?;
+                own.list.Reset(&own.allocator, None)?;
+                own.zones.begin(&own.list, name);
+                record(&own.list, &own.zones);
+                own.zones.close(host, &own.list);
+                own.list.Close()?;
+                ag.queue.Wait(&ag.copy_fence, wait_copy)?;
+                ag.queue.ExecuteCommandLists(&[Some(own.list.cast()?)]);
+                ag.queue.Signal(&self.gen_fence, self.gen_sent + 1)
+            })()
+        };
+        match ran {
+            Ok(()) => {
+                self.gen_sent += 1;
+                own.sent = self.gen_sent;
+                self.last_gen_async = true;
+                true
+            }
+            Err(e) => {
+                own.zones.not_sent();
+                tracing::warn!(error = %e, "frame generation: async generation list did not run");
+                false
+            }
+        }
+    }
+
     /// Records with `record` into a recycled generation list, runs it on
     /// `queues[GRAPHICS]`, and signals `gen_fence`.
     fn run_gen(
@@ -1428,6 +1664,9 @@ impl Presenting {
         name: &'static str,
         record: impl FnOnce(&ID3D12GraphicsCommandList, &crate::cardzones::OwnerLanded),
     ) -> bool {
+        if self.last_gen_async && self.gen_sent > 0 {
+            self.wait_gen_switch();
+        }
         // SAFETY: our fence.
         let finished = unsafe { self.gen_fence.GetCompletedValue() };
         if finished == u64::MAX {
@@ -1436,7 +1675,7 @@ impl Presenting {
         self.gen_retiring.retain(|(value, _)| *value > finished);
         // (Behind the fence's reading: the list taken below has landed.)
         self.land();
-        let Some(index) = Self::acquire_list(host, &mut self.gen_lists, finished) else {
+        let Some(index) = Self::acquire_list(host, &mut self.gen_lists, finished, D3D12_COMMAND_LIST_TYPE_DIRECT) else {
             return false;
         };
         let own = &mut self.gen_lists[index];
@@ -1457,6 +1696,7 @@ impl Presenting {
             Ok(()) => {
                 self.gen_sent += 1;
                 own.sent = self.gen_sent;
+                self.last_gen_async = false;
                 true
             }
             Err(e) => {
@@ -1484,7 +1724,7 @@ impl Presenting {
         }
         self.present_retiring.retain(|(value, _)| *value > finished);
         self.land();
-        let Some(index) = Self::acquire_list(host, &mut self.present_lists, finished) else {
+        let Some(index) = Self::acquire_list(host, &mut self.present_lists, finished, D3D12_COMMAND_LIST_TYPE_DIRECT) else {
             return false;
         };
         let own = &mut self.present_lists[index];
@@ -1516,7 +1756,14 @@ impl Presenting {
         }
     }
 
-    /// Keeps `thing` alive until the last generation list finishes on `GRAPHICS`.
+    /// Keeps `thing` alive until the last copy list finishes on `GRAPHICS`.
+    fn retire_copy(&mut self, thing: Box<dyn std::any::Any + Send>) {
+        if let Some(ag) = &mut self.async_gen {
+            ag.copy_retiring.push((ag.copy_sent, thing));
+        }
+    }
+
+    /// Keeps `thing` alive until the last generation list finishes.
     fn retire_gen(&mut self, thing: Box<dyn std::any::Any + Send>) {
         self.gen_retiring.push((self.gen_sent, thing));
     }
@@ -1638,10 +1885,21 @@ impl Presenting {
             // SAFETY: our fences.
             let gen_done = unsafe { self.gen_fence.GetCompletedValue() };
             let pres_done = unsafe { self.present_fence.GetCompletedValue() };
+            let copy_ok = match &self.async_gen {
+                Some(ag) => {
+                    // SAFETY: our fence.
+                    let copy_done = unsafe { ag.copy_fence.GetCompletedValue() };
+                    if copy_done == u64::MAX {
+                        return false;
+                    }
+                    fence_reached(copy_done, ag.copy_sent)
+                }
+                None => true,
+            };
             if gen_done == u64::MAX || pres_done == u64::MAX {
                 return false;
             }
-            if fence_reached(gen_done, self.gen_sent) && fence_reached(pres_done, self.present_sent) {
+            if copy_ok && fence_reached(gen_done, self.gen_sent) && fence_reached(pres_done, self.present_sent) {
                 return true;
             }
             if Instant::now() >= until {
@@ -1651,10 +1909,15 @@ impl Presenting {
         }
     }
 
-    /// True if either FG fence reports D3D12 device removal (`u64::MAX`).
+    /// True if any FG fence reports D3D12 device removal (`u64::MAX`).
     fn device_removed(&self) -> bool {
+        let copy_removed = self
+            .async_gen
+            .as_ref()
+            .is_some_and(|ag| unsafe { ag.copy_fence.GetCompletedValue() == u64::MAX });
         // SAFETY: reading fence completion values.
-        unsafe { self.gen_fence.GetCompletedValue() == u64::MAX || self.present_fence.GetCompletedValue() == u64::MAX }
+        copy_removed
+            || unsafe { self.gen_fence.GetCompletedValue() == u64::MAX || self.present_fence.GetCompletedValue() == u64::MAX }
     }
 
     /// Returns an idle `Pictures` slot matching `(size, format, count, over)`
@@ -1693,12 +1956,13 @@ impl Presenting {
             Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
             ..Default::default()
         };
-        let kept = texture(&desc, PICTURE_REST)?;
+        let rest = self.picture_rest();
+        let kept = texture(&desc, rest)?;
         let gen_desc = D3D12_RESOURCE_DESC {
             Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS | D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
             ..desc
         };
-        let generated = (0..count).map(|_| texture(&gen_desc, PICTURE_REST)).collect::<Option<Vec<_>>>()?;
+        let generated = (0..count).map(|_| texture(&gen_desc, rest)).collect::<Option<Vec<_>>>()?;
         // As the title's, less what only its own use needs: a copy is
         // written by copies and read by the draw.
         let over = over_descs
@@ -2366,15 +2630,14 @@ pub(crate) fn present(
     // The colour without the interface is only wanted where the interface is no
     // plane of the present ([`crate::hudless`]).
     let hudless = if over.is_empty() { hudless } else { None };
-    let ran = p.run_gen(host, CARD_KEPT, |list, zones| {
-        if feature.is_none() {
-            made = Some(make_feature(list, wanted).map(Arc::new));
-            feature = made.clone().flatten();
-        }
-        // SAFETY: an open list of ours; the title's textures, read where
-        // the layouts they have hold a copy's read or bracketed to where
-        // one does (`crate::barriers::bracket`); our pictures and copies in
-        // their states of rest, which they are left in.
+    let rest = p.picture_rest();
+    let use_async = p
+        .async_gen
+        .as_ref()
+        .is_some_and(|ag| ag.list_type == D3D12_COMMAND_LIST_TYPE_DIRECT || bars.is_empty());
+    let record_copy = |list: &ID3D12GraphicsCommandList| {
+        // SAFETY: an open DIRECT list of ours; the title's textures bracketed
+        // to COPY_SOURCE; `pictures.kept` in `rest` and `pictures.over` in `OVER_REST`.
         unsafe {
             let (mut read, mut unread) = crate::barriers::bracket(shown, crate::barriers::ACCESS_COPY_SOURCE);
             for plane in over {
@@ -2383,7 +2646,7 @@ pub(crate) fn present(
                 unread.extend(from);
             }
             crate::barriers::record_textures(list, &read);
-            list.ResourceBarrier(&[transition(&pictures.kept, PICTURE_REST, D3D12_RESOURCE_STATE_COPY_DEST)]);
+            list.ResourceBarrier(&[transition(&pictures.kept, rest, D3D12_RESOURCE_STATE_COPY_DEST)]);
             list.CopyResource(&pictures.kept, &shown.texture);
             for ((ours, _), plane) in pictures.over.iter().zip(over) {
                 list.ResourceBarrier(&[transition(ours, OVER_REST, D3D12_RESOURCE_STATE_COPY_DEST)]);
@@ -2396,11 +2659,21 @@ pub(crate) fn present(
                 D3D12_RESOURCE_STATE_COPY_DEST,
                 D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
             )]);
+        }
+    };
+    let mut record_eval = |list: &ID3D12GraphicsCommandList, zones: &crate::cardzones::OwnerLanded| {
+        if feature.is_none() {
+            made = Some(make_feature(list, wanted).map(Arc::new));
+            feature = made.clone().flatten();
+        }
+        // SAFETY: an open list of ours; `pictures.kept` in NON_PIXEL_SHADER_RESOURCE,
+        // `pictures.generated` in `rest`, `hudless` in COPY_DEST; all returned to rest.
+        unsafe {
             if let Some(feature) = &feature {
                 let to_write: Vec<_> = pictures
                     .generated
                     .iter()
-                    .map(|g| transition(g, PICTURE_REST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS))
+                    .map(|g| transition(g, rest, D3D12_RESOURCE_STATE_UNORDERED_ACCESS))
                     .collect();
                 list.ResourceBarrier(&to_write);
                 // The colour without the interface, read by the evaluation
@@ -2540,7 +2813,7 @@ pub(crate) fn present(
                 let to_show: Vec<_> = pictures
                     .generated
                     .iter()
-                    .map(|g| transition(g, generated_state, PICTURE_REST))
+                    .map(|g| transition(g, generated_state, rest))
                     .collect();
                 list.ResourceBarrier(&to_show);
                 if let Some(tex) = hudless_tex {
@@ -2551,9 +2824,24 @@ pub(crate) fn present(
                     )]);
                 }
             }
-            list.ResourceBarrier(&[transition(&pictures.kept, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, PICTURE_REST)]);
+            list.ResourceBarrier(&[transition(&pictures.kept, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, rest)]);
         }
-    });
+    };
+    let ran = if use_async {
+        if let Some(copy_seq) = p.run_copy_async(host, CARD_KEPT, |list, _| record_copy(list)) {
+            p.retire_copy(Box::new(pictures.clone()));
+            p.run_gen_async(host, generator.card_name(), copy_seq, |list, zones| {
+                record_eval(list, zones);
+            })
+        } else {
+            false
+        }
+    } else {
+        p.run_gen(host, CARD_KEPT, |list, zones| {
+            record_copy(list);
+            record_eval(list, zones);
+        })
+    };
     // What the generation list names, until `gen_fence` passes.
     let gen_value = p.gen_sent;
     p.retire_gen(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone(), hudless.clone())));
@@ -3241,5 +3529,17 @@ mod card_time_tests {
         assert_eq!(ran_in_order(sent.into_iter(), 6), [2, 4, 0]);
         assert_eq!(ran_in_order(sent.into_iter(), 7), [2, 4, 0, 3]);
         assert_eq!(ran_in_order(sent.into_iter(), 2), [0usize; 0]);
+    }
+
+    #[test]
+    fn async_gen_env_parses_compute_direct_and_off() {
+        use super::{AsyncGenMode, parse_async_gen};
+        assert_eq!(parse_async_gen(None), AsyncGenMode::Compute);
+        assert_eq!(parse_async_gen(Some("compute")), AsyncGenMode::Compute);
+        assert_eq!(parse_async_gen(Some("1")), AsyncGenMode::Compute);
+        assert_eq!(parse_async_gen(Some("direct")), AsyncGenMode::Direct);
+        for off in ["0", "off", "false", "no", " OFF "] {
+            assert_eq!(parse_async_gen(Some(off)), AsyncGenMode::Off, "{off:?}");
+        }
     }
 }
