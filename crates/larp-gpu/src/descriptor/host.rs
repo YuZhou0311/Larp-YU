@@ -3445,15 +3445,12 @@ fn buffer_uav(
     Some((Some(shadow.buffer.clone()), shift))
 }
 
-/// Whether the mips and slices a view names are ones `texture` has.
-/// `words` is the view's description in the host's layout, `at` the dword
-/// its union starts on (4 for a shader view, 2 for an unordered access
-/// view), `unordered` which of the two it is. The console takes a view of
-/// a mip its texture does not have; the host makes a view of memory that
-/// is not the texture's, and a shader that reads or writes through it
-/// stops the card (under vkd3d-proton an MMU fault and a submission that
-/// never ends; breadcrumbs named a dispatch of CS_MinMaxDilate5x5 with
-/// seven unordered access views of two 128x512 textures).
+/// Whether the mips and slices a view names are ones `texture` has. Render
+/// target and depth views are not clamped to the last level: a draw through
+/// a view of a level the texture does not have becomes a typed null view (the
+/// draw into it is dropped), because the host cannot make that view of memory
+/// that is not the texture's. Shader and unordered views take the last valid
+/// level instead (`clamp_srv`, `clamp_uav`).
 pub(crate) fn in_texture(texture: &ID3D12Resource, words: &[u32; 10], at: usize, unordered: bool) -> bool {
     // SAFETY: a live resource.
     let d = unsafe { texture.GetDesc() };
@@ -3514,6 +3511,184 @@ fn in_texture_bounds(mips: u32, depth: u32, words: &[u32; 10], at: usize, unorde
             _ => true,
         }
     }
+}
+
+/// What a view's count field means when it is `u32::MAX`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Count {
+    /// The count is a number of levels or slices and `u32::MAX` is the
+    /// documented "all of them" (D3D12 `MipLevels`, `WSize`), which the
+    /// runtime takes as every level or slice the texture has: it stays.
+    All,
+    /// The count is a number of slices and `u32::MAX` is not a documented
+    /// sentinel (D3D12 `ArraySize`), so it would name more slices than the
+    /// texture has: it is made the explicit number of slices that are left.
+    Exact,
+}
+
+/// Clamps `first`/`count` to the `of` levels or slices the texture has, so a
+/// view the console names past its texture reads or writes the last valid
+/// one instead of a null view's zero. Zero (which the host refuses) takes the
+/// rest too, so the view is still made and its last level is the fallback.
+/// Returns whether anything changed.
+fn clamp_range(first: &mut u32, count: &mut u32, of: u32, count_is: Count) -> bool {
+    let of = of.max(1);
+    if *first >= of {
+        *first = of - 1;
+        *count = 1;
+        return true;
+    }
+    let room = of - *first;
+    match (count_is, *count) {
+        // The documented "all": the runtime reads it as every level or slice
+        // the texture has, so it stays as it is.
+        (Count::All, u32::MAX) => false,
+        // Not a sentinel: it becomes the number of slices that are left.
+        (Count::Exact, u32::MAX) => {
+            *count = room;
+            true
+        }
+        (_, 0) => {
+            *count = room;
+            true
+        }
+        (_, n) if n > room => {
+            *count = room;
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Clamps an unordered view's `MipSlice` to the texture's last mip.
+fn clamp_mip(mip: &mut u32, mips: u32) -> bool {
+    if *mip < mips {
+        return false;
+    }
+    *mip = mips - 1;
+    true
+}
+
+/// The first clamps say so: the console takes a view of a mip its texture
+/// does not have, and the host cannot make that view of memory that is not
+/// the texture's (a shader through it stops the card: under vkd3d-proton an
+/// MMU fault and a submission that never ends; breadcrumbs named a dispatch
+/// of CS_MinMaxDilate5x5 with seven unordered access views of two 128x512
+/// textures). Instead of leaving the view null, whose reads are zero (a black
+/// edge), the range is clamped to the last level or slice the texture has: a
+/// shader sampling past the end reads that last valid sample.
+fn note_clamped(unordered: bool, mips: u32, depth: u32, words: &[u32; 10]) {
+    static CLAMPED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    if CLAMPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 64 {
+        tracing::warn!(
+            unordered,
+            view = ?words,
+            mips,
+            depth_or_array = depth,
+            "texture view: past its texture's levels or slices, clamped to the last valid one instead of left null"
+        );
+    }
+}
+
+fn clamp_srv(texture: &ID3D12Resource, desc: &mut D3D12_SHADER_RESOURCE_VIEW_DESC) {
+    // SAFETY: a live resource.
+    let d = unsafe { texture.GetDesc() };
+    let mips = u32::from(d.MipLevels).max(1);
+    let depth = u32::from(d.DepthOrArraySize).max(1);
+    if clamp_srv_desc(desc, mips, depth) {
+        note_clamped(false, mips, depth, &view_words(desc));
+    }
+}
+
+fn clamp_srv_desc(desc: &mut D3D12_SHADER_RESOURCE_VIEW_DESC, mips: u32, depth: u32) -> bool {
+    let mut changed = false;
+    // SAFETY: the member the dimension names.
+    unsafe {
+        match desc.ViewDimension {
+            D3D12_SRV_DIMENSION_TEXTURE1D => {
+                let v = &mut desc.Anonymous.Texture1D;
+                changed |= clamp_range(&mut v.MostDetailedMip, &mut v.MipLevels, mips, Count::All);
+            }
+            D3D12_SRV_DIMENSION_TEXTURE1DARRAY => {
+                let v = &mut desc.Anonymous.Texture1DArray;
+                changed |= clamp_range(&mut v.MostDetailedMip, &mut v.MipLevels, mips, Count::All);
+                changed |= clamp_range(&mut v.FirstArraySlice, &mut v.ArraySize, depth, Count::Exact);
+            }
+            D3D12_SRV_DIMENSION_TEXTURE2D => {
+                let v = &mut desc.Anonymous.Texture2D;
+                changed |= clamp_range(&mut v.MostDetailedMip, &mut v.MipLevels, mips, Count::All);
+            }
+            D3D12_SRV_DIMENSION_TEXTURE2DARRAY => {
+                let v = &mut desc.Anonymous.Texture2DArray;
+                changed |= clamp_range(&mut v.MostDetailedMip, &mut v.MipLevels, mips, Count::All);
+                changed |= clamp_range(&mut v.FirstArraySlice, &mut v.ArraySize, depth, Count::Exact);
+            }
+            D3D12_SRV_DIMENSION_TEXTURE2DMSARRAY => {
+                let v = &mut desc.Anonymous.Texture2DMSArray;
+                changed |= clamp_range(&mut v.FirstArraySlice, &mut v.ArraySize, depth, Count::Exact);
+            }
+            D3D12_SRV_DIMENSION_TEXTURE3D => {
+                let v = &mut desc.Anonymous.Texture3D;
+                changed |= clamp_range(&mut v.MostDetailedMip, &mut v.MipLevels, mips, Count::All);
+            }
+            D3D12_SRV_DIMENSION_TEXTURECUBE => {
+                let v = &mut desc.Anonymous.TextureCube;
+                changed |= clamp_range(&mut v.MostDetailedMip, &mut v.MipLevels, mips, Count::All);
+            }
+            // The cube array's range is in faces and cubes; the translation
+            // does not make those views yet, so leave it as the title named it.
+            _ => {}
+        }
+    }
+    changed
+}
+
+fn clamp_uav(texture: &ID3D12Resource, desc: &mut D3D12_UNORDERED_ACCESS_VIEW_DESC) {
+    // SAFETY: a live resource.
+    let d = unsafe { texture.GetDesc() };
+    let mips = u32::from(d.MipLevels).max(1);
+    let depth = u32::from(d.DepthOrArraySize).max(1);
+    if clamp_uav_desc(desc, mips, depth) {
+        note_clamped(true, mips, depth, &view_words(desc));
+    }
+}
+
+fn clamp_uav_desc(desc: &mut D3D12_UNORDERED_ACCESS_VIEW_DESC, mips: u32, depth: u32) -> bool {
+    let mut changed = false;
+    // SAFETY: the member the dimension names.
+    unsafe {
+        match desc.ViewDimension {
+            D3D12_UAV_DIMENSION_TEXTURE1D => {
+                changed |= clamp_mip(&mut desc.Anonymous.Texture1D.MipSlice, mips);
+            }
+            D3D12_UAV_DIMENSION_TEXTURE1DARRAY => {
+                let v = &mut desc.Anonymous.Texture1DArray;
+                changed |= clamp_mip(&mut v.MipSlice, mips);
+                changed |= clamp_range(&mut v.FirstArraySlice, &mut v.ArraySize, depth, Count::Exact);
+            }
+            D3D12_UAV_DIMENSION_TEXTURE2D => {
+                changed |= clamp_mip(&mut desc.Anonymous.Texture2D.MipSlice, mips);
+            }
+            D3D12_UAV_DIMENSION_TEXTURE2DARRAY => {
+                let v = &mut desc.Anonymous.Texture2DArray;
+                changed |= clamp_mip(&mut v.MipSlice, mips);
+                changed |= clamp_range(&mut v.FirstArraySlice, &mut v.ArraySize, depth, Count::Exact);
+            }
+            D3D12_UAV_DIMENSION_TEXTURE2DMSARRAY => {
+                let v = &mut desc.Anonymous.Texture2DMSArray;
+                changed |= clamp_range(&mut v.FirstArraySlice, &mut v.ArraySize, depth, Count::Exact);
+            }
+            D3D12_UAV_DIMENSION_TEXTURE3D => {
+                let v = &mut desc.Anonymous.Texture3D;
+                changed |= clamp_mip(&mut v.MipSlice, mips);
+                // A 3D mip's slices shrink with the level.
+                let slices = (depth >> v.MipSlice.min(31)).max(1);
+                changed |= clamp_range(&mut v.FirstWSlice, &mut v.WSize, slices, Count::All);
+            }
+            _ => {}
+        }
+    }
+    changed
 }
 
 /// A view's description as dwords.
@@ -3789,10 +3964,8 @@ fn make_with(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE, track_shows: bool) ->
                 if !fits(texture, desc.as_mut().map(|d| &mut d.Format), false, copy.casts()) {
                     return None;
                 }
-                if let Some(d) = &desc
-                    && !in_texture(texture, &view_words(d), 4, false)
-                {
-                    return None;
+                if let Some(d) = &mut desc {
+                    clamp_srv(texture, d);
                 }
                 // SAFETY: a live texture and a slot of our heap.
                 unsafe {
@@ -3856,10 +4029,8 @@ fn make_with(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE, track_shows: bool) ->
             if !fits(texture, desc.as_mut().map(|d| &mut d.Format), true, &[]) {
                 return None;
             }
-            if let Some(d) = &desc
-                && !in_texture(texture, &view_words(d), 2, true)
-            {
-                return None;
+            if let Some(d) = &mut desc {
+                clamp_uav(texture, d);
             }
             // SAFETY: a live texture and a slot of our heap.
             unsafe {
@@ -3972,11 +4143,12 @@ fn make_event_found(
         return None;
     };
     let mut desc = srv_desc(&words);
-    if !fits(texture, Some(&mut desc.Format), false, &[]) || !in_texture(texture, &view_words(&desc), 4, false) {
+    if !fits(texture, Some(&mut desc.Format), false, &[]) {
         #[cfg(feature = "diagnostics")]
         crate::nullviews::made(crate::nullviews::REFUSED);
         return None;
     }
+    clamp_srv(texture, &mut desc);
     #[cfg(feature = "diagnostics")]
     crate::nullviews::made(if hosted.ready() { 0 } else { crate::nullviews::NOT_FILLED });
     // SAFETY: a live texture and a slot of our heap.
@@ -6155,5 +6327,132 @@ mod tests {
         zero_addr[10] = 0;
         zero_addr[11] = 0;
         assert!(placed_texture(&View::Placed(true, res2d, zero_addr)).is_none());
+    }
+
+    /// A range past its texture keeps the last level or slice rather than
+    /// the null view's zero; a range already inside stays as it is.
+    #[test]
+    fn a_view_past_its_texture_takes_the_last_valid_level_or_slice() {
+        let (mut first, mut count) = (7, 4);
+        assert!(clamp_range(&mut first, &mut count, 4, Count::All));
+        assert_eq!((first, count), (3, 1), "past the end: the last level alone");
+
+        let (mut first, mut count) = (2, 8);
+        assert!(clamp_range(&mut first, &mut count, 4, Count::All));
+        assert_eq!((first, count), (2, 2), "past the end: the rest");
+
+        let (mut first, mut count) = (1, 0);
+        assert!(clamp_range(&mut first, &mut count, 4, Count::All));
+        assert_eq!((first, count), (1, 3), "zero takes the rest");
+
+        let (mut first, mut count) = (1, 3);
+        assert!(!clamp_range(&mut first, &mut count, 4, Count::All));
+        assert_eq!((first, count), (1, 3));
+
+        let (mut first, mut count) = (2, 1);
+        assert!(!clamp_range(&mut first, &mut count, 4, Count::All));
+        assert_eq!((first, count), (2, 1), "a shorter range stays as it is");
+
+        let (mut first, mut count) = (1, u32::MAX);
+        assert!(!clamp_range(&mut first, &mut count, 4, Count::All));
+        assert_eq!((first, count), (1, u32::MAX), "all stays all");
+    }
+
+    /// `MipLevels` and `WSize` take `u32::MAX` as the documented "all", but
+    /// `ArraySize` is a number of slices: left as `u32::MAX` it would still
+    /// name more slices than the texture has.
+    #[test]
+    fn an_array_size_of_all_is_made_the_number_of_slices_that_are_left() {
+        let (mut first, mut count) = (1, u32::MAX);
+        assert!(clamp_range(&mut first, &mut count, 4, Count::Exact));
+        assert_eq!((first, count), (1, 3), "all the slices that are left");
+
+        let (mut first, mut count) = (0, u32::MAX);
+        assert!(clamp_range(&mut first, &mut count, 6, Count::Exact));
+        assert_eq!((first, count), (0, 6), "every slice, named one by one");
+
+        let (mut first, mut count) = (3, u32::MAX);
+        assert!(clamp_range(&mut first, &mut count, 6, Count::Exact));
+        assert_eq!((first, count), (3, 3), "the slices from the first one");
+
+        // The levels and slices that do have the "all" keep it.
+        let (mut first, mut count) = (1, u32::MAX);
+        assert!(!clamp_range(&mut first, &mut count, 4, Count::All));
+        assert_eq!((first, count), (1, u32::MAX), "all stays all");
+    }
+
+    /// An unordered view's single mip is clamped to the last one.
+    #[test]
+    fn an_unordered_view_past_its_texture_takes_the_last_mip() {
+        let mut mip = 9;
+        assert!(clamp_mip(&mut mip, 4));
+        assert_eq!(mip, 3);
+        assert!(!clamp_mip(&mut mip, 4));
+        assert_eq!(mip, 3);
+    }
+
+    /// A shader view's mip and array range are clamped in the descriptor.
+    #[test]
+    fn a_shader_view_past_its_texture_clamps_its_descriptor() {
+        let mut desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture2DArray: D3D12_TEX2D_ARRAY_SRV {
+                    MostDetailedMip: 7,
+                    MipLevels: 4,
+                    FirstArraySlice: 5,
+                    ArraySize: 8,
+                    PlaneSlice: 0,
+                    ResourceMinLODClamp: 0.0,
+                },
+            },
+        };
+        assert!(clamp_srv_desc(&mut desc, 4, 6));
+        // SAFETY: the member the dimension names.
+        let v = unsafe { desc.Anonymous.Texture2DArray };
+        assert_eq!((v.MostDetailedMip, v.MipLevels), (3, 1));
+        assert_eq!((v.FirstArraySlice, v.ArraySize), (5, 1));
+    }
+
+    /// An unordered view's mip, slices and 3D depth are clamped in the
+    /// descriptor.
+    #[test]
+    fn an_unordered_view_past_its_texture_clamps_its_descriptor() {
+        let mut desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2DARRAY,
+            Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                Texture2DArray: D3D12_TEX2D_ARRAY_UAV {
+                    MipSlice: 9,
+                    FirstArraySlice: 5,
+                    ArraySize: 8,
+                    PlaneSlice: 0,
+                },
+            },
+        };
+        assert!(clamp_uav_desc(&mut desc, 4, 6));
+        // SAFETY: the member the dimension names.
+        let v = unsafe { desc.Anonymous.Texture2DArray };
+        assert_eq!(v.MipSlice, 3);
+        assert_eq!((v.FirstArraySlice, v.ArraySize), (5, 1));
+
+        let mut volume = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            ViewDimension: D3D12_UAV_DIMENSION_TEXTURE3D,
+            Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                Texture3D: D3D12_TEX3D_UAV {
+                    MipSlice: 9,
+                    FirstWSlice: 5,
+                    WSize: 8,
+                },
+            },
+        };
+        assert!(clamp_uav_desc(&mut volume, 4, 16));
+        // SAFETY: the member the dimension names.
+        let v = unsafe { volume.Anonymous.Texture3D };
+        assert_eq!(v.MipSlice, 3);
+        assert_eq!((v.FirstWSlice, v.WSize), (1, 1));
     }
 }
