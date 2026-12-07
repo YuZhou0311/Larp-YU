@@ -1298,6 +1298,85 @@ fn async_gen_mode() -> AsyncGenMode {
     *MODE.get_or_init(|| parse_async_gen(std::env::var("LARP_FG_ASYNC_GEN").ok().as_deref()))
 }
 
+/// Low-latency 1-frame-in-flight pacing (`LARP_FG_LOW_LATENCY`, on by default):
+/// after submitting Frame N (with Frame N+1 still free to submit once Frame N-1
+/// finishes on GPU), [`present`] waits cleanly without holding any locks until
+/// `gen_fence >= gen_value - 1`. This keeps the GPU 100% fed while preventing
+/// the CPU from bursting 3 frames ahead into `frames.len() >= 3` overflow stalls,
+/// stabilizing 1% low FPS, frame-to-frame deltas, and `pictures_pool` VRAM.
+fn low_latency_pacing() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("LARP_FG_LOW_LATENCY")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    })
+}
+
+/// Computes the target `gen_fence` value to wait for at the end of [`present`]
+/// so at most 1 previous generated frame stays uncompleted on GPU (keeping the
+/// just-submitted frame running on GPU with zero bubbles).
+fn pace_target_for(gen_value: u64) -> u64 {
+    gen_value.saturating_sub(1)
+}
+
+/// Waits on `fence` to reach `target` using a thread-local auto-reset Win32 event
+/// with zero locks held and a bounded 2 s safety timeout.
+fn wait_gen_fence_event(fence: &ID3D12Fence, target: u64) {
+    if target == 0 {
+        return;
+    }
+    struct EventHandle(windows::Win32::Foundation::HANDLE);
+    impl Drop for EventHandle {
+        fn drop(&mut self) {
+            if !self.0.is_invalid() {
+                // SAFETY: valid event handle owned by this thread-local.
+                unsafe {
+                    let _ = windows::Win32::Foundation::CloseHandle(self.0);
+                }
+            }
+        }
+    }
+    thread_local! {
+        static PACE_EVENT: Option<EventHandle> = unsafe { CreateEventW(None, false, false, None) }.ok().map(EventHandle);
+    }
+    // SAFETY: reading fence completion value.
+    let done = unsafe { fence.GetCompletedValue() };
+    if done == u64::MAX || fence_reached(done, target) {
+        return;
+    }
+    let _zone = larp_tracy::zone!("frame generation: low-latency GPU pace wait");
+    let until = Instant::now() + Duration::from_secs(2);
+    PACE_EVENT.with(|ev| {
+        if let Some(EventHandle(handle)) = ev {
+            // SAFETY: `fence` and `handle` are valid for the duration of the wait.
+            let registered = unsafe { fence.SetEventOnCompletion(target, *handle) }.is_ok();
+            if registered {
+                loop {
+                    let left = until.saturating_duration_since(Instant::now());
+                    if left.is_zero() {
+                        return;
+                    }
+                    let ms = (left.as_millis() as u32).clamp(1, 200);
+                    // SAFETY: valid event handle.
+                    let _ = unsafe { WaitForSingleObject(*handle, ms) };
+                    let now_done = unsafe { fence.GetCompletedValue() };
+                    if now_done == u64::MAX || fence_reached(now_done, target) {
+                        return;
+                    }
+                }
+            }
+        }
+        while Instant::now() < until {
+            let now_done = unsafe { fence.GetCompletedValue() };
+            if now_done == u64::MAX || fence_reached(now_done, target) {
+                return;
+            }
+            std::thread::sleep(Duration::from_micros(250));
+        }
+    });
+}
+
 struct AsyncGenQueue {
     queue: ID3D12CommandQueue,
     list_type: D3D12_COMMAND_LIST_TYPE,
@@ -2977,6 +3056,8 @@ pub(crate) fn present(
     // `gen_value`, `pacer` immediately shows `Generated(0)` on `present_queue`,
     // then spaces `Generated(1..each)` and `Kept` evenly across the measured
     // GPU-to-GPU frame interval.
+    let pace_target = pace_target_for(gen_value);
+    let pace_fence = (low_latency_pacing() && pace_target != 0).then(|| p.gen_fence.clone());
     p.frames.push_back(PendingFrame {
         pictures,
         window: p.window,
@@ -2987,6 +3068,9 @@ pub(crate) fn present(
     });
     drop(presenting);
     WAITING.notify_all();
+    if let Some(fence) = pace_fence {
+        wait_gen_fence_event(&fence, pace_target);
+    }
     true
 }
 
@@ -3496,7 +3580,18 @@ impl ForStreamline {
 
 #[cfg(test)]
 mod pacing_tests {
-    use super::{Duration, Instant, Shown, anchor_wait_cap, build_frame_schedule, clamp_step, fence_reached, smooth_gpu_interval};
+    use super::{
+        Duration, Instant, Shown, anchor_wait_cap, build_frame_schedule, clamp_step, fence_reached,
+        pace_target_for, smooth_gpu_interval,
+    };
+
+    #[test]
+    fn pace_target_keeps_one_frame_in_flight() {
+        assert_eq!(pace_target_for(0), 0);
+        assert_eq!(pace_target_for(1), 0);
+        assert_eq!(pace_target_for(2), 1);
+        assert_eq!(pace_target_for(100), 99);
+    }
 
     #[test]
     fn fence_reached_rejects_device_removed_sentinel() {
