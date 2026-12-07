@@ -695,11 +695,19 @@ fn store_runs(start: usize, bytes: &[u8], runs: &[(usize, usize)]) -> usize {
 static STORED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 /// `[from, to)` without the ranges of `skip`, in order.
-pub(crate) fn outside(from: usize, to: usize, mut skip: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+pub(crate) fn outside(
+    from: usize,
+    to: usize,
+    mut skip: Vec<(usize, usize)>,
+) -> Vec<(usize, usize)> {
     skip.sort_unstable();
-    let mut out = Vec::new();
+    outside_sorted(from, to, &skip)
+}
+
+/// Appends the gaps in `[from, to)` not covered by sorted `skip` ranges.
+fn append_outside(from: usize, to: usize, skip: &[(usize, usize)], out: &mut Vec<(usize, usize)>) {
     let mut at = from;
-    for (a, b) in skip {
+    for &(a, b) in skip {
         if b <= at {
             continue;
         }
@@ -714,6 +722,12 @@ pub(crate) fn outside(from: usize, to: usize, mut skip: Vec<(usize, usize)>) -> 
     if at < to {
         out.push((at, to));
     }
+}
+
+/// `[from, to)` without the ranges of sorted `skip`, in order.
+fn outside_sorted(from: usize, to: usize, skip: &[(usize, usize)]) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    append_outside(from, to, skip, &mut out);
     out
 }
 
@@ -2867,23 +2881,28 @@ impl Shadow {
             .copied()
             .filter(|&(a, e)| a < to && e > from)
             .collect();
+        busy.sort_unstable();
+        let mut free: Option<Vec<(usize, usize)>> = None;
         // Diagnostics: the bytes left alone under shader writes
         // (`crate::askwhy`).
         #[cfg(feature = "diagnostics")]
         if !busy.is_empty() && crate::askwhy::on() {
-            let left: usize = outside(from, to, busy.clone()).iter().map(|r| r.1 - r.0).sum();
+            let ranges = free.get_or_insert_with(|| outside_sorted(from, to, &busy));
+            let left: usize = ranges.iter().map(|r| r.1 - r.0).sum();
             crate::askwhy::busy(to - from - left);
         }
         // Diagnostics: the write-combined heap's bytes asked about, by
         // class (`crate::wcheap`).
         #[cfg(feature = "diagnostics")]
         if crate::regions::meets_wc_heap(from, to - from) {
-            crate::wcheap::refresh(&self.held, &outside(from, to, busy.clone()));
+            let ranges = free.get_or_insert_with(|| outside_sorted(from, to, &busy));
+            crate::wcheap::refresh(&self.held, ranges);
         }
         // Final ranges there (`crate::finals`): taken once per generation,
         // never asked about; the rest as below.
         if crate::finals::touches(from, to) {
-            if let Some(bytes) = self.update_final(&outside(from, to, busy.clone())) {
+            let ranges = free.get_or_insert_with(|| outside_sorted(from, to, &busy));
+            if let Some(bytes) = self.update_final(ranges) {
                 return bytes;
             }
         }
@@ -2891,7 +2910,6 @@ impl Shadow {
             // Around ranges shaders are writing: the gaps, each as below
             // (in the world most submissions have such ranges; copying the
             // gaps whole cost ~1 s per frame).
-            busy.sort_unstable();
             let mut gaps = Vec::new();
             let mut at = from;
             for (a, e) in busy {
@@ -3171,8 +3189,12 @@ impl Shadow {
         let (Some(&(from, _)), Some(&(_, to))) = (ranges.first(), ranges.last()) else {
             return (0, 0, 0);
         };
-        let busy = self.busy(from, to);
-        let free: Vec<(usize, usize)> = ranges.iter().flat_map(|&(lo, hi)| outside(lo, hi, busy.clone())).collect();
+        let mut busy = self.busy(from, to);
+        busy.sort_unstable();
+        let mut free = Vec::new();
+        for &(lo, hi) in &ranges {
+            append_outside(lo, hi, &busy, &mut free);
+        }
         let mut copied = 0;
         for &(lo, hi) in &free {
             // Final ranges there (`crate::finals`): taken once per
@@ -5526,5 +5548,88 @@ mod grid_start_tests {
     #[test]
     fn no_element_no_grid() {
         assert_eq!(grid_start(100, 0, LEAD), None);
+    }
+}
+
+#[cfg(test)]
+mod outside_range_tests {
+    use super::{append_outside, outside, outside_sorted};
+
+    #[test]
+    fn sorted_ranges_match_the_owned_unsorted_helper() {
+        let unsorted = vec![(16, 24), (4, 8), (6, 12), (30, 40), (0, 2), (50, 70)];
+        let mut sorted = unsorted.clone();
+        sorted.sort_unstable();
+
+        for (from, to) in [(0, 80), (8, 35), (12, 32), (70, 90), (10, 10)] {
+            assert_eq!(
+                outside(from, to, unsorted.clone()),
+                outside_sorted(from, to, &sorted),
+                "range [{from}, {to})"
+            );
+        }
+    }
+
+    #[test]
+    fn append_outside_keeps_existing_output_and_handles_overlaps() {
+        let sorted = [(4, 8), (6, 12), (12, 20)];
+        let mut out = vec![(0, 1)];
+        append_outside(0, 24, &sorted, &mut out);
+        assert_eq!(out, vec![(0, 1), (0, 4), (20, 24)]);
+    }
+
+    #[test]
+    #[ignore = "microbenchmark; run alone in release mode with --ignored --nocapture"]
+    fn benchmark_reusing_sorted_busy_ranges() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        const ROUNDS: usize = 10_000;
+        let ranges = [
+            (0, 0x4000),
+            (0x4000, 0x8000),
+            (0x8000, 0xc000),
+            (0xc000, 0x10000),
+        ];
+
+        for count in [16usize, 64, 256, 1024] {
+            let template: Vec<_> = (0..count)
+                .map(|i| {
+                    let start = (i * 65_536 / count) + 32;
+                    (start, start + 16)
+                })
+                .rev()
+                .collect();
+
+            let begin = Instant::now();
+            for _ in 0..ROUNDS {
+                let busy = template.clone();
+                for &(from, to) in &ranges {
+                    black_box(outside(from, to, busy.clone()));
+                }
+            }
+            let old = begin.elapsed();
+
+            let begin = Instant::now();
+            for _ in 0..ROUNDS {
+                let mut busy = template.clone();
+                busy.sort_unstable();
+                let mut free = Vec::new();
+                for &(from, to) in &ranges {
+                    append_outside(from, to, &busy, &mut free);
+                }
+                black_box(free);
+            }
+            let reused = begin.elapsed();
+            let clone_payload_bytes_avoided =
+                count * std::mem::size_of::<(usize, usize)>() * ranges.len();
+
+            println!(
+                "shadow_outside busy_ranges={count} queries={} rounds={ROUNDS} clone_sort_each={:.2} ms reuse_sorted={:.2} ms clone_payload_bytes_avoided_per_batch={clone_payload_bytes_avoided}",
+                ranges.len(),
+                old.as_secs_f64() * 1_000.0,
+                reused.as_secs_f64() * 1_000.0,
+            );
+        }
     }
 }
