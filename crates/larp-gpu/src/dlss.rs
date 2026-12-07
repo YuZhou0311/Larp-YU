@@ -322,6 +322,53 @@ pub fn render_size(width: i32, height: i32) -> (i32, i32) {
     (side(width), side(height))
 }
 
+/// Whether DLSS is told the render size without the grid's padding
+/// (`LARP_DLSS_CROP_PADDING`): on unless `0`, `off`, `false` or `no`.
+fn crop_padding_from(value: Option<&str>) -> bool {
+    let value = value.map(|v| v.trim().to_ascii_lowercase());
+    !matches!(value.as_deref(), Some("0" | "off" | "false" | "no"))
+}
+
+fn crop_padding() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crop_padding_from(std::env::var("LARP_DLSS_CROP_PADDING").ok().as_deref());
+        if !on {
+            tracing::info!(
+                "DLSS: LARP_DLSS_CROP_PADDING=0, the render size keeps the grid's padding"
+            );
+        }
+        on
+    })
+}
+
+/// The part of a `render` size that holds the picture for an output of
+/// `output`. Rounding a side up to the grid ([`GRID`]) can leave up to 16
+/// lines past the output's aspect (`1920x1088` for `3840x2160`) that the
+/// title never draws: the size at the output's exact aspect, where it is a
+/// whole number of pixels at most 16 short, else `render` as it is.
+fn crop_grid_padding(render: [u32; 2], output: [u32; 2]) -> [u32; 2] {
+    let [rw, rh] = render.map(u64::from);
+    let [ow, oh] = output.map(u64::from);
+    if rw == 0 || rh == 0 || ow == 0 || oh == 0 {
+        return render;
+    }
+    let padding = |side: u64, exact: u64, of: u64| {
+        let fits = exact.is_multiple_of(of)
+            && exact / of > 0
+            && side > exact / of
+            && side - exact / of <= GRID as u64;
+        fits.then(|| (exact / of) as u32)
+    };
+    if let Some(height) = padding(rh, rw * oh, ow) {
+        return [render[0], height];
+    }
+    if let Some(width) = padding(rw, rh * ow, oh) {
+        return [width, render[1]];
+    }
+    render
+}
+
 // FidelityFX API constants (`ffx_api.h`, `ffx_upscale.h`).
 const FFX_OK: u32 = 0;
 const FFX_ERROR: u32 = 1;
@@ -1691,6 +1738,25 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         return crate::fsr::dispatch(fsr, ctx.flags, desc, title_list);
     }
     let Some(ngx) = NGX.get() else { return FFX_ERROR };
+    // The feature, its subrect and frame generation see only the lines the
+    // title draws: the grid's padding past them holds nothing of the frame.
+    let title_render = render;
+    let render = if crop_padding() {
+        crop_grid_padding(render, upscale)
+    } else {
+        render
+    };
+    if render != title_render {
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Relaxed) {
+            tracing::info!(
+                title = format_args!("{}x{}", title_render[0], title_render[1]),
+                render = format_args!("{}x{}", render[0], render[1]),
+                output = format_args!("{}x{}", upscale[0], upscale[1]),
+                "DLSS: the render size taken without the grid's padding past the output's aspect (said once)"
+            );
+        }
+    }
     let dispatch = ctx.dispatches.fetch_add(1, Relaxed).wrapping_add(1);
     let mut code = FFX_ERROR;
     let mut ran = false;
@@ -1942,8 +2008,8 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
 #[cfg(test)]
 mod tests {
     use super::{
-        History, ffx_legacy_state, parse_bias_mask, parse_negate_jitter, sanitize_jitter, sanitize_mv_scale,
-        sanitize_pre_exposure, sanitize_scalars,
+        History, crop_grid_padding, crop_padding_from, ffx_legacy_state, parse_bias_mask, parse_negate_jitter,
+        sanitize_jitter, sanitize_mv_scale, sanitize_pre_exposure, sanitize_scalars,
     };
 
     const NGX_SUCCESS: u32 = 1;
@@ -1957,6 +2023,39 @@ mod tests {
         assert!(!parse_negate_jitter(Some("")));
         assert!(!parse_negate_jitter(Some("on")));
         assert!(!parse_negate_jitter(Some("NEGATE")));
+    }
+
+    #[test]
+    fn grid_padding_past_the_output_aspect_is_cropped() {
+        // Performance at 3840x2160: 1080 lines rounded up to the grid's 1088.
+        assert_eq!(crop_grid_padding([1920, 1088], [3840, 2160]), [1920, 1080]);
+        // 0.6 of 2560x1080: 648 lines rounded up to 656.
+        assert_eq!(crop_grid_padding([1536, 656], [2560, 1080]), [1536, 648]);
+        // Padding past the width is cropped the same way.
+        assert_eq!(crop_grid_padding([1936, 1080], [3840, 2160]), [1920, 1080]);
+        // Sizes already at the output's aspect stay as they are.
+        assert_eq!(crop_grid_padding([1920, 1080], [3840, 2160]), [1920, 1080]);
+        assert_eq!(crop_grid_padding([2560, 1440], [3840, 2160]), [2560, 1440]);
+        assert_eq!(crop_grid_padding([3840, 2160], [3840, 2160]), [3840, 2160]);
+        // More than the grid's 16 lines is a size of the title's own, not padding.
+        assert_eq!(crop_grid_padding([1920, 1200], [3840, 2160]), [1920, 1200]);
+        // No whole-pixel size at the output's aspect: nothing to crop to.
+        assert_eq!(crop_grid_padding([1000, 576], [2560, 1440]), [1000, 576]);
+        // A render size smaller than the exact aspect is never grown.
+        assert_eq!(crop_grid_padding([1920, 1072], [3840, 2160]), [1920, 1072]);
+        assert_eq!(crop_grid_padding([0, 1088], [3840, 2160]), [0, 1088]);
+        assert_eq!(crop_grid_padding([1920, 1088], [0, 0]), [1920, 1088]);
+    }
+
+    #[test]
+    fn padding_crop_is_on_unless_turned_off() {
+        assert!(crop_padding_from(None));
+        assert!(crop_padding_from(Some("1")));
+        assert!(crop_padding_from(Some("")));
+        assert!(!crop_padding_from(Some("0")));
+        assert!(!crop_padding_from(Some(" Off \r\n")));
+        assert!(!crop_padding_from(Some("false")));
+        assert!(!crop_padding_from(Some("no")));
     }
 
     #[test]
