@@ -543,6 +543,9 @@ struct Lower<'a> {
     /// Each [`Atom::QuadLive`] as its kill's branch takes it ([`Self::quad_live`]), and
     /// those taken as true there.
     quad_live: HashMap<Value, V>,
+    /// By console block: it lies on a cycle of the control flow
+    /// ([`Self::in_loop`]).
+    looped: HashMap<usize, bool>,
     quad_live_on: HashSet<Value>,
     /// [`quad_blocks`], made at the first kill.
     quad_whole: Option<Option<Vec<bool>>>,
@@ -2943,6 +2946,7 @@ impl<'a> Lower<'a> {
             meets: Vec::new(),
             every: if crate::ir::left(p).is_empty() { None } else { all_lane_blocks(x.st) },
             quad_live: HashMap::new(),
+            looped: HashMap::new(),
             quad_live_on: HashSet::new(),
             quad_whole: None,
             quad_pos: None,
@@ -6473,6 +6477,29 @@ impl<'a> Lower<'a> {
         Ok(q)
     }
 
+    /// Whether console block `b` lies on a cycle of the control flow: it
+    /// reaches itself through its predecessors (found once per block asked).
+    fn in_loop(&mut self, b: usize) -> bool {
+        if let Some(&found) = self.looped.get(&b) {
+            return found;
+        }
+        let blocks = &self.x.p.blocks;
+        let mut seen = vec![false; blocks.len()];
+        let mut work: Vec<usize> = blocks[b].preds.clone();
+        let mut found = false;
+        while let Some(q) = work.pop() {
+            if q == b {
+                found = true;
+                break;
+            }
+            if !std::mem::replace(&mut seen[q], true) {
+                work.extend(&blocks[q].preds);
+            }
+        }
+        self.looped.insert(b, found);
+        found
+    }
+
     /// [from larp/main 9d5ce7a8] `v_readfirstlane_b32`'s result `first` of `own` in a pixel
     /// shader: a helper lane takes its own value instead.
     ///
@@ -6483,8 +6510,13 @@ impl<'a> Lower<'a> {
     /// runs to [`LOOP_LIMIT`] in every such lane: draws of 0.3 to 1.3 s each, then DEVICE_HUNG.
     /// With its own value a helper lane matches in the first pass and leaves; what a helper lane
     /// computes only feeds derivatives, and its stores are dropped.
+    ///
+    /// Only inside a loop: elsewhere no lane waits on a match, and the first
+    /// lane's value, the same in every lane as on the console, keeps what
+    /// is computed from it uniform for the host compiler (an offset of
+    /// constants read through it stays a scalar load, not a load per lane).
     fn helper_reads_own(&mut self, own: V, first: V) -> V {
-        if !self.s.pixel {
+        if !self.s.pixel || !self.in_loop(self.cur_ir) {
             return first;
         }
         let c = self.cur;
@@ -8145,29 +8177,8 @@ impl<'a> Lower<'a> {
             let h = self.handle(site, src, false, (11, 0))?;
             // The bytes the host's raw view begins early by (`view_shift`).
             let shift = self.view_shift(src)?;
-            let mut raw = Vec::new();
-            for k in 0..count {
-                let b = self.cur;
-                let off = self.s.m.i32(4 * k);
-                let a = self.s.m.bin(b, Bin::Add, addr, off);
-                let a = match shift {
-                    Some(shift) => self.shifted(a, shift),
-                    None => a,
-                };
-                let mask = self.s.m.i8(1);
-                let (u, al) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
-                let r = self.s.op(
-                    b,
-                    "rawBufferLoad.f32",
-                    Attr::ReadOnly,
-                    self.s.t.res_ret,
-                    139,
-                    &[h, a, u, mask, al],
-                );
-                let x = self.s.m.extract(b, r, 0);
-                let x = self.as_int(x);
-                raw.push((x, zero));
-            }
+            let raw: Vec<(V, V)> =
+                self.raw_dwords(h, addr, count, shift).into_iter().map(|x| (x, zero)).collect();
             let raw = self.end_guarded(at, &raw);
             let other = self.s.m.cmp(self.cur, pred::EQ, stride, zero);
             let at = self.begin_guarded(Some(other));
@@ -8190,25 +8201,7 @@ impl<'a> Lower<'a> {
             let h = self.handle(site, src, false, (11, 0))?;
             // The bytes the host's raw view begins early by (`view_shift`).
             let shift = self.view_shift(src)?;
-            for k in 0..count {
-                let off = self.s.m.i32(4 * k);
-                let a = self.s.m.bin(c, Bin::Add, addr, off);
-                let a = match shift {
-                    Some(shift) => self.shifted(a, shift),
-                    None => a,
-                };
-                let mask = self.s.m.i8(1);
-                let (u, al) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
-                let r = self.s.op(
-                    c,
-                    "rawBufferLoad.f32",
-                    Attr::ReadOnly,
-                    self.s.t.res_ret,
-                    139,
-                    &[h, a, u, mask, al],
-                );
-                let x = self.s.m.extract(c, r, 0);
-                let x = self.as_int(x);
+            for (k, x) in self.raw_dwords(h, addr, count, shift).into_iter().enumerate() {
                 self.write(inst, Reg::S(code + k as u8), x, None);
             }
             return Ok(());
@@ -9443,6 +9436,8 @@ impl<'a> Lower<'a> {
         let zero = self.s.m.i32(0);
         let (in_heap, slot, offset) = self.in_heap(entry);
         let at = self.s.m.select(c, in_heap, offset, zero);
+        // (The host keeps a table's constants below `CONSTANTS_REACH`.)
+        self.s.bounded.insert(at);
         let h = self.s.heap_handle(c, slot, false, per_lane, (11, 0));
         if let Source::Loaded { load, first } = src {
             self.constants.insert((c, *load, *first), (h, at));
@@ -9732,7 +9727,11 @@ impl<'a> Lower<'a> {
         }
         let (in_heap, _, offset) = self.in_heap(index);
         let shift = self.shift_at(index);
-        self.s.m.select(self.cur, in_heap, offset, shift)
+        let v = self.s.m.select(self.cur, in_heap, offset, shift);
+        // (An offset in the heap view lies below `CONSTANTS_REACH`: the host
+        // names only bytes within that view, `HostHeap::heap_view`.)
+        self.s.shifts.insert(v);
+        v
     }
 
     /// The dword of the host's table of view shifts at heap slot `index`
@@ -9759,7 +9758,44 @@ impl<'a> Lower<'a> {
             &[h, byte, iu, mask, align],
         );
         let f = self.s.m.extract(c, r, 0);
-        self.as_int(f)
+        let v = self.as_int(f);
+        // (The host's shifts are 0, 4, 8 or 12.)
+        self.s.shifts.insert(v);
+        v
+    }
+
+    /// The `count` dwords from byte `addr` of raw buffer `h` (through a view
+    /// that begins `shift` bytes early, [`Self::view_shift`]), in the
+    /// current block: a load of up to four dwords at a time, as the console
+    /// code reads them in one, not one per dword, which the host compiler
+    /// does not merge again (each dword's offset is bounded on its own).
+    fn raw_dwords(&mut self, h: V, addr: V, count: u32, shift: Option<V>) -> Vec<V> {
+        let c = self.cur;
+        let mut out = Vec::new();
+        for first in (0..count).step_by(4) {
+            let n = (count - first).min(4);
+            let off = self.s.m.i32(4 * first);
+            let a = self.s.m.bin(c, Bin::Add, addr, off);
+            let a = match shift {
+                Some(shift) => self.shifted(a, shift),
+                None => a,
+            };
+            let mask = self.s.m.i8(((1u32 << n) - 1) as u8);
+            let (u, al) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
+            let r = self.s.op(
+                c,
+                "rawBufferLoad.f32",
+                Attr::ReadOnly,
+                self.s.t.res_ret,
+                139,
+                &[h, a, u, mask, al],
+            );
+            for k in 0..n {
+                let x = self.s.m.extract(c, r, k);
+                out.push(self.as_int(x));
+            }
+        }
+        out
     }
 
     /// The byte offset `off` through a raw view that begins `shift` bytes
@@ -9769,6 +9805,18 @@ impl<'a> Lower<'a> {
     /// not wrap onto the bytes the host's view has before the console's.
     fn shifted(&mut self, off: V, shift: V) -> V {
         let c = self.cur;
+        // A constant offset below 2^16 on a host shift cannot wrap. Not in
+        // compute programs: there the sum's terms, kept apart, stay live
+        // longer, and the scalar registers spill (measured on RADV: +15%
+        // spills over 50 programs; pixel programs lose 2% of their code).
+        if let Some(k) = self.s.m.int_sum(off)
+            && k < 1 << 16
+            && self.s.threads.is_none()
+            && self.s.shifts.contains(&shift)
+        {
+            let k = self.s.m.i32(k);
+            return self.s.m.bin(c, Bin::Add, shift, k);
+        }
         let biased = self.s.m.bin(c, Bin::Add, off, shift);
         let wrapped = self.s.m.cmp(c, pred::IULT, biased, shift);
         self.s.m.select(c, wrapped, off, biased)

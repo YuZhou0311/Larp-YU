@@ -294,6 +294,14 @@ pub fn view_title_limit() -> u32 {
     TITLE_LIMIT.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Tests: the calls of the last shader [`Shader::finish`] wrote on this
+    /// thread, before the module's clean-up ([`super::bitcode::Module::calls`]).
+    pub(crate) static LAST_CALLS: std::cell::RefCell<Vec<(String, Vec<super::bitcode::CallArg>)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
 pub(crate) struct Shader {
     pub m: Module,
     pub t: Types,
@@ -330,6 +338,15 @@ pub(crate) struct Shader {
     lds: Option<V>,
     main: V,
     pub entry: usize,
+    /// Byte offsets known to lie below [`CONSTANTS_REACH`] (the start of a
+    /// table's constants): adding a constant below 2^16 to one cannot wrap,
+    /// so [`Shader::op`] may bound such a sum by its base.
+    pub bounded: std::collections::HashSet<V>,
+    /// The bytes a raw view begins early by (`lower.rs` `view_shift`):
+    /// below `CONSTANTS_REACH`, so a constant below 2^16 added to one
+    /// cannot wrap. (Not [`Shader::bounded`]: a bound on the shift alone
+    /// is shared by loads far apart, which keeps it live across them.)
+    pub shifts: std::collections::HashSet<V>,
 }
 
 impl Shader {
@@ -416,6 +433,8 @@ impl Shader {
             lds: None,
             main,
             entry,
+            bounded: Default::default(),
+            shifts: Default::default(),
         }
     }
 
@@ -490,8 +509,13 @@ impl Shader {
                 let most = if matches!(opcode, 68 | 69) { 0x07ff_ffff } else { 0x7fff_ffc0 };
                 let i32t = self.t.i32;
                 if args.len() > at && self.m.type_of(args[at]) == i32t {
-                    let last = self.m.i32(most);
-                    let v = self.op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[args[at], last]);
+                    // (Byte offsets only: an element index wraps by other steps.)
+                    let v = if matches!(opcode, 139 | 140) {
+                        self.bound(block, args[at], most)
+                    } else {
+                        let last = self.m.i32(most);
+                        self.op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[args[at], last])
+                    };
                     if args.len() <= bounded_stack.len() {
                         bounded_stack[..args.len()].copy_from_slice(args);
                         bounded_stack[at] = v;
@@ -523,6 +547,55 @@ impl Shader {
         all.push(self.m.i32(opcode));
         all.extend_from_slice(args);
         self.m.call(block, f, all)
+    }
+
+    /// `min(x, most)` for [`Shader::op`]'s bound (`dx.op.binary` UMin). Of
+    /// a sum `base + k` with a constant `k`, the bound is put on the base:
+    /// `min(base, CONSTANTS_REACH) + k` for a [`Shader::bounded`] or
+    /// [`Shader::shifts`] base (below that already, so the sum cannot
+    /// wrap), else `min(base, most - 64) + k` for `k` below 64 (the dwords
+    /// of one console load). That differs from the sum's bound only where
+    /// both lie past every host view (the largest shows `CONSTANTS_REACH`
+    /// bytes), or for a base within 64 bytes below 2^32 whose sum wraps
+    /// past 0: the load then reads nothing where it read the first bytes
+    /// (`bound_tests`). The loads of one base then differ by
+    /// constants alone, and the host compiler merges them and takes the
+    /// constant as the instruction's offset, as the console code does,
+    /// instead of a bound per dword.
+    fn bound(&mut self, block: usize, x: V, most: u32) -> V {
+        let i32t = self.t.i32;
+        let split = self.m.add_operands(x).and_then(|(a, b)| {
+            let k = |v: V| self.m.int_sum(v);
+            match (k(a), k(b)) {
+                (_, Some(k)) => Some((a, k)),
+                (Some(k), _) => Some((b, k)),
+                _ => None,
+            }
+        });
+        // One bound per base, whatever `k`: a base known to lie below
+        // `CONSTANTS_REACH` keeps that bound (it changes nothing there, and
+        // `k` up to `most - CONSTANTS_REACH` keeps the sum within `most`);
+        // any other, 64 below `most`. (A sum between that and `most` is past
+        // every host buffer either way: the largest raw view shows
+        // `CONSTANTS_REACH` bytes.)
+        if let Some((base, k)) = split
+            && k > 0
+        {
+            let reach = CONSTANTS_REACH as u32;
+            let (last, most_k) = if self.bounded.contains(&base) || self.shifts.contains(&base) {
+                (reach, most - reach)
+            } else {
+                (most - 64, 63)
+            };
+            if k <= most_k {
+                let last = self.m.i32(last);
+                let v = self.op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[base, last]);
+                let k = self.m.i32(k);
+                return self.m.bin(block, super::bitcode::Bin::Add, v, k);
+            }
+        }
+        let last = self.m.i32(most);
+        self.op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[x, last])
     }
 
     /// The handle of the user-data constant buffer, made in the entry block.
@@ -796,6 +869,8 @@ impl Shader {
     pub fn finish(mut self) -> Vec<u8> {
         let ud_size = (self.user_data * 4).next_multiple_of(16);
         self.fix_user_data_size(ud_size);
+        #[cfg(test)]
+        LAST_CALLS.with(|c| *c.borrow_mut() = self.m.calls());
         // The clean-up, before anything is declared about the code: a
         // feature whose last use it removed must not be declared (the
         // validator compares the flags with what the code uses).
@@ -1254,6 +1329,114 @@ impl Shader {
             list.push(Some(self.m.md_node(ops)));
         }
         Some(self.m.md_node(list))
+    }
+}
+
+#[cfg(test)]
+mod bound_tests {
+    //! `Shader::bound` (raw-load offsets): where it puts the bound, and
+    //! that the value it gives is the sum's own bound wherever the
+    //! commit message says the two agree.
+    use super::super::bitcode::{Bin, Cast, V};
+    use super::{CONSTANTS_REACH, Shader};
+
+    const MOST: u32 = 0x7fff_ffc0;
+
+    /// A value the module cannot fold: a float constant's bits.
+    fn opaque(s: &mut Shader) -> V {
+        let f = s.m.f32(0x3f80_0000);
+        let i32t = s.t.i32;
+        s.m.cast(s.entry, Cast::Bitcast, f, i32t)
+    }
+
+    /// What `bound` made of `base + k`: `Some((bound on the base, k))`, or
+    /// `None` for a bound on the sum itself.
+    fn hoisted(s: &mut Shader, base: V, k: u32) -> Option<(u32, u32)> {
+        let kv = s.m.i32(k);
+        let x = s.m.bin(s.entry, Bin::Add, base, kv);
+        let v = s.bound(s.entry, x, MOST);
+        let umin = |s: &Shader, v: V| {
+            let (name, args) = s.m.call_of(v).expect("a call");
+            assert_eq!(name, "dx.op.binary.i32");
+            assert_eq!(s.m.int_value(args[0]), Some(40), "UMin");
+            (args[1], s.m.int_value(args[2]).expect("a constant bound") as u32)
+        };
+        match s.m.add_operands(v) {
+            Some((m, add)) => {
+                let (of, last) = umin(s, m);
+                assert_eq!(of, base, "the bound is on the base");
+                Some((last, s.m.int_value(add).unwrap() as u32))
+            }
+            None => {
+                let (of, last) = umin(s, v);
+                assert_eq!((of, last), (x, MOST), "the sum's own bound");
+                None
+            }
+        }
+    }
+
+    #[test]
+    fn small_constants_bound_the_base_64_below_the_end() {
+        let mut s = Shader::new(false);
+        let base = opaque(&mut s);
+        for k in [4, 12, 60, 63] {
+            assert_eq!(hoisted(&mut s, base, k), Some((MOST - 64, k)), "k = {k}");
+        }
+        // 0, 64 and up, and negative constants keep the sum's bound.
+        for k in [0, 64, 4096, 0xffff_fffc] {
+            assert_eq!(hoisted(&mut s, base, k), None, "k = {k}");
+        }
+    }
+
+    #[test]
+    fn bases_below_the_reach_keep_their_values() {
+        let reach = CONSTANTS_REACH as u32;
+        for set in [0, 1] {
+            let mut s = Shader::new(false);
+            let base = opaque(&mut s);
+            if set == 0 { s.bounded.insert(base) } else { s.shifts.insert(base) };
+            for k in [4, 0x5d0, 0xffc0] {
+                assert_eq!(hoisted(&mut s, base, k), Some((reach, k)), "k = {k:#x}");
+            }
+            // Past `MOST - CONSTANTS_REACH` the sum could pass `MOST`.
+            assert_eq!(hoisted(&mut s, base, 0xffc1), None);
+        }
+    }
+
+    /// The bound's value, as the host computes it.
+    fn old(base: u32, k: u32) -> u32 {
+        base.wrapping_add(k).min(MOST)
+    }
+    fn new(base: u32, k: u32, last: u32) -> u32 {
+        base.min(last).wrapping_add(k)
+    }
+
+    #[test]
+    fn the_new_bound_agrees_with_the_old_but_at_the_stated_edges() {
+        let reach = CONSTANTS_REACH as u32;
+        // A bounded base (below the reach): the same everywhere.
+        for k in [4, 0x100, 0xffc0] {
+            for base in [0, 1, 0x1000, reach - 0x40, reach - 1, reach] {
+                assert_eq!(new(base, k, reach), old(base, k), "base {base:#x} k {k:#x}");
+            }
+        }
+        // Any other base, k below 64: the same, or both past every view
+        // (the largest raw view shows CONSTANTS_REACH bytes), or a base
+        // within 64 below 2^32 whose sum wraps past 0: it read the
+        // buffer's first bytes and now reads past every view.
+        let mut bases: Vec<u32> = vec![0, 1, 0x1000, reach - 1, reach, 0x8000_0000];
+        bases.extend((MOST - 70)..=(MOST + 70));
+        bases.extend((u32::MAX - 70)..=u32::MAX);
+        for k in [4, 12, 60, 63] {
+            for &base in &bases {
+                let (n, o) = (new(base, k, MOST - 64), old(base, k));
+                let wrapped = base.checked_add(k).is_none();
+                assert!(
+                    n == o || (n >= reach && o >= reach) || (wrapped && o < k && n >= reach),
+                    "base {base:#x} k {k}: old {o:#x} new {n:#x}"
+                );
+            }
+        }
     }
 }
 

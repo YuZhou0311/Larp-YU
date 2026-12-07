@@ -128,6 +128,17 @@ enum Const {
     Aggregate(Vec<u32>),
 }
 
+/// Tests: an argument of a call [`Module::calls`] lists.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CallArg {
+    /// An integer constant.
+    Int(i64),
+    /// The result of the call at this place in the list.
+    Call(usize),
+    Other,
+}
+
 /// LLVM binary opcodes (the same codes serve the float forms).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Bin {
@@ -423,6 +434,70 @@ impl Module {
         match v {
             V::Const(i) => match self.consts[i as usize].1 {
                 Const::Int(x) => Some(x),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// The value of `v` if it is an integer constant or a sum of them (32
+    /// bits, wrapping), looked through at most 8 adds deep.
+    pub fn int_sum(&self, v: V) -> Option<u32> {
+        fn sum(m: &Module, v: V, depth: u32) -> Option<u32> {
+            match m.add_operands(v) {
+                Some(_) if depth == 0 => None,
+                Some((a, b)) => Some(sum(m, a, depth - 1)?.wrapping_add(sum(m, b, depth - 1)?)),
+                None => m.int_value(v).map(|x| x as u32),
+            }
+        }
+        sum(self, v, 8)
+    }
+
+    /// The operands of `v` if it is an integer add (`a + b`).
+    pub fn add_operands(&self, v: V) -> Option<(V, V)> {
+        match v {
+            V::Inst(i) => match self.insts[i as usize].op {
+                Op::Bin(Bin::Add, a, b) => Some((a, b)),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// Tests: every call placed in a block, in order, as the callee's name
+    /// and its arguments ([`CallArg`]).
+    #[cfg(test)]
+    pub fn calls(&self) -> Vec<(String, Vec<CallArg>)> {
+        let mut at = std::collections::HashMap::new();
+        let mut out = Vec::new();
+        for block in &self.blocks {
+            for &i in &block.body {
+                if let Op::Call(f, args) = &self.insts[i as usize].op {
+                    let name = self.funcs[*f as usize].name.clone();
+                    let args = args
+                        .iter()
+                        .map(|&a| match (self.int_value(a), a) {
+                            (Some(x), _) => CallArg::Int(x),
+                            (None, V::Inst(j)) => {
+                                at.get(&j).map_or(CallArg::Other, |&n| CallArg::Call(n))
+                            }
+                            _ => CallArg::Other,
+                        })
+                        .collect();
+                    at.insert(i, out.len());
+                    out.push((name, args));
+                }
+            }
+        }
+        out
+    }
+
+    /// Tests: the callee's name and the arguments of `v`, if it is a call.
+    #[cfg(test)]
+    pub fn call_of(&self, v: V) -> Option<(String, Vec<V>)> {
+        match v {
+            V::Inst(i) => match &self.insts[i as usize].op {
+                Op::Call(f, args) => Some((self.funcs[*f as usize].name.clone(), args.clone())),
                 _ => None,
             },
             _ => None,
