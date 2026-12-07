@@ -24,8 +24,8 @@
 //! was made for is worked out again under the lock before it is cut
 //! (`Feed`).
 //!
-//! The direct feed, `LARP_FEED_DIRECT=1` (off by default), where the host
-//! has D3D12 GPU upload heaps: the card buffer is placed in one and mapped
+//! The direct feed, `LARP_FEED_DIRECT` (on by default when the host
+//! has D3D12 GPU upload heaps; `0`/`off`/`false`/`no` to opt out): the card buffer is placed in one and mapped
 //! once, and each announcement writes the title's bytes straight into it on
 //! the caller's thread ([`written`]): no upload memory, nothing queued,
 //! nothing copied at the submission, and no lock of the feed's. Writes over
@@ -2177,16 +2177,18 @@ fn lie_line(frames: f64) {
     );
 }
 
-/// The direct feed's switch, `LARP_FEED_DIRECT`: `1`, `on`, `true` or `yes`
-/// (case and surrounding whitespace ignored) turn it on; anything else, or
-/// unset, leaves it off.
+/// The direct feed's switch, `LARP_FEED_DIRECT`: on by default when unset
+/// (automatically falls back to copy-queue staging if the host has no D3D12
+/// `GPU_UPLOAD` heap); `0`, `off`, `false`, or `no` (case and surrounding
+/// whitespace ignored) disable it.
 fn direct_switch(value: Option<&str>) -> bool {
-    value.map(str::trim).is_some_and(|v| {
-        ["1", "on", "true", "yes"].iter().any(|on| v.eq_ignore_ascii_case(on))
-    })
+    match value.map(str::trim) {
+        None | Some("") => true,
+        Some(v) => !["0", "off", "false", "no"].iter().any(|off| v.eq_ignore_ascii_case(off)),
+    }
 }
 
-/// Whether the direct feed is asked for (`LARP_FEED_DIRECT`, off by
+/// Whether the direct feed is asked for (`LARP_FEED_DIRECT`, on by
 /// default), read once.
 fn direct_asked() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -2624,13 +2626,14 @@ mod tests {
     }
 
     #[test]
-    fn direct_switch_is_off_unless_asked() {
-        assert!(!direct_switch(None));
-        for off in ["", "0", "off", "false", "no", "2", "direct"] {
-            assert!(!direct_switch(Some(off)), "{off:?} should leave it off");
+    fn direct_switch_is_on_unless_disabled() {
+        assert!(direct_switch(None));
+        assert!(direct_switch(Some("")));
+        for off in ["0", "off", "OFF", "false", "No", " 0 ", "\tfalse\r\n"] {
+            assert!(!direct_switch(Some(off)), "{off:?} should turn it off");
         }
         for on in ["1", "on", "ON", "true", "Yes", " 1 ", "\t1\r\n"] {
-            assert!(direct_switch(Some(on)), "{on:?} should turn it on");
+            assert!(direct_switch(Some(on)), "{on:?} should leave it on");
         }
     }
 
