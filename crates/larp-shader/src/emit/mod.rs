@@ -176,6 +176,41 @@ pub fn loop_report() -> bool {
     })
 }
 
+/// Folding policy for RDNA2 `v_mul_legacy_f32` zero-guards (`LARP_LEGACY_MUL`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LegacyMul {
+    /// Strict bit-exact folding only (including `-0.0` sign preservation).
+    Exact,
+    /// Default: fold to IEEE `fmul` whenever neither operand is tainted by a
+    /// non-finite producer (`fdiv`/`rcp`/`rsqrt`/`sqrt`/`log`/`exp`), keeping
+    /// exact zero-guards on all potential `Inf`/`NaN` chains.
+    Safe,
+    /// Fold all `v_mul_legacy_f32` guards to plain `fmul` (A/B testing).
+    Plain,
+}
+
+fn parse_legacy_mul(value: Option<&str>) -> LegacyMul {
+    match value.map(str::trim) {
+        Some(v) if v.eq_ignore_ascii_case("exact") || v.eq_ignore_ascii_case("strict") => LegacyMul::Exact,
+        Some(v) if v.eq_ignore_ascii_case("plain") || v.eq_ignore_ascii_case("fast") => LegacyMul::Plain,
+        _ => LegacyMul::Safe,
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TEST_LEGACY_MUL: std::cell::Cell<Option<LegacyMul>> = const { std::cell::Cell::new(None) };
+}
+
+pub fn legacy_mul_mode() -> LegacyMul {
+    #[cfg(test)]
+    if let Some(mode) = TEST_LEGACY_MUL.get() {
+        return mode;
+    }
+    static MODE: std::sync::OnceLock<LegacyMul> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| parse_legacy_mul(std::env::var("LARP_LEGACY_MUL").ok().as_deref()))
+}
+
 /// Adaptive Wave32 mesh shader `LocalSize=32` folding mode (`LARP_MESH_LS32`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]

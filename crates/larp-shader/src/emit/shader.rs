@@ -215,6 +215,8 @@ pub const USER_QUAD_MASK: u32 = 0x109;
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
 pub(crate) mod flags {
     pub const RAW_BUFFERS: u64 = 1 << 4;
+    /// Low-precision types (`half` / `i16`) present in the module (no `SFI0` bit).
+    pub const LOW_PRECISION: u64 = 1 << 5;
     pub const DOUBLES: u64 = 1 << 2;
     /// ForceEarlyDepthStencil (no `SFI0` bit).
     pub const EARLY_DEPTH: u64 = 1 << 3;
@@ -222,6 +224,7 @@ pub(crate) mod flags {
     pub const TYPED_UAV_LOADS: u64 = 1 << 13;
     pub const WAVE_OPS: u64 = 1 << 19;
     pub const BARYCENTRICS: u64 = 1 << 22;
+    pub const NATIVE_LOW_PRECISION: u64 = 1 << 23;
     pub const INT64: u64 = 1 << 20;
     pub const ATOMIC_TYPED64: u64 = 1 << 27;
     pub const ATOMIC_HEAP64: u64 = 1 << 32;
@@ -942,6 +945,13 @@ impl Shader {
                     self.flags &= !flag;
                 }
             }
+            if used.native16 {
+                self.flags |= flags::LOW_PRECISION | flags::NATIVE_LOW_PRECISION;
+            } else {
+                self.flags &= !(flags::LOW_PRECISION | flags::NATIVE_LOW_PRECISION);
+            }
+        } else if self.m.usage().native16 {
+            self.flags |= flags::LOW_PRECISION | flags::NATIVE_LOW_PRECISION;
         }
         // Adaptive Wave32 Mesh LocalSize=32 folding (must run after optimise() and before
         // metadata/PSV0 emission so declared threads match the folded module).
@@ -1290,6 +1300,9 @@ impl Shader {
         }
         if self.flags & flags::BARYCENTRICS != 0 {
             features |= 0x2_0000;
+        }
+        if self.flags & flags::NATIVE_LOW_PRECISION != 0 {
+            features |= 0x4_0000;
         }
         if self.flags & flags::RESOURCE_HEAP != 0 {
             features |= 0x200_0000;
