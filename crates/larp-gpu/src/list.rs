@@ -1017,7 +1017,7 @@ fn host_barrier(
     // resource on the host, which is every resource. A texture of the
     // layer's own (an object at a loaded handle) is named as it is.
     let host = |r: This| -> Option<This> {
-        let (copy, _) = crate::resource::host_side(r)?;
+        let copy = crate::resource::host_copy(r)?;
         Some(if copy.rest().is_some() { copy.texture.as_raw().cast_const().cast() } else { std::ptr::null() })
     };
     match b.kind {
@@ -1027,7 +1027,7 @@ fn host_barrier(
             if b.flags & BEGIN_ONLY != 0 {
                 return None;
             }
-            if crate::resource::host_side(b.first).is_some() {
+            if crate::resource::host_copy(b.first).is_some() {
                 let (subresource, before) = (b.second as u32, (b.second >> 32) as u32);
                 transitions.push(crate::barriers::Transition {
                     resource: b.first as usize,
@@ -1136,7 +1136,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
 /// texture.
 #[cfg_attr(feature = "diagnostics", track_caller)]
 pub(crate) fn uses(list: &crate::host::HostList, resource: This, state: u32) {
-    if let Some((copy, _)) = crate::resource::host_side(resource) {
+    if let Some(copy) = crate::resource::host_copy(resource) {
         list.uses(resource, &copy, state);
     }
 }
@@ -1853,10 +1853,10 @@ extern "system" fn clear_dsv(
 
 fn resource_allows_uav(resource: This) -> bool {
     use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
-    let Some((copy, twin)) = crate::resource::host_side(resource) else {
+    let Some(made) = crate::resource::host_side(resource, false) else {
         return false;
     };
-    copy.flags() & (D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 as u32) != 0 || twin.is_some()
+    made.copy.flags() & (D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 as u32) != 0 || made.has_twin()
 }
 
 fn resolve_clear_uav_from(
@@ -1907,10 +1907,10 @@ fn note_uav_clear_use(
 ) {
     const UNORDERED_ACCESS: u32 = 0x8;
     if !track.is_null()
-        && let Some((copy, twin)) = crate::resource::host_side(track)
+        && let Some(made) = crate::resource::host_side(track, true)
     {
-        list.uses(track, &copy, UNORDERED_ACCESS);
-        if let Some(twin) = twin {
+        list.uses(track, &made.copy, UNORDERED_ACCESS);
+        if let Some(twin) = made.twin {
             list.holds_twin(&twin);
         }
     } else if let Some((shadow, addr, len)) = crate::descriptor::host::buffer_copy(view) {

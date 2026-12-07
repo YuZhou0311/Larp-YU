@@ -1778,7 +1778,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         let mut moved_len = 0usize;
         for i in 0..7 {
             if !named[i].is_null()
-                && crate::resource::host_side(named[i]).is_some()
+                && crate::resource::host_copy(named[i]).is_some()
                 && states[i] & needs(i) == 0
             {
                 let from = ffx_legacy_state(states[i]);

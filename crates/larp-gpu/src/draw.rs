@@ -2983,7 +2983,7 @@ impl State {
     fn target_size(&self) -> Option<(u32, u32)> {
         let bound = self.targets.iter().copied().find(|&a| a != 0).or((self.depth != 0).then_some(self.depth));
         if let Some(addr) = bound
-            && let Some((copy, _)) = crate::resource::host_side(addr as crate::object::This)
+            && let Some(copy) = crate::resource::host_copy(addr as crate::object::This)
         {
             // SAFETY: a plain query on a live resource.
             let desc = unsafe { copy.texture.GetDesc() };
@@ -3000,7 +3000,7 @@ impl State {
 
     fn shading_rate_image(&mut self, list: &HostList, resource: usize) {
         const SHADING_RATE_SOURCE: u32 = 0x100_0000;
-        let copy = crate::resource::host_side(resource as crate::object::This).map(|(copy, _)| copy);
+        let copy = crate::resource::host_copy(resource as crate::object::This);
         if let Some(copy) = &copy {
             list.uses(resource as crate::object::This, copy, SHADING_RATE_SOURCE);
         }

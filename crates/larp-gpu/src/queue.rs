@@ -1381,7 +1381,7 @@ fn present_copied(all: &[CopiedPlane]) {
         && plane.has_resources_ptr
         && let resource = plane.resource.as_this()
         && !resource.is_null()
-        && let Some((texture, _)) = crate::resource::host_side(resource)
+        && let Some(texture) = crate::resource::host_copy(resource)
         && let Some(host) = crate::host::host()
     {
         #[cfg(feature = "diagnostics")]
