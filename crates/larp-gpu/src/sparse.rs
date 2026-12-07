@@ -62,7 +62,9 @@
 //! slot shows, under the lock of what held it) and under `crate::pieces`' state (a piece's
 //! span taken and dropped), never before one; under it only the heaps'
 //! lock is taken (a chunk's piece taken or given back), and under that the list of what was
-//! made (`crate::made`, a new heap). The submission lock is held around
+//! made (`crate::made`, a new heap). A buffer's `taking` lock (held while pieces are made for
+//! its chunks, [`fill`]) is taken with no registry lock held and never under [`SPARSE`]; under
+//! it [`SPARSE`] and the heaps' lock are taken. The submission lock is held around
 //! [`send`] and never taken under [`SPARSE`]; nothing is retired under it.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -123,6 +125,9 @@ pub(crate) struct Sparse {
     /// A chunk's bytes: whole tiles.
     chunk: u64,
     class: Class,
+    /// Held while pieces are made for its chunks ([`fill`]): taken with no registry lock held
+    /// and never under [`SPARSE`]; under it [`SPARSE`] and the heaps' lock.
+    taking: Mutex<()>,
 }
 
 // SAFETY: D3D12 objects are free-threaded.
@@ -349,7 +354,7 @@ impl Sparse {
         };
         BUFFERS[class as usize].fetch_add(1, Ordering::Relaxed);
         RESERVED[class as usize].fetch_add(width, Ordering::Relaxed);
-        Some(Arc::new(Sparse { id, resource, width, chunk, class }))
+        Some(Arc::new(Sparse { id, resource, width, chunk, class, taking: Mutex::new(()) }))
     }
 
     /// The buffer (its width the size asked for, on its chunk).
@@ -364,60 +369,87 @@ impl Sparse {
     pub(crate) fn span(self: &Arc<Self>, at: u64, len: u64) -> Option<Span> {
         let (first, last) = span_chunk_range(self.width, self.chunk, at, len)?;
         let host = crate::host::host()?;
-        // Allocate any missing chunk memory (`crate::heaps::tiles`, which may
-        // create a 128 MiB D3D12 heap) outside `SPARSE`'s mutex so other
-        // threads' spans, drops, and `send()` are never stalled behind a driver
-        // heap allocation.
-        let mut spare: Vec<crate::heaps::Tiles> = Vec::new();
-        loop {
-            let need = {
-                let mut r = registry();
-                let Registry { buffers, to_map, .. } = &mut *r;
-                let entry = buffers.get_mut(&self.id)?;
-                let missing = (first..=last).filter(|c| !entry.chunks.contains_key(c)).count();
-                if missing <= spare.len() {
-                    for c in first..=last {
-                        if let Some(k) = entry.chunks.get_mut(&c) {
-                            k.users += 1;
-                            k.idle_at = None;
-                            continue;
-                        }
-                        let tiles = spare.pop().expect("spare holds at least `missing` pieces");
-                        entry.chunks.insert(c, Chunk { users: 1, tiles, mapped: false, idle_at: None });
-                        to_map.insert((self.id, c));
-                        HELD[self.class as usize].fetch_add(self.chunk, Ordering::Relaxed);
-                    }
-                    if !to_map.is_empty() {
-                        HAS_URGENT.store(true, Ordering::Release);
-                    }
-                    0
-                } else {
-                    missing - spare.len()
-                }
-            };
-            if need == 0 {
-                // Any leftover pieces (e.g. a racing `span` filled a chunk
-                // first) are returned to `heaps` outside `SPARSE`'s lock.
-                drop(spare);
-                return Some(Span { sparse: self.clone(), first, last });
+        let check = |spare: &mut Vec<crate::heaps::Tiles>| {
+            let mut r = registry();
+            let Registry { buffers, to_map, .. } = &mut *r;
+            let entry = buffers.get_mut(&self.id)?;
+            let missing = (first..=last).filter(|c| !entry.chunks.contains_key(c)).count();
+            if missing > spare.len() {
+                return Some(missing - spare.len());
             }
-            for _ in 0..need {
-                match crate::heaps::tiles(&host.device, crate::heaps::Kind::Card, self.class.pool(), self.chunk) {
-                    Some(tiles) => spare.push(tiles),
-                    None => {
-                        drop(spare);
-                        REFUSED[self.class as usize].fetch_add(1, Ordering::Relaxed);
-                        static SAID: std::sync::Once = std::sync::Once::new();
-                        SAID.call_once(|| {
-                            tracing::warn!(
-                                bytes = self.chunk,
-                                "no heap memory for a chunk of a reserved buffer: what would use it is refused (said \
-                                 once, counted)"
-                            );
-                        });
-                        return None;
-                    }
+            for c in first..=last {
+                if let Some(k) = entry.chunks.get_mut(&c) {
+                    k.users += 1;
+                    k.idle_at = None;
+                    continue;
                 }
+                let tiles = spare.pop().expect("spare holds at least `missing` pieces");
+                entry.chunks.insert(c, Chunk { users: 1, tiles, mapped: false, idle_at: None });
+                to_map.insert((self.id, c));
+                HELD[self.class as usize].fetch_add(self.chunk, Ordering::Relaxed);
+            }
+            if !to_map.is_empty() {
+                HAS_URGENT.store(true, Ordering::Release);
+            }
+            Some(0)
+        };
+        let alloc = || crate::heaps::tiles(&host.device, crate::heaps::Kind::Card, self.class.pool(), self.chunk);
+        match fill(&self.taking, check, alloc) {
+            Fill::Done => Some(Span { sparse: self.clone(), first, last }),
+            Fill::Gone => None,
+            Fill::NoMemory => {
+                REFUSED[self.class as usize].fetch_add(1, Ordering::Relaxed);
+                static SAID: std::sync::Once = std::sync::Once::new();
+                SAID.call_once(|| {
+                    tracing::warn!(
+                        bytes = self.chunk,
+                        "no heap memory for a chunk of a reserved buffer: what would use it is refused (said once, \
+                         counted)"
+                    );
+                });
+                None
+            }
+        }
+    }
+}
+
+/// How a [`fill`] ended.
+#[derive(Debug, PartialEq, Eq)]
+enum Fill {
+    /// The claim was made.
+    Done,
+    /// The buffer is gone: nothing taken.
+    Gone,
+    /// A piece could not be made: nothing taken.
+    NoMemory,
+}
+
+/// Claims chunks, making pieces for those with none outside the registry's lock. `check` (under
+/// [`SPARSE`]) says how many pieces more than `spare` holds the claim needs, or makes the claim
+/// from `spare` and says 0, or `None` where the buffer is gone. Pieces are made only with
+/// `taking` held, and the claim checked again once it is: two overlapping claims never both
+/// make a piece for one chunk. Pieces left over are given back (dropped) on return.
+fn fill<T>(
+    taking: &Mutex<()>,
+    mut check: impl FnMut(&mut Vec<T>) -> Option<usize>,
+    mut alloc: impl FnMut() -> Option<T>,
+) -> Fill {
+    let mut spare = Vec::new();
+    let mut held = None;
+    loop {
+        let Some(need) = check(&mut spare) else { return Fill::Gone };
+        if need == 0 {
+            debug_assert!(spare.is_empty());
+            return Fill::Done;
+        }
+        if held.is_none() {
+            held = Some(taking.lock().unwrap_or_else(|e| e.into_inner()));
+            continue;
+        }
+        for _ in 0..need {
+            match alloc() {
+                Some(p) => spare.push(p),
+                None => return Fill::NoMemory,
             }
         }
     }
@@ -662,6 +694,77 @@ pub(crate) fn counts(class: Class) -> Counts {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A plain map's claim of chunks `first..=last` for [`fill`]'s `check`: chunk -> (users,
+    /// piece).
+    fn install(map: &Mutex<BTreeMap<u32, (u32, u32)>>, first: u32, last: u32, spare: &mut Vec<u32>) -> Option<usize> {
+        let mut m = map.lock().unwrap();
+        let missing = (first..=last).filter(|c| !m.contains_key(c)).count();
+        if missing > spare.len() {
+            return Some(missing - spare.len());
+        }
+        for c in first..=last {
+            match m.get_mut(&c) {
+                Some((users, _)) => *users += 1,
+                None => {
+                    m.insert(c, (1, spare.pop().unwrap()));
+                }
+            }
+        }
+        Some(0)
+    }
+
+    #[test]
+    fn overlapping_fills_make_one_piece_per_missing_chunk() {
+        let taking = Mutex::new(());
+        let map = Mutex::new(BTreeMap::new());
+        let made = std::sync::atomic::AtomicU32::new(0);
+        // Each fill's first piece waits (at most a while) for the other's: without the claim
+        // both make pieces for chunk 1 before either installs; with it the other is blocked
+        // on `taking` and the wait runs out.
+        let met = (Mutex::new(0u32), std::sync::Condvar::new());
+        std::thread::scope(|s| {
+            for (first, last) in [(0, 1), (1, 2)] {
+                let (taking, map, made, met) = (&taking, &map, &made, &met);
+                s.spawn(move || {
+                    let mut first_piece = true;
+                    let alloc = || {
+                        if std::mem::take(&mut first_piece) {
+                            let mut n = met.0.lock().unwrap();
+                            *n += 1;
+                            met.1.notify_all();
+                            let wait = std::time::Duration::from_millis(500);
+                            drop(met.1.wait_timeout_while(n, wait, |n| *n < 2).unwrap());
+                        }
+                        Some(made.fetch_add(1, Ordering::Relaxed))
+                    };
+                    let check = |spare: &mut Vec<u32>| install(map, first, last, spare);
+                    assert_eq!(fill(taking, check, alloc), Fill::Done);
+                });
+            }
+        });
+        assert_eq!(made.load(Ordering::Relaxed), 3);
+        let users: Vec<u32> = map.lock().unwrap().values().map(|&(u, _)| u).collect();
+        assert_eq!(users, [1, 2, 1]);
+    }
+
+    #[test]
+    fn a_failed_fill_takes_nothing_and_lets_the_claim_go() {
+        let taking = Mutex::new(());
+        let map = Mutex::new(BTreeMap::new());
+        let mut left = 1;
+        let alloc = || {
+            (left > 0).then(|| {
+                left -= 1;
+                7
+            })
+        };
+        assert_eq!(fill(&taking, |spare: &mut Vec<u32>| install(&map, 0, 1, spare), alloc), Fill::NoMemory);
+        assert!(map.lock().unwrap().is_empty());
+        assert!(taking.try_lock().is_ok());
+        assert_eq!(fill(&taking, |spare: &mut Vec<u32>| install(&map, 0, 1, spare), || Some(9)), Fill::Done);
+        assert_eq!(map.lock().unwrap().len(), 2);
+    }
 
     #[test]
     fn aligned_width_and_span_chunk_range_guard_overflow() {
