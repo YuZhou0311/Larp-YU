@@ -5703,11 +5703,11 @@ impl State {
                 let e = built.entries[i];
                 let k = e & tablefill::INDEX;
                 let slot = k as TableSlot;
+                // SAFETY: an entry of the table in the view heap, 32 bytes.
+                let record = title(k).map(|_| unsafe { (handle(k) as *const [u64; 4]).read_unaligned() });
                 // The entry of the list before, if its word was found from
                 // this very record. Persistent tables keep no snapshots.
                 let before = built.records.get_mut(i).and_then(|saved| {
-                    // SAFETY: an entry of the table in the view heap, 32 bytes.
-                    let record = title(k).map(|_| unsafe { (handle(k) as *const [u64; 4]).read_unaligned() });
                     if from_before && record.is_some() && *saved == record {
                         Some(built.before[i])
                     } else {
