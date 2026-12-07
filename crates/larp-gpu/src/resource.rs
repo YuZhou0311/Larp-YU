@@ -1626,6 +1626,105 @@ pub(crate) fn host_waits(this: This) -> bool {
         && r.host.made.lock().unwrap_or_else(|e| e.into_inner()).is_none()
 }
 
+/// Migrates any surviving textures whose host resource was placed in a
+/// superseded alias pool heap (`1 <= placement < before`) into fresh committed
+/// textures, preserving their contents via `CopyResource`, so the old ~600 MB
+/// alias pool heap is no longer pinned in VRAM after a renderer reset.
+pub(crate) fn migrate_stale_pool_textures(before: u64) -> (usize, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let Some(host_dev) = crate::host::host() else {
+        return (0, 0);
+    };
+    let mut migrated = 0usize;
+    let mut migrated_bytes = 0u64;
+    let mut copy_pairs: Vec<(std::sync::Arc<HostTexture>, windows::Win32::Graphics::Direct3D12::ID3D12Resource, Vec<([u32; 6], u32)>)> =
+        Vec::new();
+    let mut retired = Vec::new();
+    {
+        let all = textures();
+        for &at in all.iter() {
+            // SAFETY: a texture leaves the table before it is freed, under the
+            // lock held here (`Drop for Resource`).
+            let r = unsafe { &*(at as *const Resource) };
+            if r.desc.dimension == BUFFER {
+                continue;
+            }
+            let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(cur) = made.as_ref() else {
+                continue;
+            };
+            let old_host = &cur.copy;
+            let p = crate::poolheap::resource_placement(&old_host.texture);
+            if p == 0 || p >= before {
+                continue;
+            }
+            let clear = r
+                .host
+                .clear
+                .as_ref()
+                .map_or(std::ptr::null(), |c| std::ptr::from_ref(c).cast::<c_void>());
+            // `at = 0` allocates a committed texture outside any alias pool heap.
+            let Some((new_tex, casts)) =
+                host_texture(&r.desc, crate::barriers::LAYOUT_COPY_DEST, clear, Some(&r.host.casts), 0)
+            else {
+                continue;
+            };
+            let old_layouts = old_host.layouts();
+            let mut new_host = HostTexture::new(new_tex.clone(), crate::barriers::LAYOUT_COPY_DEST);
+            new_host.filled = old_host.filled;
+            new_host.fed.store(old_host.fed.load(Relaxed), Relaxed);
+            new_host.rest = old_host.rest;
+            if !casts.is_empty() {
+                use crate::formatviews::{N, add};
+                add(N::Made, 1);
+                add(N::Alive, 1);
+                add(N::AliveBytes, new_host.bytes);
+                new_host.casts = casts;
+            }
+            {
+                let old_l = old_host.layouts.lock().unwrap_or_else(|e| e.into_inner());
+                let mut new_l = new_host.layouts.lock().unwrap_or_else(|e| e.into_inner());
+                new_l.all = old_l.all;
+                new_l.each = old_l.each.clone();
+            }
+            let new_arc = std::sync::Arc::new(new_host);
+            let old_arc = std::sync::Arc::clone(old_host);
+            let new_twin = cur.twin.clone();
+            let pending_twin = cur.pending_twin;
+            copy_pairs.push((old_arc.clone(), new_tex, old_layouts));
+            retired.push((at, old_arc, new_arc, new_twin, pending_twin));
+        }
+    }
+    if copy_pairs.is_empty() || !host_dev.copy_migrated_textures(&copy_pairs) {
+        return (0, 0);
+    }
+    for (at, old_arc, new_arc, new_twin, pending_twin) in retired {
+        // SAFETY: `at` is a live title `Resource` collected under `LIVE` above
+        // (we hold the host submission lock during `sweep()`).
+        let r = resource(at as This);
+        let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+        let still_same = made
+            .as_ref()
+            .is_some_and(|cur| std::sync::Arc::ptr_eq(&cur.copy, &old_arc));
+        if still_same {
+            migrated += 1;
+            migrated_bytes += new_arc.bytes;
+            let cur_twin = made.as_ref().and_then(|cur| cur.twin.clone()).or(new_twin);
+            let cur_pending = made.as_ref().and_then(|cur| cur.pending_twin).or(pending_twin);
+            let has_twin = cur_twin.is_some();
+            *made = Some(Made {
+                copy: new_arc,
+                twin: cur_twin,
+                pending_twin: if has_twin { None } else { cur_pending },
+            });
+            drop(made);
+            crate::descriptor::texture_made(at);
+            crate::host::retire(old_arc);
+        }
+    }
+    (migrated, migrated_bytes)
+}
+
 /// The host side of title texture `this`: made now if it is not there and
 /// `make` says so. `None` for buffers and for textures the host refuses.
 fn hosted(this: This, make: bool) -> Option<Made> {
@@ -2392,7 +2491,7 @@ fn host_texture(
         let formats: Vec<windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT> =
             casts.iter().map(|&f| windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(f as i32)).collect();
         let mut texture: Option<ID3D12Resource> = None;
-        if let Some((pool_heap, offset)) = &in_pool {
+        if let Some((pool_heap, offset, placement)) = &in_pool {
             let _zone = larp_tracy::zone!("host texture: CreatePlacedResource2");
             // SAFETY: as the committed creation below, in a live heap at
             // an offset of its layout's.
@@ -2408,7 +2507,7 @@ fn host_texture(
                 )
             };
             match (made, texture.take()) {
-                (Ok(()), Some(t)) if crate::poolheap::hold(&t, pool_heap) => {
+                (Ok(()), Some(t)) if crate::poolheap::hold(&t, pool_heap, *placement) => {
                     pooled.set(true);
                     return Ok(Some(t));
                 }

@@ -158,10 +158,29 @@ pub(crate) fn gone(object: usize, address: usize) {
     }
 }
 
+/// An alias pool reservation `[from, to)` was given back (e.g. on renderer
+/// reset): drop its layouts and stale members immediately so old heaps are
+/// not held alive alongside the new pool.
+pub(crate) fn evict_range(from: usize, to: usize) {
+    let placement = crate::regions::pool_placements();
+    let mut g = state();
+    let Some(s) = g.as_mut() else { return };
+    let had_any = s.layouts.iter().any(|l| l.range.1 > from && l.range.0 < to);
+    s.layouts.retain(|l| l.range.1 <= from || l.range.0 >= to);
+    s.refused.retain(|r| r.1 <= from || r.0 >= to);
+    let stale: Vec<usize> = s.members.range(from..to).map(|(&k, _)| k).collect();
+    for k in stale {
+        s.members.remove(&k);
+    }
+    if had_any && placement > 0 {
+        STALE_BEFORE.fetch_max(placement, Relaxed);
+    }
+}
+
 /// Where the host copy of the texture at `address`, of host description
-/// `desc`, is placed: the heap and the offset. `None`: it is made with
-/// memory of its own.
-pub(crate) fn texture(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Heap, u64)> {
+/// `desc`, is placed: the heap, the offset, and the pool placement generation.
+/// `None`: it is made with memory of its own.
+pub(crate) fn texture(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Heap, u64, u64)> {
     let found = place(address, desc);
     if found.is_some() {
         COUNT[PLACED_TEXTURES].fetch_add(1, Relaxed);
@@ -171,7 +190,7 @@ pub(crate) fn texture(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3
 
 /// As [`texture`], for the host copy of the buffer at `address` of `size`
 /// bytes (on 64 KiB).
-pub(crate) fn buffer(address: usize, size: u64) -> Option<(ID3D12Heap, u64)> {
+pub(crate) fn buffer(address: usize, size: u64) -> Option<(ID3D12Heap, u64, u64)> {
     let found = place(address, &buffer_desc(size));
     if found.is_some() {
         COUNT[PLACED_BUFFERS].fetch_add(1, Relaxed);
@@ -184,16 +203,57 @@ pub(crate) fn refused() {
     COUNT[REFUSED].fetch_add(1, Relaxed);
 }
 
-/// `resource`, placed in `heap`, holds it until the host destroys it.
-/// `false` where it cannot be made to (said once): the caller lets the
-/// resource go and makes the copy on its own.
-pub(crate) fn hold(resource: &ID3D12Resource, heap: &ID3D12Heap) -> bool {
+/// Private data GUID storing the `u64` alias-pool placement generation on
+/// every `ID3D12Resource` placed in an alias pool heap.
+const PLACEMENT_KEY: windows::core::GUID = windows::core::GUID::from_u128(0x9a1c3f75_7d2e_4f68_a444_62e1d8b5f3ca);
+
+/// Placement generation threshold: any alias-pool resource with
+/// `1 <= placement < STALE_BEFORE` belongs to a superseded alias pool heap
+/// and should be migrated/evicted on the submitting thread so the old ~600 MB
+/// heap can be freed.
+static STALE_BEFORE: AtomicU64 = AtomicU64::new(0);
+
+/// Returns and clears the highest superseded placement threshold, or 0 if none.
+pub(crate) fn take_stale_before() -> u64 {
+    STALE_BEFORE.swap(0, Relaxed)
+}
+
+/// Returns the alias-pool placement generation attached to `resource`, or 0
+/// if `resource` was not placed in an alias pool heap.
+pub(crate) fn resource_placement(resource: &ID3D12Resource) -> u64 {
+    let mut size = std::mem::size_of::<u64>() as u32;
+    let mut value = 0u64;
+    // SAFETY: plain query into an 8-byte stack buffer on a live resource.
+    let ok = unsafe {
+        resource.GetPrivateData(&PLACEMENT_KEY, &mut size, Some((&raw mut value).cast()))
+    };
+    if ok.is_ok() && size as usize == std::mem::size_of::<u64>() {
+        value
+    } else {
+        0
+    }
+}
+
+/// `resource`, placed in `heap` of `placement`, holds it until the host
+/// destroys it. `false` where it cannot be made to (said once): the caller
+/// lets the resource go and makes the copy on its own.
+pub(crate) fn hold(resource: &ID3D12Resource, heap: &ID3D12Heap, placement: u64) -> bool {
     // {8E0B2F64-6C1D-4E57-9A33-51D0C7A4E2B9}
     const KEY: windows::core::GUID = windows::core::GUID::from_u128(0x8e0b2f64_6c1d_4e57_9a33_51d0c7a4e2b9);
     // SAFETY: a plain call on a live object; the host takes a reference of
     // its own to the heap and releases it when it destroys the resource.
     match unsafe { resource.SetPrivateDataInterface(&KEY, heap) } {
-        Ok(()) => true,
+        Ok(()) => {
+            // SAFETY: attaches an 8-byte placement tag to the same live resource.
+            let _ = unsafe {
+                resource.SetPrivateData(
+                    &PLACEMENT_KEY,
+                    std::mem::size_of::<u64>() as u32,
+                    Some((&raw const placement).cast()),
+                )
+            };
+            true
+        }
         Err(e) => {
             static SAID: std::sync::Once = std::sync::Once::new();
             SAID.call_once(|| tracing::warn!(error = %e, "alias pool: a resource placed in its heap could not be made to hold the heap: made on its own (said once)"));
@@ -225,7 +285,7 @@ fn same(a: &D3D12_RESOURCE_DESC, b: &D3D12_RESOURCE_DESC) -> bool {
         == (b.Dimension, b.Width, b.Height, b.DepthOrArraySize, b.MipLevels, b.Format, b.SampleDesc.Count, b.SampleDesc.Quality, b.Flags)
 }
 
-fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Heap, u64)> {
+fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Heap, u64, u64)> {
     let range = crate::regions::pool_range_of(address)?;
     if !crate::cardmem::share_pool() {
         return None;
@@ -235,11 +295,15 @@ fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Heap, u64)
     let s = g.as_mut()?;
     if !s.layouts.iter().any(|l| l.range == range && l.placement == placement) {
         // The layouts of placements before this one go, and of reservations
-        // the title freed: their heaps stay with what is still placed in
-        // them.
+        // the title freed: schedule migration/eviction of any lingering
+        // references so the old ~600 MB heaps can be freed.
+        let had_older = s.layouts.iter().any(|l| l.placement < placement);
         let live = crate::regions::pool_ranges();
         s.layouts.retain(|l| l.placement == placement && live.contains(&l.range));
         s.refused.retain(|r| r.2 == placement && live.contains(&(r.0, r.1)));
+        if had_older {
+            STALE_BEFORE.fetch_max(placement, Relaxed);
+        }
         if s.refused.contains(&(range.0, range.1, placement)) {
             return None;
         }
@@ -265,7 +329,7 @@ fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Heap, u64)
         COUNT[UNLIKE].fetch_add(1, Relaxed);
         return None;
     }
-    Some((layout.heaps[place.heap].clone(), place.offset))
+    Some((layout.heaps[place.heap].clone(), place.offset, placement))
 }
 
 enum Why {

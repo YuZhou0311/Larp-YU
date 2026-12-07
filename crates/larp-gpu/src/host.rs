@@ -1190,6 +1190,37 @@ fn sweep() {
     crate::pipeline::save_lists_soon();
     crate::descriptor::sweep_stale_kept();
     crate::shadow::let_go_idle();
+    static LAST_ENDED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static LAST_ENDED_SWEEP_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let stale_before = crate::poolheap::take_stale_before();
+    let ended_now = crate::descriptor::ended_count();
+    let last_ended = LAST_ENDED.load(Ordering::Relaxed);
+    if stale_before > 0 {
+        let (tex_n, tex_bytes) = crate::resource::migrate_stale_pool_textures(stale_before);
+        let buf_n = crate::shadow::evict_pool_before(stale_before);
+        let slot_n = crate::descriptor::unmake_stale_pool(stale_before);
+        LAST_ENDED.store(ended_now, Ordering::Relaxed);
+        LAST_ENDED_SWEEP_MS.store(now, Ordering::Relaxed);
+        let ended_n = crate::descriptor::unmake_ended_views();
+        tracing::info!(
+            before = stale_before,
+            migrated_textures = tex_n,
+            migrated_mb = tex_bytes >> 20,
+            evicted_shadows = buf_n,
+            unmade_pool_slots = slot_n,
+            unmade_ended_slots = ended_n,
+            "alias pool: evicted stale references to superseded pool heap(s)"
+        );
+    } else if ended_now > last_ended
+        && (ended_now >= last_ended + 32 || now >= LAST_ENDED_SWEEP_MS.load(Ordering::Relaxed) + 5000)
+    {
+        LAST_ENDED.store(ended_now, Ordering::Relaxed);
+        LAST_ENDED_SWEEP_MS.store(now, Ordering::Relaxed);
+        let ended_n = crate::descriptor::unmake_ended_views();
+        if ended_n > 0 {
+            tracing::debug!(unmade_ended_slots = ended_n, "descriptor: unmade slots for ended views");
+        }
+    }
     let finished = finished();
     crate::shadow::trim_uploads(finished, now);
     crate::heapfeed::trim_uploads(finished, now);
@@ -7868,6 +7899,57 @@ impl Host {
         self.copy_sent.store(value, Ordering::Release);
         COPY_COUNTS[COPY_SIGNAL_COUNT].fetch_add(1, Ordering::Relaxed);
         COPIES_UNSIGNALLED.store(false, Ordering::Relaxed);
+    }
+
+    /// Copies surviving textures out of a superseded alias pool heap into
+    /// their fresh committed replacements on the graphics queue. Returns `true`
+    /// only when the copy command list was actually submitted to the queue.
+    pub(crate) fn copy_migrated_textures(
+        &self,
+        pairs: &[(std::sync::Arc<crate::resource::HostTexture>, ID3D12Resource, Vec<([u32; 6], u32)>)],
+    ) -> bool {
+        if pairs.is_empty() {
+            return true;
+        }
+        let number = STARTED.fetch_add(1, Ordering::AcqRel) + 1;
+        let Some((lease, list)) = self.small_list() else {
+            return false;
+        };
+        let mut to_copy = Vec::new();
+        let mut after_copy = Vec::new();
+        for (old_host, new_tex, layouts) in pairs {
+            let (there, back) = crate::barriers::bracket(old_host, crate::barriers::ACCESS_COPY_SOURCE);
+            to_copy.extend(there);
+            after_copy.extend(back);
+            for &(sub, layout) in layouts {
+                if layout != crate::barriers::LAYOUT_COPY_DEST {
+                    let [_, from_dest] =
+                        crate::barriers::around(new_tex, sub, layout, crate::barriers::ACCESS_COPY_DEST);
+                    after_copy.push(from_dest);
+                }
+            }
+        }
+        // SAFETY: `list` is fresh from `small_list()`; all source/destination
+        // textures are kept alive until `number` finishes via `keep_small` / `retire`.
+        let sent = unsafe {
+            (|| -> windows::core::Result<()> {
+                crate::barriers::record_textures(&list, &to_copy);
+                for (old_host, new_tex, _) in pairs {
+                    list.CopyResource(new_tex, &old_host.texture);
+                }
+                crate::barriers::record_textures(&list, &after_copy);
+                list.Close()?;
+                self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
+                Ok(())
+            })()
+        };
+        if let Err(e) = sent {
+            tracing::warn!(error = %e, "alias pool: failed to copy migrated textures");
+            return false;
+        }
+        keep_small(number, (lease, list), Vec::new());
+        self.card_sent(crate::queues::GRAPHICS);
+        true
     }
 
     pub(crate) fn copy_send_refs(&self, number: u64, copies: &[CopyRef<'_>]) {

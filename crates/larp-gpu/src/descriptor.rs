@@ -309,6 +309,59 @@ pub(crate) fn unmake_shown(handle: u64, texture: &windows::Win32::Graphics::Dire
     }
 }
 
+/// Unmakes shader-visible descriptor slots across all registered heaps that
+/// hold a host resource from a superseded alias pool heap (`1 <= p < before`).
+pub(crate) fn unmake_stale_pool(before: u64) -> usize {
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let mut total = 0;
+    for &(_, _, h) in heaps.iter() {
+        // SAFETY: registered heaps are live (removed when dropped).
+        if let Some(Some(host)) = unsafe { &*(h as *const Heap) }.host.get() {
+            total += host.unmake_stale_pool(before);
+        }
+    }
+    total
+}
+
+/// Unmakes any shader-visible descriptor slots across all live heaps whose
+/// view table entry has ended (`forget`, because its title `Resource` was
+/// released), releasing both alias-pool and committed texture/buffer references.
+pub(crate) fn unmake_ended_views() -> usize {
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let mut total = 0;
+    for &(_, _, h) in heaps.iter() {
+        // SAFETY: registered heaps are live (removed in Drop under SHADER_HEAPS write lock).
+        if let Some(Some(host)) = unsafe { &*(h as *const Heap) }.host.get() {
+            total += host.unmake_ended_views();
+        }
+    }
+    total
+}
+
+/// Whether `generation` names a view table entry (a view of a title `Resource`
+/// object, as opposed to an inline constant/placed/mip view).
+pub(super) fn is_table_generation(generation: u32) -> bool {
+    generation >> KIND_SHIFT == 0
+}
+
+/// Returns the slot indices from `candidates` (`(slot_index, table_index, generation)`)
+/// whose view table entry has ended (`VIEWS` generation mismatch).
+pub(super) fn filter_ended_entries(candidates: &[(u32, u32, u32)]) -> Vec<(u32, u64)> {
+    let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut ended = Vec::new();
+    for &(slot, i, generation) in candidates {
+        let alive = views
+            .list
+            .get(i as usize)
+            .is_some_and(|(_, current)| *current == generation);
+        if !alive {
+            let key = (u64::from(generation) << 32) | u64::from(i);
+            ended.push((slot, key));
+        }
+    }
+    ended
+}
+
 /// Gives back dynamic slots of the host heap behind the title heap at
 /// `heap`, if that heap still exists.
 pub(crate) fn release_dynamic(heap: usize, first: u32, n: u32) {

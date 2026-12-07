@@ -1816,6 +1816,84 @@ pub(crate) fn memory_line() {
     );
 }
 
+/// Evicts cached `Shadow` buffers whose title memory range falls inside a
+/// released alias pool reservation `[from, to)`, so their `poolheap::hold`
+/// references do not pin the old ~600 MB alias pool heap in VRAM across a
+/// renderer reset.
+pub(crate) fn evict_pool_range(from: usize, to: usize) {
+    let (from_u64, to_u64) = (from as u64, to as u64);
+    let mut retired: Vec<Arc<Shadow>> = Vec::new();
+    {
+        let mut map = buffers_mut();
+        for (&(start, _), entry) in map.iter_mut() {
+            if entry.end > from_u64 && start < to_u64 {
+                if let Some(shadow) = entry.shadow.take() {
+                    crate::descriptor::stage::changed(start, entry.end);
+                    retired.push(shadow);
+                }
+            }
+        }
+    }
+    {
+        let mut map = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
+        let keys: Vec<(u64, u64)> = map
+            .iter()
+            .filter(|((start, len), _)| start.saturating_add(*len) > from_u64 && *start < to_u64)
+            .map(|(&k, _)| k)
+            .collect();
+        for key in keys {
+            if let Some(shadow) = map.remove(&key) {
+                retired.push(shadow);
+            }
+        }
+    }
+    for shadow in retired {
+        crate::host::retire(shadow);
+    }
+}
+
+/// Evict any cached `Shadow` buffers whose host resource was placed in a
+/// superseded alias pool heap (`1 <= placement < before`).
+pub(crate) fn evict_pool_before(before: u64) -> usize {
+    let mut retired: Vec<Arc<Shadow>> = Vec::new();
+    {
+        let mut map = buffers_mut();
+        for (&(start, _), entry) in map.iter_mut() {
+            let stale = entry.shadow.as_ref().is_some_and(|s| {
+                let p = crate::poolheap::resource_placement(&s.buffer);
+                p != 0 && p < before
+            });
+            if stale {
+                if let Some(shadow) = entry.shadow.take() {
+                    crate::descriptor::stage::changed(start, entry.end);
+                    retired.push(shadow);
+                }
+            }
+        }
+    }
+    {
+        let mut map = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
+        let keys: Vec<(u64, u64)> = map
+            .iter()
+            .filter(|(_, s)| {
+                let p = crate::poolheap::resource_placement(&s.buffer);
+                p != 0 && p < before
+            })
+            .map(|(&k, _)| k)
+            .collect();
+        for key in keys {
+            if let Some(shadow) = map.remove(&key) {
+                retired.push(shadow);
+            }
+        }
+    }
+    let n = retired.len();
+    for shadow in retired {
+        crate::host::retire(shadow);
+    }
+    n
+}
+
 /// For the memory line: host copies alive and their bytes, of them the
 /// windows of memory outside buffers and their bytes, and the snapshot
 /// buffers kept for reuse and the bytes they reserve.
@@ -2111,8 +2189,8 @@ impl Shadow {
     /// placed before (`crate::ownedslab`), so it is still zeroed.
     fn owned_copy(start: u64, len: u64, window: bool) -> Option<Shadow> {
         let size = len.next_multiple_of(1 << 16);
-        let pooled = if window { None } else { crate::poolheap::buffer(start as usize, size) }.and_then(|(heap, offset)| {
-            let buffer = host()?.owned_title_buffer(size, Some((&heap, offset))).filter(|buffer| crate::poolheap::hold(buffer, &heap));
+        let pooled = if window { None } else { crate::poolheap::buffer(start as usize, size) }.and_then(|(heap, offset, placement)| {
+            let buffer = host()?.owned_title_buffer(size, Some((&heap, offset))).filter(|buffer| crate::poolheap::hold(buffer, &heap, placement));
             if buffer.is_none() {
                 crate::poolheap::refused();
             }
@@ -2125,7 +2203,7 @@ impl Shadow {
             let (heap, offset, placed) = crate::ownedslab::place(size)?;
             let buffer = host()?
                 .owned_title_buffer(size, Some((&heap, offset)))
-                .filter(|buffer| crate::poolheap::hold(buffer, &heap))?;
+                .filter(|buffer| crate::poolheap::hold(buffer, &heap, 0))?;
             slab = Some(placed);
             Some(buffer)
         });

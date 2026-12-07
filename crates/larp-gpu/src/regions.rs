@@ -1177,60 +1177,73 @@ pub(crate) fn log_pool(textures: &[(usize, usize, u64)], all: &[(usize, usize, u
 /// ranges: the pool that held those addresses was given back. Taken buffers
 /// lie in the write-combined heap, which is never given back.
 fn own(base: usize, len: usize, kind: u32, flags: u64, protect: u32, title_placed: bool) {
+    if len == 0 {
+        return;
+    }
     if title_placed && (kind, flags, protect) != POOL {
         return;
     }
-    let mut owned = OWNED.write();
-    let end = base.saturating_add(len);
-    let mut changed = false;
-    if (kind, flags, protect) == POOL {
-        POOL_PLACEMENTS.fetch_add(1, Relaxed);
-        let held = owned.map.range(..=base).next_back().is_some_and(|(_, v)| end <= v.0);
-        if !held {
-            // One pool at a time: the title releases the whole pool before
-            // it reserves the next (a frame reset, a rebuild), so the
-            // ranges of an earlier one are free addresses by now.
-            let gone: Vec<(usize, usize)> =
-                owned.map.iter().filter(|(_, v)| v.1 == Owner::Pool).map(|(&b, v)| (b, v.0)).collect();
-            for (b, e) in gone {
-                owned.map.remove(&b);
+    let mut evicted_pools: Vec<(usize, usize)> = Vec::new();
+    {
+        let mut owned = OWNED.write();
+        let end = base.saturating_add(len);
+        let mut changed = false;
+        if (kind, flags, protect) == POOL {
+            POOL_PLACEMENTS.fetch_add(1, Relaxed);
+            let held = owned.map.range(..=base).next_back().is_some_and(|(_, v)| end <= v.0);
+            if !held {
+                let gone: Vec<(usize, usize)> =
+                    owned.map.iter().filter(|(_, v)| v.1 == Owner::Pool).map(|(&b, v)| (b, v.0)).collect();
+                for (b, e) in gone {
+                    owned.map.remove(&b);
+                    evicted_pools.push((b, e));
+                    tracing::debug!(
+                        base = format_args!("{b:#x}"),
+                        len = format_args!("{:#x}", e - b),
+                        "alias pool: a reservation of it was given back: the title reserved its next pool"
+                    );
+                }
+                owned.map.insert(base, (end, Owner::Pool));
+                changed = true;
+                tracing::debug!(
+                    base = format_args!("{base:#x}"),
+                    len = format_args!("{len:#x}"),
+                    "alias pool: its reservation (its memory is the GPU's)"
+                );
+            }
+        } else if owned.pool_count > 0 {
+            let cut: Vec<(usize, usize)> =
+                meeting(&owned.map, base, end).filter(|r| r.2 == Owner::Pool).map(|r| (r.0, r.1)).collect();
+            for (b, e) in cut {
                 tracing::debug!(
                     base = format_args!("{b:#x}"),
                     len = format_args!("{:#x}", e - b),
-                    "alias pool: a reservation of it was given back: the title reserved its next pool"
+                    by = format_args!("{base:#x}+{len:#x}"),
+                    "alias pool: a reservation of it was given back: another reservation lies over it"
                 );
+                owned.map.remove(&b);
+                if b < base {
+                    owned.map.insert(b, (base, Owner::Pool));
+                }
+                if end < e {
+                    owned.map.insert(end, (e, Owner::Pool));
+                }
+                let cut_from = b.max(base);
+                let cut_to = e.min(end);
+                if cut_from < cut_to {
+                    evicted_pools.push((cut_from, cut_to));
+                }
+                changed = true;
             }
-            owned.map.insert(base, (end, Owner::Pool));
-            changed = true;
-            tracing::debug!(
-                base = format_args!("{base:#x}"),
-                len = format_args!("{len:#x}"),
-                "alias pool: its reservation (its memory is the GPU's)"
-            );
         }
-    } else if owned.pool_count > 0 {
-        let cut: Vec<(usize, usize)> =
-            meeting(&owned.map, base, end).filter(|r| r.2 == Owner::Pool).map(|r| (r.0, r.1)).collect();
-        for (b, e) in cut {
-            tracing::debug!(
-                base = format_args!("{b:#x}"),
-                len = format_args!("{:#x}", e - b),
-                by = format_args!("{base:#x}+{len:#x}"),
-                "alias pool: a reservation of it was given back: another reservation lies over it"
-            );
-            owned.map.remove(&b);
-            if b < base {
-                owned.map.insert(b, (base, Owner::Pool));
-            }
-            if end < e {
-                owned.map.insert(end, (e, Owner::Pool));
-            }
-            changed = true;
+        if changed {
+            owned.recompute_bounds();
+            OWNED.fast.publish(&owned);
         }
     }
-    if changed {
-        owned.recompute_bounds();
-        OWNED.fast.publish(&owned);
+    for (b, e) in evicted_pools {
+        crate::poolheap::evict_range(b, e);
+        crate::shadow::evict_pool_range(b, e);
     }
 }
 
@@ -1243,8 +1256,6 @@ fn publish_exec_read<const INLINE: usize>(snapshot: &RangeSnapshot<INLINE>, regi
             continue;
         }
         let h_end = h.base.saturating_add(h.len);
-        // Fast path is exact when no other reservation of smaller or equal
-        // length overlaps `h`; otherwise fall back to the full `REGIONS` scan.
         let shadowed = regions.iter().enumerate().any(|(j, r)| {
             j != idx
                 && r.len <= h.len
