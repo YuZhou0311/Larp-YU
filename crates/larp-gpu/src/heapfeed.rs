@@ -2222,15 +2222,41 @@ pub(crate) fn direct_wanted(kind: Option<crate::host::CardMapped>) -> bool {
 /// The fed heap's card buffer mapped for the direct feed: `len` bytes at
 /// `at`, the heap's first byte at `at` (`crate::shadow`'s `fed_copy`). The
 /// memory is write-combined card memory: written, never read.
+///
+/// It owns the mapping: dropped, it unmaps the buffer (`unmap`), so a
+/// mapping the direct feed does not take (another fill came first, or it is
+/// too small) is undone before its buffer goes. The direct feed keeps the
+/// one it takes for the run ([`Mapped::keep`]).
 pub(crate) struct Mapped {
     at: usize,
     len: usize,
+    unmap: Option<Box<dyn FnOnce() + Send>>,
 }
 
 impl Mapped {
-    /// `None` for a null mapping.
-    pub(crate) fn new(at: *mut u8, len: usize) -> Option<Mapped> {
-        (!at.is_null()).then_some(Mapped { at: at as usize, len })
+    /// The mapping at `at`, undone by `unmap`. A null mapping is undone at
+    /// once and `None` comes back.
+    pub(crate) fn new(at: *mut u8, len: usize, unmap: Box<dyn FnOnce() + Send>) -> Option<Mapped> {
+        if at.is_null() {
+            unmap();
+            return None;
+        }
+        Some(Mapped { at: at as usize, len, unmap: Some(unmap) })
+    }
+
+    /// The mapping stays for the run: its address, with nothing to undo
+    /// when this goes.
+    fn keep(mut self) -> usize {
+        self.unmap = None;
+        self.at
+    }
+}
+
+impl Drop for Mapped {
+    fn drop(&mut self) {
+        if let Some(unmap) = self.unmap.take() {
+            unmap();
+        }
     }
 }
 
@@ -2355,13 +2381,14 @@ fn fill_direct(shadow: &Arc<Shadow>, start: usize, end: usize, mapped: Mapped) -
     let _ = FED.set(shadow.clone());
     RANGE[0].store(start as u64, Ordering::Release);
     RANGE[1].store(end as u64, Ordering::Release);
-    DIRECT.store(mapped.at, Ordering::Release);
+    let megabytes = mapped.len >> 20;
+    DIRECT.store(mapped.keep(), Ordering::Release);
     drop(feed);
     tracing::info!(
         "the title's graphics heap {start:#x}+{:#x}: one buffer in a GPU upload heap, {} MB, written straight from title \
          memory at the title's announcements (LARP_FEED_DIRECT); nothing queued, nothing copied at submissions",
         end - start,
-        mapped.len >> 20
+        megabytes
     );
     true
 }
@@ -3193,10 +3220,30 @@ mod coalesce_tests {
 
     #[test]
     fn mapped_refuses_a_null_mapping() {
-        assert!(Mapped::new(std::ptr::null_mut(), 1 << 20).is_none());
+        use std::sync::atomic::AtomicU32;
+        static UNMAPS: AtomicU32 = AtomicU32::new(0);
+        let unmap = || -> Box<dyn FnOnce() + Send> { Box::new(|| { UNMAPS.fetch_add(1, Ordering::Relaxed); }) };
+        // A null mapping: undone at once, none given.
+        assert!(Mapped::new(std::ptr::null_mut(), 1 << 20, unmap()).is_none());
+        assert_eq!(UNMAPS.load(Ordering::Relaxed), 1);
         let mut byte = 0u8;
-        let m = Mapped::new(&mut byte, 1).expect("a mapping");
+        let m = Mapped::new(&mut byte, 1, unmap()).expect("a mapping");
         assert_eq!((m.at, m.len), (&raw mut byte as usize, 1));
+    }
+
+    #[test]
+    fn a_mapping_not_taken_is_undone_and_a_kept_one_is_not() {
+        use std::sync::atomic::AtomicU32;
+        static UNMAPS: AtomicU32 = AtomicU32::new(0);
+        let unmap = || -> Box<dyn FnOnce() + Send> { Box::new(|| { UNMAPS.fetch_add(1, Ordering::Relaxed); }) };
+        let mut bytes = [0u8; 2];
+        // Not taken (another fill came first, or too small): undone when dropped.
+        drop(Mapped::new(&mut bytes[0], 1, unmap()).expect("a mapping"));
+        assert_eq!(UNMAPS.load(Ordering::Relaxed), 1);
+        // Kept by the direct feed: its address, and never undone.
+        let kept = Mapped::new(&mut bytes[1], 1, unmap()).expect("a mapping").keep();
+        assert_eq!(kept, &raw mut bytes[1] as usize);
+        assert_eq!(UNMAPS.load(Ordering::Relaxed), 1);
     }
 
     fn listed(a: usize, b: usize) -> Vec<usize> {

@@ -2195,9 +2195,17 @@ impl Shadow {
                 // SAFETY: a live buffer of a CPU-mappable heap; an empty
                 // read range: the CPU reads none of it.
                 let mapped = unsafe { buffer.Map(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }), Some(&mut at)) };
-                match crate::heapfeed::Mapped::new(at.cast(), size as usize) {
-                    Some(m) if mapped.is_ok() => Some((buffer, heap, m)),
-                    _ => {
+                let made = mapped.is_ok().then(|| {
+                    // The mapping is undone by whoever holds it last
+                    // (`crate::heapfeed::Mapped`), before the buffer goes.
+                    let owner = buffer.clone();
+                    // SAFETY: the buffer mapped above, unmapped once.
+                    let unmap: Box<dyn FnOnce() + Send> = Box::new(move || unsafe { owner.Unmap(0, None) });
+                    crate::heapfeed::Mapped::new(at.cast(), size as usize, unmap)
+                });
+                match made.flatten() {
+                    Some(m) => Some((buffer, heap, m)),
+                    None => {
                         tracing::warn!("the fed graphics heap: its GPU upload buffer could not be mapped; fed through copies");
                         None
                     }
