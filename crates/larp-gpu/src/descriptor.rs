@@ -442,7 +442,7 @@ const DSV_TAG: u32 = u32::from_le_bytes(*b"vDSV");
 
 /// A shader view or sampler as the title described it (descriptions in the
 /// host's layout, kept as words), for the host to build its own from.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum View {
     /// Constant buffer: GPU address and size.
     Constant(u64, u32),
@@ -506,10 +506,137 @@ impl View {
 /// are sampler states), and the shapes of placed views (their descriptions
 /// without the address: as many as the title has kinds of textures and
 /// sizes of buffers, however often it moves them).
+enum ViewIndexEntry {
+    Single(u32),
+    Collisions(Box<[u32]>),
+}
+
+/// Indexes canonical views in Views::list by a compact hash. The list owns
+/// each full view; the index stores only hashes and slots, verifying matches
+/// against the canonical view and resolving hash collisions exactly.
+struct ViewIndex(std::collections::BTreeMap<u64, ViewIndexEntry>);
+
+impl ViewIndex {
+    const fn new() -> Self {
+        Self(std::collections::BTreeMap::new())
+    }
+
+    fn get(&self, hash: u64, view: &View, list: &[(View, u32)]) -> Option<u32> {
+        match self.0.get(&hash)? {
+            ViewIndexEntry::Single(index) => {
+                (list[*index as usize].0 == *view).then_some(*index)
+            }
+            ViewIndexEntry::Collisions(indices) => indices
+                .iter()
+                .copied()
+                .find(|&index| list[index as usize].0 == *view),
+        }
+    }
+
+    fn insert(&mut self, hash: u64, index: u32, list: &[(View, u32)]) {
+        use std::collections::btree_map::Entry;
+
+        match self.0.entry(hash) {
+            Entry::Vacant(entry) => {
+                entry.insert(ViewIndexEntry::Single(index));
+            }
+            Entry::Occupied(entry) => {
+                let value = entry.into_mut();
+                match value {
+                    ViewIndexEntry::Single(existing) => {
+                        let previous = *existing;
+                        if list[previous as usize].0 == list[index as usize].0 {
+                            debug_assert_eq!(previous, index);
+                        } else {
+                            *value = ViewIndexEntry::Collisions(
+                                vec![previous, index].into_boxed_slice(),
+                            );
+                        }
+                    }
+                    ViewIndexEntry::Collisions(indices) => {
+                        if indices
+                            .iter()
+                            .any(|&existing| list[existing as usize].0 == list[index as usize].0)
+                        {
+                            return;
+                        }
+                        let mut extended = Vec::with_capacity(indices.len() + 1);
+                        extended.extend_from_slice(indices);
+                        extended.push(index);
+                        *indices = extended.into_boxed_slice();
+                    }
+                }
+            }
+        }
+    }
+
+    fn remove(&mut self, hash: u64, index: u32) {
+        let mut remove = false;
+        let mut promote = None;
+        if let Some(value) = self.0.get_mut(&hash) {
+            match value {
+                ViewIndexEntry::Single(existing) => remove = *existing == index,
+                ViewIndexEntry::Collisions(indices) => {
+                    if let Some(at) = indices.iter().position(|&found| found == index) {
+                        let mut remaining = indices.to_vec();
+                        remaining.swap_remove(at);
+                        match remaining.len() {
+                            0 => remove = true,
+                            1 => promote = Some(remaining[0]),
+                            _ => *indices = remaining.into_boxed_slice(),
+                        }
+                    }
+                }
+            }
+        }
+        if remove {
+            self.0.remove(&hash);
+        } else if let Some(remaining) = promote {
+            self.0.insert(hash, ViewIndexEntry::Single(remaining));
+        }
+    }
+
+    #[cfg(any(test, feature = "diagnostics"))]
+    fn len(&self) -> usize {
+        self.0
+            .values()
+            .map(|entry| match entry {
+                ViewIndexEntry::Single(_) => 1,
+                ViewIndexEntry::Collisions(indices) => indices.len(),
+            })
+            .sum()
+    }
+
+    #[cfg(any(test, feature = "diagnostics"))]
+    fn memory_bytes(&self) -> u64 {
+        let entries = self.0.len() as u64
+            * std::mem::size_of::<(u64, ViewIndexEntry)>() as u64
+            * 3
+            / 2;
+        let collisions = self
+            .0
+            .values()
+            .map(|entry| match entry {
+                ViewIndexEntry::Single(_) => 0,
+                ViewIndexEntry::Collisions(indices) => {
+                    indices.len() as u64 * std::mem::size_of::<u32>() as u64
+                }
+            })
+            .sum::<u64>();
+        entries + collisions
+    }
+}
+
+fn view_hash(view: &View) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    std::hash::Hash::hash(view, &mut hasher);
+    std::hash::Hasher::finish(&hasher)
+}
+
 struct Views {
     /// Each entry's view and generation.
     list: Vec<(View, u32)>,
-    index: std::collections::BTreeMap<View, u32>,
+    index: ViewIndex,
     /// Entries naming each resource.
     by_resource: std::collections::BTreeMap<usize, Vec<u32>>,
     free: Vec<u32>,
@@ -524,7 +651,7 @@ struct Views {
 
 static VIEWS: std::sync::Mutex<Views> = std::sync::Mutex::new(Views {
     list: Vec::new(),
-    index: std::collections::BTreeMap::new(),
+    index: ViewIndex::new(),
     by_resource: std::collections::BTreeMap::new(),
     free: Vec::new(),
     ownerless: std::collections::VecDeque::new(),
@@ -849,8 +976,10 @@ impl Views {
     /// without a resource (0: all).
     fn entry_kept(&mut self, view: View, cap: usize) -> [u32; 2] {
         let ownerless = view.resources() == [0, 0] && matches!(view, View::Constant(..) | View::Placed(..));
-        let fresh = !self.index.contains_key(&view);
-        let words = self.entry_made(view);
+        let hash = view_hash(&view);
+        let existing = self.index.get(hash, &view, &self.list);
+        let fresh = existing.is_none();
+        let words = self.entry_made(view, hash, existing);
         if ownerless && fresh {
             self.ownerless.push_back((words[0], words[1]));
             while cap != 0 && self.ownerless.len() > cap {
@@ -869,35 +998,43 @@ impl Views {
     /// frame, so telling the heap pass to remake them would null a slot
     /// the title has not replaced yet.
     fn free_ownerless(&mut self, i: u32, generation: u32) {
-        let Some((view, current)) = self.list.get(i as usize).cloned() else {
-            return;
+        let hash = {
+            let Some((view, current)) = self.list.get(i as usize) else {
+                return;
+            };
+            if *current != generation {
+                return;
+            }
+            let hash = view_hash(view);
+            if self.index.get(hash, view, &self.list) != Some(i) {
+                return;
+            }
+            hash
         };
-        if current != generation || self.index.get(&view) != Some(&i) {
-            return;
-        }
-        self.index.remove(&view);
+        self.index.remove(hash, i);
         self.list[i as usize].1 = ((generation + 1) & GENERATIONS).max(1);
         self.free.push(i);
     }
 
-    fn entry_made(&mut self, view: View) -> [u32; 2] {
-        let i = match self.index.get(&view) {
-            Some(&i) => i,
+    fn entry_made(&mut self, view: View, hash: u64, existing: Option<u32>) -> [u32; 2] {
+        let i = match existing {
+            Some(i) => i,
             None => {
+                let resources = view.resources();
                 let i = match self.free.pop() {
                     Some(i) => {
-                        self.list[i as usize].0 = view.clone();
+                        self.list[i as usize].0 = view;
                         i
                     }
                     None => {
-                        self.list.push((view.clone(), 1));
+                        self.list.push((view, 1));
                         self.list.len() as u32 - 1
                     }
                 };
-                for r in view.resources().into_iter().filter(|&r| r != 0) {
+                for r in resources.into_iter().filter(|&r| r != 0) {
                     self.by_resource.entry(r).or_default().push(i);
                 }
-                self.index.insert(view, i);
+                self.index.insert(hash, i, &self.list);
                 i
             }
         };
@@ -938,8 +1075,8 @@ fn words_for(view: View) -> [u32; 2] {
 
 /// For the memory line: the distinct views kept ([`Views`]), those of them
 /// free for reuse, and the bytes the table and its index hold for them (an
-/// estimate: an entry of the table, and one of the index with its share of
-/// a tree node; the shapes, and the pages of their index); then the entries that are constant
+/// estimate: table entries and compact hash-index nodes, plus rare collision slices;
+/// the shapes and their index pages); then the entries that are constant
 /// buffer views and views of placed memory (those that did not fit a
 /// record), the shapes of
 /// placed views kept, and the views named whole in their records since the
@@ -948,6 +1085,7 @@ fn words_for(view: View) -> [u32; 2] {
 pub(crate) fn views_kept() -> [u64; 8] {
     use std::sync::atomic::Ordering::Relaxed;
     let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+    debug_assert_eq!(views.index.len(), views.list.len() - views.free.len());
     let each = size_of::<(View, u32)>() as u64;
     let shape = size_of::<Shape>() as u64;
     let (mut constants, mut placed) = (0, 0);
@@ -962,7 +1100,7 @@ pub(crate) fn views_kept() -> [u64; 8] {
         views.list.len() as u64,
         views.free.len() as u64,
         views.list.capacity() as u64 * each
-            + views.index.len() as u64 * each * 3 / 2
+            + views.index.memory_bytes()
             + views.shapes.next_multiple_of(SHAPE_PAGE) as u64 * shape
             // (The index: a page for each shape until all its pages are touched.)
             + (views.shapes as u64 * 4096).min(SHAPES as u64 * 8),
@@ -1403,13 +1541,22 @@ pub(crate) fn forget(resource: usize) {
     // after a count names no view this release ended at or before it.
     let mut ended = ENDED.lock().unwrap_or_else(|e| e.into_inner());
     for i in entries {
-        let (view, generation) = views.list[i as usize].clone();
+        let (hash, generation) = {
+            let Some((view, generation)) = views.list.get(i as usize) else {
+                continue;
+            };
+            if !view.resources().contains(&resource) {
+                continue;
+            }
+            let hash = view_hash(view);
+            if views.index.get(hash, view, &views.list) != Some(i) {
+                continue;
+            }
+            (hash, *generation)
+        };
         // Entries freed through a view's other resource may hold another
         // view by now.
-        if views.index.get(&view) != Some(&i) || !view.resources().contains(&resource) {
-            continue;
-        }
-        views.index.remove(&view);
+        views.index.remove(hash, i);
         // (Below the bits that say a record is no table entry.)
         views.list[i as usize].1 = ((generation + 1) & GENERATIONS).max(1);
         // The view's other resource (a counter) keeps a stale entry, which
@@ -1874,6 +2021,69 @@ static FUNCTIONS: Table<24> = {
     f[10] = start as *const (); // 0x50 GPU
     Table(f)
 };
+
+#[cfg(test)]
+mod view_index_tests {
+    use super::{View, ViewIndex, view_hash};
+
+    #[test]
+    fn collision_buckets_preserve_identity_and_shrink_on_removal() {
+        let first = View::Constant(0x1000, 256);
+        let second = View::Constant(0x2000, 512);
+        let list = vec![(first.clone(), 1), (second.clone(), 1)];
+        let hash = 0x1234_5678_9abc_def0;
+        let mut index = ViewIndex::new();
+
+        index.insert(hash, 0, &list);
+        index.insert(hash, 1, &list);
+        assert_eq!(index.get(hash, &first, &list), Some(0));
+        assert_eq!(index.get(hash, &second, &list), Some(1));
+        assert_eq!(index.len(), 2);
+
+        index.remove(hash, 0);
+        assert_eq!(index.get(hash, &first, &list), None);
+        assert_eq!(index.get(hash, &second, &list), Some(1));
+        assert_eq!(index.len(), 1);
+        assert!(matches!(
+            index.0.get(&hash),
+            Some(super::ViewIndexEntry::Single(1))
+        ));
+
+        index.remove(hash, 1);
+        assert_eq!(index.len(), 0);
+        assert!(index.0.is_empty());
+        assert_eq!(index.memory_bytes(), 0);
+    }
+
+    #[test]
+    fn hash_index_uses_less_memory_than_duplicate_view_keys() {
+        let old_entry = std::mem::size_of::<(View, u32)>() as u64 * 3 / 2;
+        let new_entry = std::mem::size_of::<(u64, super::ViewIndexEntry)>() as u64 * 3 / 2;
+        let saved_per_view = old_entry - new_entry;
+
+        assert!(saved_per_view >= 100);
+        assert!(
+            saved_per_view * 3_250_000 >= 300 * 1024 * 1024,
+            "the observed 3.25M-entry workload should save at least 300 MiB"
+        );
+    }
+
+    #[test]
+    fn unique_entries_use_the_canonical_view_in_the_list() {
+        let view = View::Constant(0x4000, 1024);
+        let list = vec![(view.clone(), 1)];
+        let hash = view_hash(&view);
+        let mut index = ViewIndex::new();
+
+        index.insert(hash, 0, &list);
+        assert_eq!(index.get(hash, &view, &list), Some(0));
+        assert!(index.memory_bytes() > 0);
+
+        index.remove(hash, 0);
+        assert_eq!(index.len(), 0);
+        assert_eq!(index.memory_bytes(), 0);
+    }
+}
 
 #[cfg(test)]
 mod tests {
