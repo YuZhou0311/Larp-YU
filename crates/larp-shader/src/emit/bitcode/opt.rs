@@ -61,13 +61,16 @@ pub const LOADS: u32 = 16;
 /// One read for one place of a buffer the program cannot change, over the
 /// blocks above it.
 pub const FIXED: u32 = 64;
+/// Loop-invariant code motion: out of natural loops, into the block above
+/// the header.
+pub const LICM: u32 = 128;
 /// Not a pass over the module: the lowering of a first-lane read in a
 /// wave64 program run as two host waves skips the exchange that asks which
 /// half has a lane where every lane is in EXEC (`lower.rs`,
 /// `v_readfirstlane_b32`).
 pub const FIRST: u32 = 32;
 /// The passes over the module.
-pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIXED;
+pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIXED | LICM;
 /// Every pass.
 pub const ALL: u32 = MODULE | FIRST;
 
@@ -347,6 +350,26 @@ struct Tree {
     children: Vec<Vec<usize>>,
     /// Per block: the reached blocks that branch to it, once per edge.
     preds: Vec<Vec<usize>>,
+    /// Per block: immediate dominator (`0` for the entry block).
+    idom: Vec<usize>,
+}
+
+impl Tree {
+    /// Whether `a` dominates `b` (`b` itself included).
+    fn dominates(&self, a: usize, b: usize) -> bool {
+        let mut x = b;
+        while x != usize::MAX {
+            if x == a {
+                return true;
+            }
+            let up = self.idom[x];
+            if up == x {
+                return false;
+            }
+            x = up;
+        }
+        false
+    }
 }
 
 /// The comparison that holds exactly when `p` does not (floats 0-15,
@@ -474,12 +497,17 @@ pub(super) fn effect(f: &Func) -> Effect {
 impl Module {
     /// Runs the clean-up passes named in `passes` ([`ALL`]: every one).
     pub(crate) fn optimise(&mut self, passes: u32) {
-        if passes & (FOLD | REUSE | FACTS | LOADS | FIXED) != 0 {
+        if passes & (FOLD | REUSE | FACTS | LOADS | FIXED | LICM) != 0 {
             // Values merged in one round can make two joins the same in
             // the next (a loop's registers that only go round), and a
             // branch that goes one way leaves blocks with one way in.
-            for _ in 0..4 {
+            // Work hoisted out of a loop in one round can be reused in the next
+            // (up to 6 rounds so nested loops hoist all the way out cleanly).
+            for _ in 0..6 {
                 let mut changed = self.merge(passes);
+                if passes & LICM != 0 {
+                    changed |= self.licm();
+                }
                 if passes & FOLD != 0 {
                     changed |= self.prune();
                 }
@@ -676,6 +704,7 @@ impl Module {
             order,
             children,
             preds,
+            idom,
         }
     }
 
@@ -1137,11 +1166,44 @@ impl Module {
                     }
                     let nf = match &inst.op {
                         // In DXIL bitcode Bin::UDiv on Float encodes fdiv (`v_rcp_f32` / division).
-                        Op::Bin(Bin::UDiv, _, _) => true,
+                        // Dividing a finite value by a well-scaled normal constant cannot produce ±Inf/NaN.
+                        Op::Bin(Bin::UDiv, a, b) => {
+                            if !val_nf(*a, &may_nf)
+                                && self.is_nonzero_normal_f32_const(*b)
+                                && self.float_k(*b).is_some_and(|k| k.abs() >= 1e-10)
+                            {
+                                false
+                            } else {
+                                true
+                            }
+                        }
                         Op::Bin(Bin::Add | Bin::Sub | Bin::Mul, a, b) => {
                             val_nf(*a, &may_nf) || val_nf(*b, &may_nf)
                         }
-                        Op::Select(_, t, f) => val_nf(*t, &may_nf) || val_nf(*f, &may_nf),
+                        Op::Select(c, t, f) => {
+                            // A kept `v_mul_legacy_f32` select on `x * rsqrt(y)` (e.g. `normalize(v)`)
+                            // sanitizes `0 * +Inf -> +0.0`; when the other factor is finite its result
+                            // is finite and should not taint every downstream lighting/loop multiply.
+                            let is_rsqrt = |v: V| -> bool {
+                                matches!(
+                                    v,
+                                    V::Inst(j) if matches!(
+                                        &self.insts[j as usize].op,
+                                        Op::Call(fn_id, args)
+                                            if self.funcs[*fn_id as usize].name == "dx.op.unary.f32"
+                                                && args.first().and_then(|&x| self.int_k(x)).map(|k| k.1) == Some(25)
+                                    )
+                                )
+                            };
+                            if let Some((a, b, _)) = self.match_legacy_mul_select(*c, *t, *f)
+                                && ((is_rsqrt(a) && !val_nf(b, &may_nf))
+                                    || (is_rsqrt(b) && !val_nf(a, &may_nf)))
+                            {
+                                false
+                            } else {
+                                val_nf(*t, &may_nf) || val_nf(*f, &may_nf)
+                            }
+                        }
                         Op::Phi(inc) => inc.iter().any(|&(v, _)| val_nf(v, &may_nf)),
                         Op::Cast(Cast::UiToFp | Cast::SiToFp, _) => false,
                         Op::Cast(Cast::Bitcast, x) => {
@@ -1158,11 +1220,46 @@ impl Module {
                             match (self.funcs[*f as usize].name.as_str(), code, &args[1..]) {
                                 // Saturate always clamps ±Inf/NaN to [0.0, 1.0].
                                 ("dx.op.unary.f32", Some(7), [_]) => false,
-                                // Exp, Log, Sqrt, Rsqrt, Tan can create ±Inf or NaN from finite inputs.
-                                ("dx.op.unary.f32", Some(17 | 21 | 23 | 24 | 25), _) => true,
+                                // Sqrt of a finite non-negative value (e.g. FMax(x, 0), FAbs, Saturate) is always finite.
+                                ("dx.op.unary.f32", Some(24), [x]) => {
+                                    let nonneg_fmax = matches!(
+                                        *x,
+                                        V::Inst(j) if matches!(
+                                            &self.insts[j as usize].op,
+                                            Op::Call(fn_id, a)
+                                                if self.funcs[*fn_id as usize].name == "dx.op.binary.f32"
+                                                    && a.first().and_then(|&k| self.int_k(k)).map(|k| k.1) == Some(35)
+                                                    && a[1..].iter().any(|&v| self.float_k(v).is_some_and(|k| k.is_finite() && k >= 0.0))
+                                        )
+                                    );
+                                    if !val_nf(*x, &may_nf)
+                                        && (nonneg_fmax || self.float_nonneg_info(*x, 4).nonneg_zero)
+                                    {
+                                        false
+                                    } else {
+                                        true
+                                    }
+                                }
+                                // Exp (2^x) of a finite value with |x| <= 64 cannot overflow f32.
+                                ("dx.op.unary.f32", Some(21), [x]) => {
+                                    if !val_nf(*x, &may_nf)
+                                        && self.float_nonneg_info(*x, 4).bound.is_some_and(|e| e <= 6.0)
+                                    {
+                                        false
+                                    } else {
+                                        true
+                                    }
+                                }
+                                // Log, Rsqrt, Tan can create ±Inf or NaN from finite inputs.
+                                ("dx.op.unary.f32", Some(17 | 23 | 25), _) => true,
                                 ("dx.op.unary.f32", _, [x]) => val_nf(*x, &may_nf),
+                                // FMax / FMin: bounded clamp (e.g. FMin(FMax(x, lo), hi)) is always finite.
                                 ("dx.op.binary.f32", Some(35 | 36), [a, b]) => {
-                                    val_nf(*a, &may_nf) || val_nf(*b, &may_nf)
+                                    if self.float_nonneg_info(V::Inst(i), 4).bound.is_some() {
+                                        false
+                                    } else {
+                                        val_nf(*a, &may_nf) || val_nf(*b, &may_nf)
+                                    }
                                 }
                                 ("dx.op.tertiary.f32", Some(46), [a, b, c]) => {
                                     val_nf(*a, &may_nf) || val_nf(*b, &may_nf) || val_nf(*c, &may_nf)
@@ -2040,6 +2137,265 @@ impl Module {
             }
         }
         true
+    }
+
+    /// Whether `i` is a root SRV load of one of the host's immutable descriptor
+    /// lookup tables (`SLOT_TABLES`, `SLOT_SHIFTS`, `SLOT_STRIDES`). These root
+    /// raw buffers are always bound, hardware bounds-checked, and read-only for
+    /// the entire shader, so they are always safe to hoist out of any loop.
+    fn is_host_table_read(&self, i: u32, ff: &FixedFuncs) -> bool {
+        self.fixed_read(i, false, ff)
+    }
+
+    /// [`LICM`]: hoists loop-invariant pure ops, immutable host-table reads
+    /// (`SLOT_TABLES`/`SLOT_SHIFTS`/`SLOT_STRIDES`), and non-speculative
+    /// read-only loads out of natural loops.
+    ///
+    /// When a loop has a single outside predecessor that enters conditionally
+    /// (`CondBr(c, header, skip)`), lazily splits a dedicated preheader block on
+    /// that edge so hoisted work never executes when the loop is skipped, and
+    /// loop-header `Effect::Reads` hoist strictly non-speculatively.
+    fn licm(&mut self) -> bool {
+        let n = self.blocks.len();
+        if n == 0 {
+            return false;
+        }
+        let effects = self.effects();
+        let mut tree = self.dominator_tree();
+        let ff = self.fixed_funcs();
+        let fixed_every = !self.stores_to_buffers();
+        let is_implicit_deriv: Vec<bool> = self
+            .funcs
+            .iter()
+            .map(|f| {
+                let name = f.name.strip_prefix("dx.op.").unwrap_or(&f.name);
+                name.starts_with("sample.")
+                    || name.starts_with("sampleBias.")
+                    || name.starts_with("sampleCmp.")
+                    || name.starts_with("calculateLOD")
+            })
+            .collect();
+        let mut where_is = vec![usize::MAX; self.insts.len()];
+        for (b, blk) in self.blocks.iter().enumerate() {
+            for &p in &blk.phis {
+                where_is[p as usize] = b;
+            }
+            for &i in &blk.body {
+                where_is[i as usize] = b;
+            }
+        }
+        // Group back-edges by loop header so multi-latch loops are unified.
+        let mut latches_by_header: Vec<Vec<usize>> = vec![Vec::new(); n];
+        let mut headers = Vec::new();
+        for b in 0..n {
+            for &s in successors(self.blocks[b].term).iter() {
+                if tree.dominates(s, b) {
+                    if latches_by_header[s].is_empty() {
+                        headers.push(s);
+                    }
+                    latches_by_header[s].push(b);
+                }
+            }
+        }
+        if headers.is_empty() {
+            return false;
+        }
+        // Process inner loops before outer loops (reverse dominator order) so
+        // hoisted work can cascade outward cleanly.
+        let mut pos = vec![usize::MAX; n];
+        for (rank, &b) in tree.order.iter().enumerate() {
+            pos[b] = rank;
+        }
+        headers.sort_unstable_by(|&a, &b| pos[b].cmp(&pos[a]));
+
+        let mut changed = false;
+        for header in headers {
+            let cur_n = self.blocks.len();
+            let mut inside = vec![false; cur_n];
+            let mut stack = latches_by_header[header].clone();
+            inside[header] = true;
+            for &l in &stack {
+                inside[l] = true;
+            }
+            while let Some(x) = stack.pop() {
+                if x == header {
+                    continue;
+                }
+                for &p in tree.preds[x].iter() {
+                    if !inside[p] {
+                        inside[p] = true;
+                        stack.push(p);
+                    }
+                }
+            }
+            let above = tree.idom[header];
+            if above == usize::MAX || inside[above] {
+                continue;
+            }
+            // Check whether `above` is the unique outside predecessor of `header`.
+            let mut outside_count = 0usize;
+            let mut only_above = true;
+            for &p in &tree.preds[header] {
+                if !inside[p] {
+                    outside_count += 1;
+                    if p != above {
+                        only_above = false;
+                    }
+                }
+            }
+            let above_uncond_to_header = outside_count == 1
+                && only_above
+                && matches!(self.blocks[above].term, Some(Term::Br(t)) if t == header);
+            let can_split_preheader = outside_count == 1
+                && only_above
+                && matches!(
+                    self.blocks[above].term,
+                    Some(Term::CondBr(_, t, f)) if t != f && (t == header || f == header)
+                );
+            // `entry_only` means the hoist target executes if and only if `header` is entered.
+            let entry_only = above_uncond_to_header || can_split_preheader;
+
+            // Dominator order: hoisted defs land before their users.
+            let members: Vec<usize> = tree.order.iter().copied().filter(|&b| inside[b]).collect();
+            let loop_writes = members.iter().any(|&b| {
+                self.blocks[b]
+                    .body
+                    .iter()
+                    .any(|&i| self.class(&effects, i) == Effect::Writes)
+            });
+
+            // Lazily materialized target block: starts as `above`, switches to a new
+            // preheader block on the first hoist if `can_split_preheader` is true.
+            let mut target: Option<usize> = (!can_split_preheader).then_some(above);
+
+            for m in members {
+                let body = std::mem::take(&mut self.blocks[m].body);
+                let mut kept = Vec::with_capacity(body.len());
+                let mut saw_write_in_header = false;
+                for i in body {
+                    let class = self.class(&effects, i);
+                    // Non-speculative reads from `header` (before any write/discard in `header`)
+                    // execute on iteration 0 whenever the loop is entered.
+                    let guaranteed_on_entry = entry_only && m == header && !saw_write_in_header;
+                    let dom_target = target.unwrap_or(above);
+                    if self.hoistable(
+                        &ff,
+                        &is_implicit_deriv,
+                        &tree,
+                        i,
+                        class,
+                        !loop_writes,
+                        fixed_every,
+                        guaranteed_on_entry,
+                        dom_target,
+                        &where_is,
+                    ) {
+                        let dst = match target {
+                            Some(b) => b,
+                            None => {
+                                let ph = self.new_block();
+                                self.blocks[ph].term = Some(Term::Br(header));
+                                if let Some(Term::CondBr(c, t, f)) = self.blocks[above].term {
+                                    let nt = if t == header { ph } else { t };
+                                    let nf = if f == header { ph } else { f };
+                                    self.blocks[above].term = Some(Term::CondBr(c, nt, nf));
+                                }
+                                // Redirect `header` phis incoming from `above` -> `ph`.
+                                let phis = self.blocks[header].phis.clone();
+                                for p in phis {
+                                    if let Op::Phi(inc) = &mut self.insts[p as usize].op {
+                                        for &mut (_, ref mut from) in inc.iter_mut() {
+                                            if *from == above {
+                                                *from = ph;
+                                            }
+                                        }
+                                    }
+                                }
+                                // Keep `tree` consistent for subsequent outer loops in this pass.
+                                tree.idom.push(above);
+                                tree.idom[header] = ph;
+                                tree.preds.push(vec![above]);
+                                for pred in &mut tree.preds[header] {
+                                    if *pred == above {
+                                        *pred = ph;
+                                    }
+                                }
+                                target = Some(ph);
+                                ph
+                            }
+                        };
+                        where_is[i as usize] = dst;
+                        self.blocks[dst].body.push(i);
+                        changed = true;
+                    } else {
+                        if m == header && class == Effect::Writes {
+                            saw_write_in_header = true;
+                        }
+                        kept.push(i);
+                    }
+                }
+                self.blocks[m].body = kept;
+            }
+        }
+        changed
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn hoistable(
+        &self,
+        ff: &FixedFuncs,
+        is_implicit_deriv: &[bool],
+        tree: &Tree,
+        i: u32,
+        class: Effect,
+        loop_read_only: bool,
+        fixed_every: bool,
+        guaranteed_on_entry: bool,
+        dom_target: usize,
+        where_is: &[usize],
+    ) -> bool {
+        let inst = &self.insts[i as usize];
+        match class {
+            Effect::Pure => {
+                // Do not speculate integer division/remainder by a non-constant (possible 0).
+                if let Op::Bin(Bin::UDiv | Bin::URem, _, b) = inst.op
+                    && self.int_bits(inst.ty).is_some()
+                    && !self.int_k(b).is_some_and(|(_, k)| k != 0)
+                {
+                    return false;
+                }
+            }
+            Effect::Reads => {
+                if let Op::Call(f, _) = inst.op
+                    && is_implicit_deriv[f as usize]
+                {
+                    return false;
+                }
+                // Host immutable descriptor tables (t252/t253/t255) are always bound,
+                // bounds-checked, and read-only, so they may hoist from any loop block.
+                // Arbitrary reads (heap buffers, textures, LDS) hoist strictly
+                // non-speculatively from the loop header into an entry-only preheader.
+                let safe_read = self.is_host_table_read(i, ff)
+                    || (guaranteed_on_entry
+                        && (loop_read_only || (fixed_every && self.fixed_read(i, true, ff))));
+                if !safe_read {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+        // Every SSA operand must dominate `dom_target` (strictly guarantees loop
+        // invariance and valid SSA dominance even across multi-latch loops).
+        let mut ok = true;
+        for_each_operand(&inst.op, |v| {
+            if let V::Inst(j) = v {
+                let b = where_is[j as usize];
+                if b == usize::MAX || !tree.dominates(b, dom_target) {
+                    ok = false;
+                }
+            }
+        });
+        ok
     }
 
     /// [`FOLD`]: a branch on a constant goes one way. The side not taken
@@ -3251,5 +3607,146 @@ mod legacy_mul_fold_tests {
             }
         }
         assert!(!saw_pack_or_umin, "packed half round-trip and dead UMin should fold completely");
+    }
+
+    #[test]
+    fn licm_hoists_invariant_pure_and_fixed_table_reads_but_not_writes_or_loop_carried() {
+        let mut s = Shader::new(false);
+        let entry = s.entry;
+        let header = s.m.new_block();
+        let exit = s.m.new_block();
+        let i32t = s.t.i32;
+        let (x, _) = load_two_u32s(&mut s, entry);
+        let zero = s.m.i32(0);
+        let one = s.m.i32(1);
+        let ten = s.m.i32(10);
+        let four = s.m.i32(4);
+        let handle_t252 = s.root_srv_handle(SLOT_TABLES);
+        s.m.terminate(entry, Term::Br(header));
+
+        let idx = s.m.phi(header, i32t);
+        // Loop-invariant pure op + immutable t252 host-table read: MUST hoist to `entry`.
+        let inv_off = s.m.bin(header, Bin::Shl, x, four);
+        let iu = s.m.undef(i32t);
+        let m1 = s.m.i8(1);
+        let al = s.m.i32(4);
+        let tbl_ld = s.op(
+            header,
+            "rawBufferLoad.f32",
+            Attr::ReadOnly,
+            s.t.res_ret,
+            139,
+            &[handle_t252, inv_off, iu, m1, al],
+        );
+        let tbl_val = s.m.extract(header, tbl_ld, 0);
+        // Loop-carried op + UAV store: MUST stay inside `header`.
+        let next = s.m.bin(header, Bin::Add, idx, one);
+        s.m.set_phi(idx, vec![(zero, entry), (next, header)]);
+        sink_f32(&mut s, header, tbl_val);
+        let cont = s.m.cmp(header, pred::IULT, next, ten);
+        s.m.terminate(header, Term::CondBr(cont, header, exit));
+        s.m.terminate(exit, Term::Ret);
+
+        s.m.optimise(LICM | DEAD);
+
+        let V::Inst(inv_id) = inv_off else { unreachable!() };
+        let V::Inst(tbl_id) = tbl_ld else { unreachable!() };
+        let V::Inst(next_id) = next else { unreachable!() };
+        assert!(s.m.blocks[entry].body.contains(&inv_id), "invariant pure op must hoist to preheader");
+        assert!(
+            s.m.blocks[entry].body.contains(&tbl_id),
+            "immutable t252 table read must hoist even when loop writes UAV"
+        );
+        assert!(s.m.blocks[header].body.contains(&next_id), "loop-carried add must stay in header");
+    }
+
+    #[test]
+    fn licm_splits_preheader_for_guarded_loop_and_avoids_speculating_conditional_reads() {
+        let mut s = Shader::new(false);
+        let entry = s.entry;
+        let header = s.m.new_block();
+        let cond_blk = s.m.new_block();
+        let latch = s.m.new_block();
+        let exit = s.m.new_block();
+        let i32t = s.t.i32;
+        let f32t = s.t.f32;
+        let (x, y) = load_two_u32s(&mut s, entry);
+        let zero = s.m.i32(0);
+        let one = s.m.i32(1);
+        let fzero = s.m.f32(0.0f32.to_bits());
+        let handle_srv = s.root_srv_handle(0);
+        let enter_cond = s.m.cmp(entry, pred::NE, x, zero);
+        s.m.terminate(entry, Term::CondBr(enter_cond, header, exit));
+
+        // Loop writes nothing inside the loop, but `exit` writes a UAV!
+        let idx = s.m.phi(header, i32t);
+        let acc = s.m.phi(header, f32t);
+        let iu = s.m.undef(i32t);
+        let m1 = s.m.i8(1);
+        let al = s.m.i32(4);
+        // Header-level invariant SRV read: safe to hoist into a split preheader (NOT `entry`).
+        let hdr_ld = s.op(
+            header,
+            "rawBufferLoad.f32",
+            Attr::ReadOnly,
+            s.t.res_ret,
+            139,
+            &[handle_srv, y, iu, m1, al],
+        );
+        let hdr_val = s.m.extract(header, hdr_ld, 0);
+        let inner_cond = s.m.cmp(header, pred::NE, idx, zero);
+        s.m.terminate(header, Term::CondBr(inner_cond, cond_blk, latch));
+
+        // Conditional block SRV read: MUST NOT be speculated out of `cond_blk`.
+        let off2 = s.m.bin(cond_blk, Bin::Add, y, al);
+        let cond_ld = s.op(
+            cond_blk,
+            "rawBufferLoad.f32",
+            Attr::ReadOnly,
+            s.t.res_ret,
+            139,
+            &[handle_srv, off2, iu, m1, al],
+        );
+        let cond_val = s.m.extract(cond_blk, cond_ld, 0);
+        s.m.terminate(cond_blk, Term::Br(latch));
+
+        let pick = s.m.phi(latch, f32t);
+        s.m.set_phi(pick, vec![(hdr_val, header), (cond_val, cond_blk)]);
+        let acc_next = s.m.bin(latch, Bin::Add, acc, pick);
+        let next = s.m.bin(latch, Bin::Add, idx, one);
+        let cont = s.m.cmp(latch, pred::IULT, next, x);
+        s.m.terminate(latch, Term::CondBr(cont, header, exit));
+        s.m.set_phi(idx, vec![(zero, entry), (next, latch)]);
+        s.m.set_phi(acc, vec![(fzero, entry), (acc_next, latch)]);
+
+        let out = s.m.phi(exit, f32t);
+        s.m.set_phi(out, vec![(fzero, entry), (acc_next, latch)]);
+        // UAV store AFTER the loop (shader writes memory, loop itself does not).
+        sink_f32(&mut s, exit, out);
+        s.m.terminate(exit, Term::Ret);
+
+        let before_blocks = s.m.blocks.len();
+        s.m.optimise(LICM | DEAD);
+
+        // A dedicated preheader block must have been split on `entry -> header`.
+        assert_eq!(s.m.blocks.len(), before_blocks + 1, "expected lazy preheader block");
+        let ph = before_blocks;
+        assert!(matches!(s.m.blocks[entry].term, Some(Term::CondBr(_, t, _)) if t == ph));
+        assert!(matches!(s.m.blocks[ph].term, Some(Term::Br(t)) if t == header));
+
+        let V::Inst(hdr_ld_id) = hdr_ld else { unreachable!() };
+        let V::Inst(cond_ld_id) = cond_ld else { unreachable!() };
+        assert!(
+            s.m.blocks[ph].body.contains(&hdr_ld_id),
+            "header invariant read in read-only loop must hoist to preheader"
+        );
+        assert!(
+            !s.m.blocks[entry].body.contains(&hdr_ld_id),
+            "hoisted load must NOT execute before entry guard"
+        );
+        assert!(
+            s.m.blocks[cond_blk].body.contains(&cond_ld_id),
+            "conditional non-table read inside loop must NOT be speculated"
+        );
     }
 }
