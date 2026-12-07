@@ -10628,27 +10628,35 @@ impl Host {
         // console's GPU reads them when the list runs.
         // Each object goes up once a submission however many of its lists used it: every
         // upload lands ahead of all of them and reads the same title memory.
-        let mut sent_objects = std::collections::HashSet::new();
-        for l in runs.iter() {
-            // Diagnostics: the list's uses of textures against the title's
-            // barriers, in the order of submission.
-            #[cfg(feature = "diagnostics")]
-            crate::barriers::submitted(l);
-            let used = l.take_open_uses();
-            for object in used.iter().filter(|o| o.in_class()) {
-                if !sent_objects.insert(std::sync::Arc::as_ptr(object)) {
-                    continue;
-                }
-                crate::bufobj::lock_event(object);
-                if matches!(crate::shadow::object_written(object), crate::bufobj::Closed::Sent) {
-                    crate::bufobj::sent_at_submission(object.len as u64);
-                }
-            }
-            #[cfg(feature = "diagnostics")]
-            if !used.is_empty() {
-                crate::bufobj::submitting(used);
-            }
+        thread_local! {
+            static SENT_OBJECTS: std::cell::RefCell<FastSet<*const crate::bufobj::Object>> =
+                std::cell::RefCell::new(FastSet::default());
         }
+        SENT_OBJECTS.with(|cell| {
+            let mut sent_objects = cell.borrow_mut();
+            sent_objects.clear();
+            for l in runs.iter() {
+                // Diagnostics: the list's uses of textures against the title's
+                // barriers, in the order of submission.
+                #[cfg(feature = "diagnostics")]
+                crate::barriers::submitted(l);
+                let used = l.take_open_uses();
+                for object in used.iter().filter(|o| o.in_class()) {
+                    if !sent_objects.insert(std::sync::Arc::as_ptr(object)) {
+                        continue;
+                    }
+                    crate::bufobj::lock_event(object);
+                    if matches!(crate::shadow::object_written(object), crate::bufobj::Closed::Sent) {
+                        crate::bufobj::sent_at_submission(object.len as u64);
+                    }
+                }
+                #[cfg(feature = "diagnostics")]
+                if !used.is_empty() {
+                    crate::bufobj::submitting(used);
+                }
+            }
+            sent_objects.clear();
+        });
         #[cfg(feature = "diagnostics")]
         crate::bufobj::check::sweep();
         // Taken buffers' and buffer objects' bytes
@@ -12516,7 +12524,6 @@ impl HostList {
     /// atomics, at least two in a row for every clamp; in mapped memory on
     /// a card of its own each of them crosses the bus.
     fn make_card_budget(&self) -> Option<ID3D12Resource> {
-        self.list.cast::<ID3D12GraphicsCommandList2>().ok()?;
         let buffer = host()?.uav_buffer(Pool::Bind, 256)?;
         name(&buffer, || "indirect budget".to_owned());
         Some(buffer)
@@ -12526,24 +12533,22 @@ impl HostList {
     /// copy of the budget: common, written as a copy, then left for
     /// unordered access until the list closes ([`HostList::card_budget_out`]).
     fn zero_card_budget(&self, card: &ID3D12Resource) {
-        let Ok(list2) = self.list.cast::<ID3D12GraphicsCommandList2>() else {
-            return;
-        };
         // SAFETY: a live buffer.
         let at = unsafe { card.GetGPUVirtualAddress() };
         let zeros = [0u64, 4, 8, 12, 16, 20, 24, 28, 32, 36].map(|offset| D3D12_WRITEBUFFERIMMEDIATE_PARAMETER {
             Dest: at + offset,
             Value: 0,
         });
-        // SAFETY: an open list; the buffer is the list's own and in the
-        // common state at the start of every recording.
+        // SAFETY: an open `ID3D12GraphicsCommandList7` (inherits List2); the
+        // buffer is the list's own and in the common state at the start of
+        // every recording.
         unsafe {
             self.list.ResourceBarrier(&[transition(
                 card,
                 D3D12_RESOURCE_STATE_COMMON,
                 D3D12_RESOURCE_STATE_COPY_DEST,
             )]);
-            list2.WriteBufferImmediate(zeros.len() as u32, zeros.as_ptr(), None);
+            self.list7.WriteBufferImmediate(zeros.len() as u32, zeros.as_ptr(), None);
             self.list.ResourceBarrier(&[transition(
                 card,
                 D3D12_RESOURCE_STATE_COPY_DEST,
@@ -12728,6 +12733,23 @@ impl HostList {
         {
             deferred.kept.push(object);
         }
+    }
+
+    /// Keeps two COM objects alive under a single `deferred` lock acquisition
+    /// (used for `p.pso` + `p.root` on every pipeline state change). Returns
+    /// `true` iff `a` was newly added to this recording's held set.
+    pub(crate) fn keep_two(&self, a: &impl Interface, b: &impl Interface) -> bool {
+        let mut deferred = self.deferred();
+        let first_a = deferred.kept_ids.insert(a.as_raw() as usize);
+        if first_a && let Ok(obj) = a.cast::<windows::core::IUnknown>() {
+            deferred.kept.push(obj);
+        }
+        if deferred.kept_ids.insert(b.as_raw() as usize)
+            && let Ok(obj) = b.cast::<windows::core::IUnknown>()
+        {
+            deferred.kept.push(obj);
+        }
+        first_a
     }
 
     #[cfg(test)]
