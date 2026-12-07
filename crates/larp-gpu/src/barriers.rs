@@ -91,7 +91,6 @@ use crate::host::HostList;
 // D3D12_BARRIER_SYNC bits.
 pub(crate) const SYNC_NONE: u32 = 0;
 pub(crate) const SYNC_ALL: u32 = 0x1;
-const SYNC_VERTEX_SHADING: u32 = 0x8;
 const SYNC_PIXEL_SHADING: u32 = 0x10;
 const SYNC_DEPTH_STENCIL: u32 = 0x20;
 const SYNC_RENDER_TARGET: u32 = 0x40;
@@ -100,6 +99,7 @@ pub(crate) const SYNC_COPY: u32 = 0x200;
 const SYNC_RESOLVE: u32 = 0x400;
 pub(crate) const SYNC_EXECUTE_INDIRECT: u32 = 0x800;
 pub(crate) const SYNC_ALL_SHADING: u32 = 0x1000;
+const SYNC_NON_PIXEL_SHADING: u32 = 0x2000;
 // D3D12_BARRIER_ACCESS bits.
 pub(crate) const ACCESS_COMMON: u32 = 0;
 const ACCESS_RENDER_TARGET: u32 = 0x8;
@@ -136,7 +136,7 @@ const LAYOUT_DISPLAYED: u32 = 31;
 /// 0x144E3A780; the title's global barrier ORs pending ones): ALL,
 /// INDEX_INPUT, VERTEX_SHADING, PIXEL_SHADING, DEPTH_STENCIL, RENDER_TARGET,
 /// COMPUTE_SHADING, COPY, RESOLVE, EXECUTE_INDIRECT, ALL_SHADING.
-const SYNC_IMAGE: u32 = 0x1 | 0x4 | 0x8 | 0x10 | 0x20 | 0x40 | 0x80 | 0x200 | 0x400 | 0x800 | 0x1000;
+const SYNC_IMAGE: u32 = 0x1 | 0x4 | 0x8 | 0x10 | 0x20 | 0x40 | 0x80 | 0x200 | 0x400 | 0x800 | 0x1000 | 0x2000;
 /// The access bits its access mapping gives (`gctx_state_code_to_barrier_access`
 /// 0x144E3A820); NO_ACCESS only alone.
 const ACCESS_IMAGE: u32 =
@@ -311,7 +311,7 @@ pub(crate) fn state_sync_access(state: u32) -> (u32, u32) {
                 sync |= SYNC_ALL_SHADING;
                 access |= ACCESS_SHADER_RESOURCE;
             } else if s & 0x40 != 0 {
-                sync |= SYNC_VERTEX_SHADING | SYNC_COMPUTE_SHADING;
+                sync |= SYNC_NON_PIXEL_SHADING;
                 access |= ACCESS_SHADER_RESOURCE;
             } else if s & 0x80 != 0 {
                 sync |= SYNC_PIXEL_SHADING;
@@ -2158,7 +2158,7 @@ mod tests {
         assert_eq!(state_sync_access(0x8), (SYNC_ALL_SHADING, ACCESS_UNORDERED_ACCESS));
         assert_eq!(state_sync_access(0x10), (SYNC_DEPTH_STENCIL, ACCESS_DEPTH_STENCIL_WRITE));
         assert_eq!(state_sync_access(0x20), (SYNC_DEPTH_STENCIL, ACCESS_DEPTH_STENCIL_READ));
-        assert_eq!(state_sync_access(0x40), (SYNC_VERTEX_SHADING | SYNC_COMPUTE_SHADING, ACCESS_SHADER_RESOURCE));
+        assert_eq!(state_sync_access(0x40), (SYNC_NON_PIXEL_SHADING, ACCESS_SHADER_RESOURCE));
         assert_eq!(state_sync_access(0x80), (SYNC_PIXEL_SHADING, ACCESS_SHADER_RESOURCE));
         assert_eq!(state_sync_access(0xc0), (SYNC_ALL_SHADING, ACCESS_SHADER_RESOURCE));
         assert_eq!(state_sync_access(0x400), (SYNC_COPY, ACCESS_COPY_DEST));

@@ -314,12 +314,26 @@ pub fn answers() -> bool {
 /// `height`: each side the scale taken of the output's, to the nearest
 /// line of the title's grid ([`GRID`]) that is not past the output's.
 pub fn render_size(width: i32, height: i32) -> (i32, i32) {
-    let scale = f64::from(f32::from_bits(taken() as u32));
-    let side = |output: i32| {
-        let lines = (f64::from(output) * scale / f64::from(GRID) + 0.5).floor() as i32;
-        lines.min(output / GRID).max(1) * GRID
+    render_size_for(width, height, f64::from(f32::from_bits(taken() as u32)))
+}
+
+/// Pure helper for [`render_size`]: snaps `width` x `height` scaled by `scale`
+/// to the title's 16-pixel grid, avoiding odd-by-odd 16-pixel tile grids
+/// (e.g. `1968x1104` at 1440p Ultra Quality = `123x69` tiles, where both
+/// half-resolution sides `984x552` miss 16-pixel alignment and corrupt water
+/// and glass reflections under both DLSS and FSR) by stepping those pairs onto
+/// the 32-pixel grid (`1984x1120`, cleanly cropped to `1984x1116` exact 16:9).
+fn render_size_for(width: i32, height: i32, scale: f64) -> (i32, i32) {
+    let side = |output: i32, grid: i32| {
+        let lines = (f64::from(output) * scale / f64::from(grid) + 0.5).floor() as i32;
+        lines.min(output / grid).max(1) * grid
     };
-    (side(width), side(height))
+    let (mut w, mut h) = (side(width, GRID), side(height, GRID));
+    if (w / GRID) % 2 != 0 && (h / GRID) % 2 != 0 && width >= 2 * GRID && height >= 2 * GRID {
+        w = side(width, 2 * GRID);
+        h = side(height, 2 * GRID);
+    }
+    (w, h)
 }
 
 /// Whether DLSS is told the render size without the grid's padding
@@ -2034,7 +2048,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
 mod tests {
     use super::{
         History, crop_grid_padding, crop_padding_from, ffx_legacy_state, parse_bias_mask, parse_negate_jitter,
-        sanitize_jitter, sanitize_mv_scale, sanitize_pre_exposure, sanitize_scalars,
+        render_size_for, sanitize_jitter, sanitize_mv_scale, sanitize_pre_exposure, sanitize_scalars,
     };
 
     const NGX_SUCCESS: u32 = 1;
@@ -2070,6 +2084,34 @@ mod tests {
         assert_eq!(crop_grid_padding([1920, 1072], [3840, 2160]), [1920, 1072]);
         assert_eq!(crop_grid_padding([0, 1088], [3840, 2160]), [0, 1088]);
         assert_eq!(crop_grid_padding([1920, 1088], [0, 0]), [1920, 1088]);
+        // 1440p Ultra Quality snapped to 32-pixel grid: 1984x1120 crops to exact 16:9 1984x1116.
+        assert_eq!(crop_grid_padding([1984, 1120], [2560, 1440]), [1984, 1116]);
+    }
+
+    #[test]
+    fn render_size_avoids_odd_by_odd_sixteen_pixel_tile_grids() {
+        // 1440p Ultra Quality (0.77) would land on 1968x1104 (123x69 odd tiles);
+        // snapping to 32-pixel alignment yields 1984x1120 (124x70 even tiles).
+        assert_eq!(render_size_for(2560, 1440, 0.77), (1984, 1120));
+        // 936p Quality (2/3) would land on 1104x624 (69x39 odd tiles) -> 1120x640.
+        assert_eq!(render_size_for(1664, 936, 2.0 / 3.0), (1120, 640));
+        // Clean standard modes remain untouched.
+        assert_eq!(render_size_for(2560, 1440, 2.0 / 3.0), (1712, 960));
+        assert_eq!(render_size_for(2560, 1440, 0.5), (1280, 720));
+        assert_eq!(render_size_for(2560, 1440, 1.0), (2560, 1440));
+        assert_eq!(render_size_for(3840, 2160, 0.77), (2960, 1664));
+        assert_eq!(render_size_for(3840, 2160, 2.0 / 3.0), (2560, 1440));
+        assert_eq!(render_size_for(3840, 2160, 0.5), (1920, 1088));
+        assert_eq!(render_size_for(3840, 2160, 1.0), (3840, 2160));
+        // Every standard output x upscaler mode must have an even 16x16 tile count.
+        for (ow, oh) in [(3840, 2160), (3440, 1440), (2560, 1440), (1920, 1080), (1664, 936), (1280, 720)] {
+            for scale in [1.0, 0.77, 2.0 / 3.0, 0.58, 0.5, 1.0 / 3.0] {
+                let (w, h) = render_size_for(ow, oh, scale);
+                assert_eq!(w % 16, 0, "{ow}x{oh}@{scale}: {w}x{h}");
+                assert_eq!(h % 16, 0, "{ow}x{oh}@{scale}: {w}x{h}");
+                assert!((w / 16) % 2 == 0 || (h / 16) % 2 == 0, "odd x odd tiles at {ow}x{oh}@{scale}: {w}x{h}");
+            }
+        }
     }
 
     #[test]
