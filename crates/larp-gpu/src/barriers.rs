@@ -91,19 +91,28 @@ use crate::host::HostList;
 // D3D12_BARRIER_SYNC bits.
 pub(crate) const SYNC_NONE: u32 = 0;
 pub(crate) const SYNC_ALL: u32 = 0x1;
+const SYNC_VERTEX_SHADING: u32 = 0x8;
+const SYNC_PIXEL_SHADING: u32 = 0x10;
 const SYNC_DEPTH_STENCIL: u32 = 0x20;
+const SYNC_RENDER_TARGET: u32 = 0x40;
 pub(crate) const SYNC_COMPUTE_SHADING: u32 = 0x80;
 pub(crate) const SYNC_COPY: u32 = 0x200;
+const SYNC_RESOLVE: u32 = 0x400;
 pub(crate) const SYNC_EXECUTE_INDIRECT: u32 = 0x800;
 pub(crate) const SYNC_ALL_SHADING: u32 = 0x1000;
 // D3D12_BARRIER_ACCESS bits.
 pub(crate) const ACCESS_COMMON: u32 = 0;
+const ACCESS_RENDER_TARGET: u32 = 0x8;
 pub(crate) const ACCESS_UNORDERED_ACCESS: u32 = 0x10;
 const ACCESS_DEPTH_STENCIL_WRITE: u32 = 0x20;
+const ACCESS_DEPTH_STENCIL_READ: u32 = 0x40;
 pub(crate) const ACCESS_SHADER_RESOURCE: u32 = 0x80;
 pub(crate) const ACCESS_INDIRECT_ARGUMENT: u32 = 0x200;
 pub(crate) const ACCESS_COPY_DEST: u32 = 0x400;
 pub(crate) const ACCESS_COPY_SOURCE: u32 = 0x800;
+const ACCESS_RESOLVE_DEST: u32 = 0x1000;
+const ACCESS_RESOLVE_SOURCE: u32 = 0x2000;
+const ACCESS_SHADING_RATE_SOURCE: u32 = 0x1_0000;
 const ACCESS_NO_ACCESS: u32 = 0x8000_0000;
 // D3D12_BARRIER_LAYOUT values; 31 is the console's for a back buffer handed
 // to the display.
@@ -186,6 +195,18 @@ impl TextureRecord {
         self.layout.contains(&LAYOUT_UNORDERED_ACCESS)
             || (self.access[0] | self.access[1]) & ACCESS_UNORDERED_ACCESS != 0
     }
+
+    /// Whether this texture barrier can order shader UAV work on a depth
+    /// texture's colour twin. Pure depth-stencil / SRV / copy transitions
+    /// never read or write the colour twin, so emitting a global barrier for
+    /// them would needlessly flush unrelated work (and often degrade to
+    /// `[ACCESS_COMMON, ACCESS_COMMON]` in `Read::host_access`).
+    fn touches_twin(&self) -> bool {
+        self.needs_twin()
+            || self.layout.contains(&LAYOUT_COMMON)
+            || self.access[0] == ACCESS_COMMON
+            || self.access[1] == ACCESS_COMMON
+    }
 }
 
 /// A texture barrier's first mip level when it names every subresource.
@@ -263,6 +284,54 @@ pub(crate) fn made_in(layout: u32, depth_unordered: bool) -> u32 {
     match side(layout, ACCESS_COMMON, SYNC_ALL, depth_unordered).0 {
         LAYOUT_UNDEFINED => LAYOUT_COMMON,
         layout => layout,
+    }
+}
+
+/// A legacy resource state the title uses on a texture, as the exact
+/// enhanced-barrier `(sync, access)` pair the Direct3D 12 specification gives
+/// it (falling back to `(SYNC_ALL, ACCESS_COMMON)` for `COMMON` or any
+/// unexpected combination).
+pub(crate) fn state_sync_access(state: u32) -> (u32, u32) {
+    const READ_BITS: u32 = 0x20 | 0x40 | 0x80 | 0x800 | 0x2000 | 0x100_0000;
+    match crate::host::texture_state(state) {
+        0 => (SYNC_ALL, ACCESS_COMMON),
+        0x4 => (SYNC_RENDER_TARGET, ACCESS_RENDER_TARGET),
+        0x8 => (SYNC_ALL_SHADING, ACCESS_UNORDERED_ACCESS),
+        0x10 => (SYNC_DEPTH_STENCIL, ACCESS_DEPTH_STENCIL_WRITE),
+        0x400 => (SYNC_COPY, ACCESS_COPY_DEST),
+        0x1000 => (SYNC_RESOLVE, ACCESS_RESOLVE_DEST),
+        s if s & !READ_BITS == 0 => {
+            let mut sync = 0u32;
+            let mut access = 0u32;
+            if s & 0x20 != 0 {
+                sync |= SYNC_DEPTH_STENCIL;
+                access |= ACCESS_DEPTH_STENCIL_READ;
+            }
+            if s & 0xc0 == 0xc0 {
+                sync |= SYNC_ALL_SHADING;
+                access |= ACCESS_SHADER_RESOURCE;
+            } else if s & 0x40 != 0 {
+                sync |= SYNC_VERTEX_SHADING | SYNC_COMPUTE_SHADING;
+                access |= ACCESS_SHADER_RESOURCE;
+            } else if s & 0x80 != 0 {
+                sync |= SYNC_PIXEL_SHADING;
+                access |= ACCESS_SHADER_RESOURCE;
+            }
+            if s & 0x800 != 0 {
+                sync |= SYNC_COPY;
+                access |= ACCESS_COPY_SOURCE;
+            }
+            if s & 0x2000 != 0 {
+                sync |= SYNC_RESOLVE;
+                access |= ACCESS_RESOLVE_SOURCE;
+            }
+            if s & 0x100_0000 != 0 {
+                sync |= SYNC_PIXEL_SHADING;
+                access |= ACCESS_SHADING_RATE_SOURCE;
+            }
+            (sync, access)
+        }
+        _ => (SYNC_ALL, ACCESS_COMMON),
     }
 }
 
@@ -838,7 +907,7 @@ impl Read {
                 self.copies.len() - 1
             }
         };
-        if backing.has_twin() {
+        if backing.has_twin() && r.touches_twin() {
             // The shaders' unordered access is the twin's, a texture the
             // entry does not name: its sync and access also as a global
             // barrier, which orders the twin's writes and reads as the
@@ -1193,11 +1262,10 @@ pub(crate) struct Transition {
 }
 
 /// The legacy transitions `transitions` of one title call, in order: each
-/// the texture barrier between the layouts the specification gives the two
-/// states, with every access either holds (sync ALL to ALL), recorded as a
-/// title entry is ([`title_groups`]), in as few `Barrier` calls as
-/// [`transition_runs`] allows. A title texture is driven by enhanced
-/// barriers alone.
+/// the texture barrier between the layouts, sync scopes and accesses the
+/// specification gives the two states, recorded as a title entry is
+/// ([`title_groups`]), in as few `Barrier` calls as [`transition_runs`]
+/// allows. A title texture is driven by enhanced barriers alone.
 pub(crate) fn title_transitions(list: &HostList, transitions: &[Transition]) {
     thread_local! {
         static RECORDS: std::cell::RefCell<Vec<TextureRecord>> = Default::default();
@@ -1208,14 +1276,18 @@ pub(crate) fn title_transitions(list: &HostList, transitions: &[Transition]) {
     RECORDS.with_borrow_mut(|records| {
         for run in transition_runs(transitions) {
             records.clear();
-            records.extend(run.iter().map(|t| TextureRecord {
-                sync: [SYNC_ALL, SYNC_ALL],
-                access: [ACCESS_COMMON, ACCESS_COMMON],
-                layout: [state_layout(t.before), state_layout(t.after)],
-                resource: t.resource,
-                sub: [t.subresource, 0, 0, 0, 0, 0],
-                flags: 0,
-                _pad: 0,
+            records.extend(run.iter().map(|t| {
+                let (sync_before, access_before) = state_sync_access(t.before);
+                let (sync_after, access_after) = state_sync_access(t.after);
+                TextureRecord {
+                    sync: [sync_before, sync_after],
+                    access: [access_before, access_after],
+                    layout: [state_layout(t.before), state_layout(t.after)],
+                    resource: t.resource,
+                    sub: [t.subresource, 0, 0, 0, 0, 0],
+                    flags: 0,
+                    _pad: 0,
+                }
             }));
             let group = Group {
                 kind: GROUP_TEXTURE,
@@ -2077,5 +2149,76 @@ mod tests {
         let all: Vec<Transition> = (0..MOST_RECORDS as usize + 5).map(t).collect();
         let runs: Vec<usize> = transition_runs(&all).map(<[Transition]>::len).collect();
         assert_eq!(runs, vec![MOST_RECORDS as usize, 5]);
+    }
+
+    #[test]
+    fn state_sync_access_maps_legacy_texture_states_tightly() {
+        assert_eq!(state_sync_access(0), (SYNC_ALL, ACCESS_COMMON));
+        assert_eq!(state_sync_access(0x4), (SYNC_RENDER_TARGET, ACCESS_RENDER_TARGET));
+        assert_eq!(state_sync_access(0x8), (SYNC_ALL_SHADING, ACCESS_UNORDERED_ACCESS));
+        assert_eq!(state_sync_access(0x10), (SYNC_DEPTH_STENCIL, ACCESS_DEPTH_STENCIL_WRITE));
+        assert_eq!(state_sync_access(0x20), (SYNC_DEPTH_STENCIL, ACCESS_DEPTH_STENCIL_READ));
+        assert_eq!(state_sync_access(0x40), (SYNC_VERTEX_SHADING | SYNC_COMPUTE_SHADING, ACCESS_SHADER_RESOURCE));
+        assert_eq!(state_sync_access(0x80), (SYNC_PIXEL_SHADING, ACCESS_SHADER_RESOURCE));
+        assert_eq!(state_sync_access(0xc0), (SYNC_ALL_SHADING, ACCESS_SHADER_RESOURCE));
+        assert_eq!(state_sync_access(0x400), (SYNC_COPY, ACCESS_COPY_DEST));
+        assert_eq!(state_sync_access(0x800), (SYNC_COPY, ACCESS_COPY_SOURCE));
+        assert_eq!(state_sync_access(0x1000), (SYNC_RESOLVE, ACCESS_RESOLVE_DEST));
+        assert_eq!(state_sync_access(0x2000), (SYNC_RESOLVE, ACCESS_RESOLVE_SOURCE));
+        assert_eq!(state_sync_access(0x100_0000), (SYNC_PIXEL_SHADING, ACCESS_SHADING_RATE_SOURCE));
+        // Combined read states (e.g. GENERIC_READ = 0x1 | 0x2 | 0x40 | 0x80 | 0x200 | 0x800).
+        assert_eq!(state_sync_access(0xac3), (SYNC_ALL_SHADING | SYNC_COPY, ACCESS_SHADER_RESOURCE | ACCESS_COPY_SOURCE));
+        // Combined depth read + pixel SRV.
+        assert_eq!(
+            state_sync_access(0x20 | 0x80),
+            (SYNC_DEPTH_STENCIL | SYNC_PIXEL_SHADING, ACCESS_DEPTH_STENCIL_READ | ACCESS_SHADER_RESOURCE)
+        );
+        // Unknown/invalid write+read combination falls back safely to ALL/COMMON.
+        assert_eq!(state_sync_access(0x4 | 0x80), (SYNC_ALL, ACCESS_COMMON));
+        // Every mapped sync/access bit is accepted by `Global::known()`.
+        for state in [0u32, 0x4, 0x8, 0x10, 0x20, 0x40, 0x80, 0xc0, 0x400, 0x800, 0x1000, 0x2000, 0x100_0000, 0xac3] {
+            let (sync, access) = state_sync_access(state);
+            assert!(Global { sync: [sync, sync], access: [access, access] }.known(), "state {state:#x} not known");
+        }
+    }
+
+    #[test]
+    fn touches_twin_skips_non_uav_non_common_depth_transitions() {
+        let make = |layout: [u32; 2], access: [u32; 2]| TextureRecord {
+            sync: [SYNC_DEPTH_STENCIL, SYNC_PIXEL_SHADING],
+            access,
+            layout,
+            resource: 0,
+            sub: WHOLE,
+            flags: 0,
+            _pad: 0,
+        };
+        // Depth write -> SRV or depth read does not touch the UAV colour twin.
+        assert!(!make(
+            [LAYOUT_DEPTH_STENCIL_WRITE, LAYOUT_SHADER_RESOURCE],
+            [ACCESS_DEPTH_STENCIL_WRITE, ACCESS_SHADER_RESOURCE]
+        )
+        .touches_twin());
+        assert!(!make(
+            [LAYOUT_DEPTH_STENCIL_WRITE, LAYOUT_DEPTH_STENCIL_READ],
+            [ACCESS_DEPTH_STENCIL_WRITE, ACCESS_DEPTH_STENCIL_READ]
+        )
+        .touches_twin());
+        // Entering/leaving UAV or touching COMMON still emits the twin global barrier.
+        assert!(make(
+            [LAYOUT_DEPTH_STENCIL_WRITE, LAYOUT_UNORDERED_ACCESS],
+            [ACCESS_DEPTH_STENCIL_WRITE, ACCESS_UNORDERED_ACCESS]
+        )
+        .touches_twin());
+        assert!(make(
+            [LAYOUT_UNORDERED_ACCESS, LAYOUT_SHADER_RESOURCE],
+            [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE]
+        )
+        .touches_twin());
+        assert!(make(
+            [LAYOUT_COMMON, LAYOUT_DEPTH_STENCIL_WRITE],
+            [ACCESS_COMMON, ACCESS_DEPTH_STENCIL_WRITE]
+        )
+        .touches_twin());
     }
 }
