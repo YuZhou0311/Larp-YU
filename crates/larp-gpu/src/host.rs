@@ -265,6 +265,19 @@ fn keep_copy(number: u64, (lease, list): Small) {
     COPY_LISTS.lock().unwrap_or_else(|e| e.into_inner()).push((number, Some(lease), list));
 }
 
+fn copy_queue_high_priority() -> bool {
+    static HIGH: OnceLock<bool> = OnceLock::new();
+    *HIGH.get_or_init(|| {
+        let high = !std::env::var("LARP_COPY_QUEUE_PRIORITY")
+            .ok()
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|v| v.eq_ignore_ascii_case("normal") || v == "0" || v.eq_ignore_ascii_case("off"));
+        tracing::info!(high, "perf: high-priority copy queue (LARP_COPY_QUEUE_PRIORITY)");
+        high
+    })
+}
+
 /// Copies were sent to the copy queue ([`Host::copy_send`]) that its fence
 /// is not yet signalled behind: signalled where the next host submission's
 /// queue goes behind them ([`Host::behind_copies`]).
@@ -2409,6 +2422,11 @@ fn create() -> windows::core::Result<Host> {
         let compute_fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
         let copy_queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
             Type: D3D12_COMMAND_LIST_TYPE_COPY,
+            Priority: if copy_queue_high_priority() {
+                D3D12_COMMAND_QUEUE_PRIORITY_HIGH.0
+            } else {
+                0
+            },
             ..Default::default()
         })?;
         let copy_fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
