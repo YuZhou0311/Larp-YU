@@ -3273,11 +3273,11 @@ mod coalesce_tests {
 
     #[test]
     fn outside_cuts_out_the_cards_own_ranges() {
-        assert_eq!(outside(0, 100, &[]), [(0, 100)]);
-        assert_eq!(outside(0, 100, &[(20, 30), (50, 60)]), [(0, 20), (30, 50), (60, 100)]);
-        assert_eq!(outside(25, 55, &[(20, 30), (50, 60)]), [(30, 50)]);
-        assert!(outside(20, 30, &[(10, 40)]).is_empty());
-        assert_eq!(outside(0, 10, &[(10, 20)]), [(0, 10)]);
+        assert_eq!(outside(0, 100, &[]).into_iter().collect::<Vec<_>>(), [(0, 100)]);
+        assert_eq!(outside(0, 100, &[(20, 30), (50, 60)]).into_iter().collect::<Vec<_>>(), [(0, 20), (30, 50), (60, 100)]);
+        assert_eq!(outside(25, 55, &[(20, 30), (50, 60)]).into_iter().collect::<Vec<_>>(), [(30, 50)]);
+        assert!(outside(20, 30, &[(10, 40)]).into_iter().next().is_none());
+        assert_eq!(outside(0, 10, &[(10, 20)]).into_iter().collect::<Vec<_>>(), [(0, 10)]);
     }
 
     /// Writers over overlapping ranges that cross stripes: each range ends
