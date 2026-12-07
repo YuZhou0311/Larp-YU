@@ -370,6 +370,23 @@ fn shape(key: &[u32; 14], first: u32, handle: bool) -> Option<Arc<Shape>> {
     made
 }
 
+/// Returns the coarsest mip level in `0..=held` whose dimensions remain
+/// multiples of `block`, falling back to `0` so block-compressed uploads
+/// without unaligned-block support still start on a valid block boundary.
+fn coarsest_block_aligned_base(width: u32, height: u32, block: u32, held: u32) -> u32 {
+    if held == 0 || block <= 1 {
+        return held;
+    }
+    (0..=held)
+        .rev()
+        .find(|&m| {
+            let w = width.checked_shr(m).unwrap_or(0).max(1);
+            let h = height.checked_shr(m).unwrap_or(0).max(1);
+            w % block == 0 && h % block == 0
+        })
+        .unwrap_or(0)
+}
+
 /// The shape of a texture of description `key` whose view shows the levels
 /// from `first` on. A placed texture holds them where the layout puts them
 /// at the start of its memory (else all levels); a mip handle's texture
@@ -384,9 +401,11 @@ fn make_shape(key: &[u32; 14], first: u32, handle: bool) -> Option<Shape> {
     let shown = first > 0 && first < mips;
     let held = if shown && (layout.bytes_from(first) < layout.size || handle) { first } else { 0 };
     let block = layout.desc.block.max(1);
-    let top = |n: u32| (n >> held).max(1);
-    let unaligned = block > 1 && (top(layout.desc.width) % block != 0 || top(layout.desc.height) % block != 0);
-    let base = if held > 0 && unaligned && !unaligned_blocks() { 0 } else { held };
+    let base = if held > 0 && block > 1 && !unaligned_blocks() {
+        coarsest_block_aligned_base(layout.desc.width, layout.desc.height, block, held)
+    } else {
+        held
+    };
     let size = layout.bytes_from(held);
     let (size, runs) = (size as usize, vec![(0, size)]);
     let len = crate::resource::placed_bytes_from(key, first).unwrap_or(size as u64);
@@ -4906,5 +4925,34 @@ pub mod mips {
                  levels; last events (+n load to n levels, -n drop, =n no change, ?n asked, @frame) {history}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn coarsest_block_aligned_base_picks_finest_tail_mip_above_block_size() {
+        assert_eq!(coarsest_block_aligned_base(256, 256, 4, 8), 6);
+        assert_eq!(coarsest_block_aligned_base(256, 256, 4, 7), 6);
+        assert_eq!(coarsest_block_aligned_base(256, 256, 4, 6), 6);
+        assert_eq!(coarsest_block_aligned_base(256, 256, 4, 4), 4);
+    }
+
+    #[test]
+    fn coarsest_block_aligned_base_stops_when_smaller_axis_loses_alignment() {
+        assert_eq!(coarsest_block_aligned_base(256, 16, 4, 4), 2);
+        assert_eq!(coarsest_block_aligned_base(12, 4, 4, 2), 0);
+    }
+
+    #[test]
+    fn coarsest_block_aligned_base_handles_non_aligned_top_and_trivial_cases() {
+        assert_eq!(coarsest_block_aligned_base(6, 6, 4, 2), 0);
+        assert_eq!(coarsest_block_aligned_base(256, 256, 1, 7), 7);
+        assert_eq!(coarsest_block_aligned_base(256, 256, 0, 7), 7);
+        assert_eq!(coarsest_block_aligned_base(256, 256, 4, 0), 0);
+        assert_eq!(coarsest_block_aligned_base(16, 16, 4, 40), 2);
+        assert_eq!(coarsest_block_aligned_base(6, 6, 4, 40), 0);
     }
 }
