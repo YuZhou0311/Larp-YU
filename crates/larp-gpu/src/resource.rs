@@ -1182,6 +1182,7 @@ pub(crate) struct Layouts {
 }
 
 impl Layouts {
+    #[cfg(test)]
     pub(crate) fn new(all: u32) -> Self {
         Self { all, each: Vec::new() }
     }

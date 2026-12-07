@@ -808,6 +808,9 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
     let sizes = inputs.as_ref().map(|f| [f.render, f.vectors_size, size]);
     let tagged = inputs.as_ref().is_some_and(|f| {
+        if let Some(host) = crate::host::host() {
+            host.order_frame_generation();
+        }
         let now = std::time::Instant::now();
         let gap = state.last_tagged.map(|t| now.saturating_duration_since(t));
         let mut constants = f.constants(previous_sizes != sizes);

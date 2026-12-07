@@ -9708,6 +9708,15 @@ impl Host {
         drop(submitted);
     }
 
+    /// Frame generation reads its input copies on the graphics queue, but
+    /// neither its bare list nor Streamline's present is a title submission
+    /// whose value waits would order that read. Put it behind every compute
+    /// submission already signalled on the host queue, through the usual wait.
+    pub(crate) fn order_frame_generation(&self) {
+        let compute = self.signalled[crate::queues::COMPUTE].load(Ordering::Acquire);
+        self.order(crate::queues::GRAPHICS, compute, crate::queues::WHY_SHARED);
+    }
+
     /// Runs `list`, a closed list of frame generation's
     /// (`crate::dlssfg`), on the graphics queue, behind everything sent to
     /// it so far, and signals `fence` with `value` behind it. The list
@@ -9716,6 +9725,7 @@ impl Host {
     /// lands, so it is no flight and nothing settles for it.
     pub(crate) fn run_own(&self, list: &ID3D12GraphicsCommandList, fence: &ID3D12Fence, value: u64) -> windows::core::Result<()> {
         let _active = ActiveGuard::enter(&RUN_OWN_ACTIVE);
+        self.order_frame_generation();
         // SAFETY: a closed list, our queue and the caller's fence.
         unsafe {
             self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);

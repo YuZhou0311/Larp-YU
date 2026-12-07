@@ -113,6 +113,7 @@ impl<T> KeptStore<T> {
         map.insert(index, res)
     }
 
+    #[cfg(test)]
     fn release_range(&self, at: u32, end: u32) -> Vec<T> {
         let from = at as usize;
         let to = (end as usize).min(self.dynamic as usize);
