@@ -1752,7 +1752,9 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         let transparency_res = input_resource(list, transparency);
         {
             static LOGGED_MASKS: AtomicBool = AtomicBool::new(false);
-            if !LOGGED_MASKS.swap(true, Relaxed) {
+            static LOGGED_NONEMPTY: AtomicBool = AtomicBool::new(false);
+            let nonempty = reactive_res.is_some() || transparency_res.is_some() || moved_len > 0;
+            if !LOGGED_MASKS.swap(true, Relaxed) || (nonempty && !LOGGED_NONEMPTY.swap(true, Relaxed)) {
                 let fmt_of = |r: Option<&ID3D12Resource>| -> String {
                     r.map_or_else(|| "none".to_owned(), |t| {
                         // SAFETY: live host resource.
@@ -1761,13 +1763,14 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     })
                 };
                 tracing::info!(
+                    dispatch,
                     reactive = %fmt_of(reactive_res),
                     reactive_state = format_args!("{:#x}", states[4]),
                     transparency = %fmt_of(transparency_res),
                     transparency_state = format_args!("{:#x}", states[5]),
                     barriers_emitted = moved_len,
                     bias_mask_enabled = want_bias_mask(),
-                    "DLSS: first dispatch mask & barrier inspection"
+                    "DLSS: dispatch mask & barrier inspection"
                 );
             }
         }
@@ -1836,7 +1839,6 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         } else {
             std::ptr::null_mut()
         };
-        let safe_pre_exposure = sanitize_pre_exposure(pre_exposure);
         let (result, reset) = {
             let _held = lock();
             if feature.history.skipped(dispatch) && !reset {
@@ -1859,17 +1861,20 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             map.set_u32(c"DLSS.Input.Bias.Current.Color.SubrectBase.X", 0);
             map.set_u32(c"DLSS.Input.Bias.Current.Color.SubrectBase.Y", 0);
             map.set_resource(c"TransparencyMask", transp_ptr);
-            map.set_f32(c"Jitter.Offset.X", jitter[0]);
-            map.set_f32(c"Jitter.Offset.Y", jitter[1]);
-            map.set_f32(c"MV.Scale.X", if scale[0] == 0.0 { 1.0 } else { scale[0] });
-            map.set_f32(c"MV.Scale.Y", if scale[1] == 0.0 { 1.0 } else { scale[1] });
+            let safe_jitter = sanitize_jitter(jitter);
+            let safe_scale = sanitize_mv_scale(scale);
+            let (safe_pre_exposure, safe_frame_ms) = sanitize_scalars(pre_exposure, frame_ms);
+            map.set_f32(c"Jitter.Offset.X", safe_jitter[0]);
+            map.set_f32(c"Jitter.Offset.Y", safe_jitter[1]);
+            map.set_f32(c"MV.Scale.X", safe_scale[0]);
+            map.set_f32(c"MV.Scale.Y", safe_scale[1]);
             map.set_i32(c"Reset", i32::from(reset));
             map.set_f32(c"Sharpness", 0.0);
             map.set_u32(c"DLSS.Render.Subrect.Dimensions.Width", render[0]);
             map.set_u32(c"DLSS.Render.Subrect.Dimensions.Height", render[1]);
             map.set_f32(c"DLSS.Pre.Exposure", safe_pre_exposure);
             map.set_f32(c"DLSS.Exposure.Scale", 1.0);
-            map.set_f32(c"FrameTimeDeltaInMsec", frame_ms);
+            map.set_f32(c"FrameTimeDeltaInMsec", safe_frame_ms);
             // SAFETY: an open host list, a live feature and its map.
             let mut result = unsafe { (ngx.evaluate)(raw, feature.handle as *const c_void, map.params, std::ptr::null()) };
             if !succeeded(result) && (!bias_ptr.is_null() || !transp_ptr.is_null()) {
@@ -1937,7 +1942,10 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
 
 #[cfg(test)]
 mod tests {
-    use super::{History, ffx_legacy_state, parse_bias_mask, parse_negate_jitter, sanitize_pre_exposure};
+    use super::{
+        History, ffx_legacy_state, parse_bias_mask, parse_negate_jitter, sanitize_jitter, sanitize_mv_scale,
+        sanitize_pre_exposure, sanitize_scalars,
+    };
 
     const NGX_SUCCESS: u32 = 1;
     const NGX_FAIL: u32 = 0xBAD0_0000;
@@ -2018,6 +2026,48 @@ mod tests {
         assert_eq!(sanitize_pre_exposure(f32::INFINITY), 1.0);
         assert_eq!(sanitize_pre_exposure(0.25), 0.25);
     }
+
+    #[test]
+    fn sanitizes_nonfinite_and_out_of_range_dlss_scalars() {
+        assert_eq!(sanitize_jitter([0.25, -0.5]), [0.25, -0.5]);
+        assert_eq!(sanitize_jitter([f32::NAN, f32::INFINITY]), [0.0, 0.0]);
+        assert_eq!(sanitize_jitter([f32::NEG_INFINITY, 0.125]), [0.0, 0.125]);
+
+        assert_eq!(sanitize_mv_scale([1.0, 2.0]), [1.0, 2.0]);
+        assert_eq!(sanitize_mv_scale([-1.0, -0.5]), [-1.0, -0.5]);
+        assert_eq!(sanitize_mv_scale([0.0, -0.0]), [1.0, 1.0]);
+        assert_eq!(sanitize_mv_scale([f32::NAN, f32::INFINITY]), [1.0, 1.0]);
+        assert_eq!(sanitize_mv_scale([f32::NEG_INFINITY, -0.25]), [1.0, -0.25]);
+
+        assert_eq!(sanitize_scalars(2.5, 8.3), (2.5, 8.3));
+        assert_eq!(sanitize_scalars(1.0, 0.0), (1.0, 0.0));
+        assert_eq!(sanitize_scalars(0.0, -1.0), (1.0, 16.667));
+        assert_eq!(sanitize_scalars(-0.5, f32::NAN), (1.0, 16.667));
+        assert_eq!(sanitize_scalars(f32::NAN, f32::INFINITY), (1.0, 16.667));
+        assert_eq!(sanitize_scalars(f32::INFINITY, f32::NEG_INFINITY), (1.0, 16.667));
+    }
+}
+
+/// Replaces non-finite jitter offsets with `0.0` before passing to NGX.
+fn sanitize_jitter(jitter: [f32; 2]) -> [f32; 2] {
+    jitter.map(|v| if v.is_finite() { v } else { 0.0 })
+}
+
+/// Replaces zero (`±0.0`) or non-finite motion-vector scale components with `1.0`
+/// before passing to NGX, preserving valid negative scales.
+fn sanitize_mv_scale(scale: [f32; 2]) -> [f32; 2] {
+    scale.map(|v| if v.is_finite() && v != 0.0 { v } else { 1.0 })
+}
+
+/// Replaces non-positive/non-finite pre-exposure and negative/non-finite frame deltas.
+fn sanitize_scalars(pre_exposure: f32, frame_ms: f32) -> (f32, f32) {
+    let pre = sanitize_pre_exposure(pre_exposure);
+    let delta = if frame_ms.is_finite() && frame_ms >= 0.0 {
+        frame_ms
+    } else {
+        16.667
+    };
+    (pre, delta)
 }
 
 /// The report's line (diagnostics builds): what was counted since the last.
