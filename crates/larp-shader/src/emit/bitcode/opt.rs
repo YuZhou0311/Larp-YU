@@ -457,7 +457,13 @@ struct Facts {
     bits_undo: Vec<u32>,
     compares: FxHashMap<(u8, V, V), bool>,
     compares_undo: Vec<(u8, V, V)>,
+    /// Pairs of bits of which one holds (in the order of their values).
+    either: FxHashSet<(V, V)>,
+    either_undo: Vec<(V, V)>,
 }
+
+/// A set hashed as [`FxHashMap`] is.
+type FxHashSet<K> = std::collections::HashSet<K, std::hash::BuildHasherDefault<FxHasher>>;
 
 impl Facts {
     fn new(num_insts: usize) -> Self {
@@ -466,7 +472,21 @@ impl Facts {
             bits_undo: Vec::new(),
             compares: FxHashMap::default(),
             compares_undo: Vec::new(),
+            either: FxHashSet::default(),
+            either_undo: Vec::new(),
         }
+    }
+
+    /// Notes that `a` or `b` holds.
+    fn either(&mut self, a: V, b: V) {
+        let pair = (a.min(b), a.max(b));
+        if a != b && self.either.insert(pair) {
+            self.either_undo.push(pair);
+        }
+    }
+
+    fn one_of(&self, a: V, b: V) -> bool {
+        self.either.contains(&(a.min(b), a.max(b)))
     }
 }
 
@@ -931,6 +951,11 @@ impl Module {
                 self.learn(repl, a, false, facts, depth - 1);
                 self.learn(repl, b, false, facts, depth - 1);
             }
+            // One term of an `or` that holds holds (the arm above takes
+            // one that does not).
+            Op::Bin(Bin::Or, a, b) if holds => {
+                facts.either(resolve(repl, a), resolve(repl, b));
+            }
             Op::Bin(Bin::Xor, a, b) => {
                 let (a, b) = (resolve(repl, a), resolve(repl, b));
                 let (x, k) = match (self.int_k(a), self.int_k(b)) {
@@ -939,6 +964,44 @@ impl Module {
                     _ => return,
                 };
                 self.learn(repl, x, holds != (k != 0), facts, depth - 1);
+            }
+            // A bit chosen by a bit (as `select(c, t, false)` is `c & t`).
+            Op::Select(c, t, f) if self.int_bits(self.insts[i as usize].ty) == Some(1) => {
+                let (c, t, f) = (resolve(repl, c), resolve(repl, t), resolve(repl, f));
+                let (kt, kf) = (self.int_k(t).map(|k| k.1), self.int_k(f).map(|k| k.1));
+                match (holds, kt, kf) {
+                    (true, Some(0), _) => {
+                        self.learn(repl, c, false, facts, depth - 1);
+                        self.learn(repl, f, true, facts, depth - 1);
+                    }
+                    (true, _, Some(0)) => {
+                        self.learn(repl, c, true, facts, depth - 1);
+                        self.learn(repl, t, true, facts, depth - 1);
+                    }
+                    (true, Some(1), _) => facts.either(c, f),
+                    (false, Some(1), _) => {
+                        self.learn(repl, c, false, facts, depth - 1);
+                        self.learn(repl, f, false, facts, depth - 1);
+                    }
+                    (false, _, Some(1)) => {
+                        self.learn(repl, c, true, facts, depth - 1);
+                        self.learn(repl, t, false, facts, depth - 1);
+                    }
+                    // !c & f does not hold: c, or not f.
+                    (false, Some(0), _) => {
+                        if let V::Inst(n) = f
+                            && let Op::Bin(Bin::Xor, x, y) = self.insts[n as usize].op
+                        {
+                            let (x, y) = (resolve(repl, x), resolve(repl, y));
+                            match (self.int_k(x), self.int_k(y)) {
+                                (None, Some((1, 1))) => facts.either(c, x),
+                                (Some((1, 1)), None) => facts.either(c, y),
+                                _ => {}
+                            }
+                        }
+                    }
+                    _ => {}
+                }
             }
             // The comparison itself and its opposite, both canonicalised so
             // flipped operands (`b > a` vs `a < b`) hit the same entry.
@@ -957,6 +1020,25 @@ impl Module {
                 }
             }
             _ => {}
+        }
+    }
+
+    /// [`FACTS`]: the value of instruction `i` where one of each pair in
+    /// `facts.either` holds, if that says it.
+    fn with_either(&self, facts: &Facts, i: u32, yes: V) -> Option<V> {
+        match self.insts[i as usize].op {
+            Op::Bin(Bin::Or, a, b) if facts.one_of(a, b) => Some(yes),
+            // c ? t : t & b, c ? t : (b ? t : _), where c or b holds: t.
+            Op::Select(c, t, V::Inst(f)) => match self.insts[f as usize].op {
+                Op::Bin(Bin::And, x, y)
+                    if (x == t && facts.one_of(c, y)) || (y == t && facts.one_of(c, x)) =>
+                {
+                    Some(t)
+                }
+                Op::Select(b, x, _) if x == t && facts.one_of(c, b) => Some(t),
+                _ => None,
+            },
+            _ => None,
         }
     }
 
@@ -2502,13 +2584,13 @@ impl Module {
         let (yes, no) = (self.bool(true), self.bool(false));
         enum Step {
             Enter(usize),
-            Leave(usize, usize, usize),
+            Leave(usize, usize, usize, usize),
         }
         let mut steps = vec![Step::Enter(0)];
         while let Some(step) = steps.pop() {
             let b = match step {
                 Step::Enter(b) => b,
-                Step::Leave(known_mark, bits_mark, cmp_mark) => {
+                Step::Leave(known_mark, bits_mark, cmp_mark, either_mark) => {
                     for (hash, idx) in known_undo.drain(known_mark..) {
                         known.remove(hash, idx);
                     }
@@ -2518,12 +2600,16 @@ impl Module {
                     for k in facts.compares_undo.drain(cmp_mark..) {
                         facts.compares.remove(&k);
                     }
+                    for pair in facts.either_undo.drain(either_mark..) {
+                        facts.either.remove(&pair);
+                    }
                     continue;
                 }
             };
             let known_mark = known_undo.len();
             let bits_mark = facts.bits_undo.len();
             let cmp_mark = facts.compares_undo.len();
+            let either_mark = facts.either_undo.len();
             // Reached from one block alone, by one side of its branch: the
             // condition is that side's, here and in every block below.
             if passes & FACTS != 0
@@ -2597,6 +2683,13 @@ impl Module {
                 }
                 if passes & FOLD != 0
                     && let Some(v) = self.simplify(i, &mut changed, &ff, may_nf.as_deref())
+                {
+                    repl[i as usize] = Some(v);
+                    changed = true;
+                    continue;
+                }
+                if !facts.either.is_empty()
+                    && let Some(v) = self.with_either(&facts, i, yes)
                 {
                     repl[i as usize] = Some(v);
                     changed = true;
@@ -2761,7 +2854,7 @@ impl Module {
                 let c = if has_bits { known_bit(&facts.bits, c) } else { c };
                 self.blocks[b].term = Some(Term::CondBr(c, t, f));
             }
-            steps.push(Step::Leave(known_mark, bits_mark, cmp_mark));
+            steps.push(Step::Leave(known_mark, bits_mark, cmp_mark, either_mark));
             for &c in tree.children[b].iter().rev() {
                 steps.push(Step::Enter(c));
             }
