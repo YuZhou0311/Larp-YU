@@ -1602,6 +1602,8 @@ struct Store {
     /// Bytes dropped that the system may count still: submissions started
     /// and the frame at the drop, the bytes.
     going: VecDeque<(u64, u64, u64)>,
+    /// Bytes in `going`, so a trim does not walk every retired texture.
+    going_bytes: u64,
     /// The frame of the last look at the card's memory ([`Store::trim`]).
     looked: Option<u64>,
     /// The kept-side ceiling at that look (zero without a budget).
@@ -1687,17 +1689,22 @@ impl Store {
     /// is kept. The card is queried once a frame. The ceiling is enforced
     /// at every keep because a frame can release tens of textures.
     fn trim(&mut self) {
-        if self.kept.is_empty() {
+        if self.kept.is_empty() && self.going.is_empty() {
             return;
         }
-        let frame = crate::frame::current();
+        self.trim_at(crate::frame::current(), crate::host::finished());
+    }
+
+    fn trim_at(&mut self, frame: u64, finished: u64) {
         if self.looked == Some(frame) {
             self.trim_to_limit(frame);
             return;
         }
         self.looked = Some(frame);
-        let finished = crate::host::finished();
-        self.going.retain(|&(started, at, _)| finished < started || frame < at + GOING_FRAMES);
+        self.prune_going(finished, frame);
+        if self.kept.is_empty() {
+            return;
+        }
         let Some(f) = crate::cardmem::figures() else {
             premise(KEPT_NO_BUDGET, || "the system reports no budget for the card's memory: nothing is kept".into());
             self.limit = 0;
@@ -1706,16 +1713,28 @@ impl Store {
         };
         self.limit = kept_limit(f.target(), kept_cap());
         self.trim_to_limit(frame);
-        let going: u64 = self.going.iter().map(|g| g.2).sum();
         let asked = f.used.saturating_add(f.reserve()).saturating_sub(f.target());
         if asked == 0 {
             return;
         }
         let Some([heaps, taken]) = crate::texheap::bytes() else { return };
-        let mut free = heaps.saturating_sub(taken) + going;
+        let mut free = heaps.saturating_sub(taken).saturating_add(self.going_bytes);
         while free < asked {
             let Some(bytes) = self.drop_oldest(frame) else { break };
             free += bytes;
+        }
+    }
+
+    /// Removes completed retirements from the FIFO prefix. Submission serials and
+    /// frame numbers are monotonic, so a pending front entry means no later
+    /// entry can have expired yet.
+    fn prune_going(&mut self, finished: u64, frame: u64) {
+        while let Some(&(started, at, bytes)) = self.going.front() {
+            if finished < started || frame < at.saturating_add(GOING_FRAMES) {
+                break;
+            }
+            self.going.pop_front();
+            self.going_bytes = self.going_bytes.saturating_sub(bytes);
         }
     }
 
@@ -1734,11 +1753,88 @@ impl Store {
         let s = self.by_name.remove(&name)?;
         self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
         self.going.push_back((crate::host::started(), frame, s.bytes));
+        self.going_bytes = self.going_bytes.saturating_add(s.bytes);
         add(DROPPED, 1);
         add(DROPPED_BYTES, s.bytes);
         crate::cardmem::add(crate::cardmem::KEPT_DROPPED, 1);
         crate::cardmem::add(crate::cardmem::KEPT_DROPPED_BYTES, s.bytes);
         Some(s.bytes)
+    }
+}
+
+#[cfg(test)]
+mod going_tests {
+    use super::{Store, GOING_FRAMES};
+
+    #[test]
+    fn trim_retires_completed_entries_even_when_no_mips_are_kept() {
+        let mut store = Store::default();
+        store.going.extend([(1, 7, 10), (4, 8, 20), (5, 9, 30)]);
+        store.going_bytes = 60;
+
+        store.trim_at(20, 0);
+        assert_eq!(store.going.len(), 3);
+        assert_eq!(store.going_bytes, 60);
+
+        store.trim_at(20, 5);
+        assert!(store.going.is_empty());
+        assert_eq!(store.going_bytes, 0);
+    }
+
+    #[test]
+    fn trim_waits_for_submission_completion_and_frame_grace_before_retiring() {
+        let mut store = Store::default();
+        store.going.extend([(2, 10, 64), (3, 11, 128)]);
+        store.going_bytes = 192;
+
+        store.trim_at(10 + GOING_FRAMES - 1, 2);
+        assert_eq!(store.going.len(), 2);
+        assert_eq!(store.going_bytes, 192);
+
+        store.trim_at(10 + GOING_FRAMES, 2);
+        assert_eq!(store.going.len(), 1);
+        assert_eq!(store.going_bytes, 128);
+
+        store.trim_at(11 + GOING_FRAMES, 3);
+        assert!(store.going.is_empty());
+        assert_eq!(store.going_bytes, 0);
+    }
+
+    #[test]
+    #[ignore = "manual stress benchmark; not a frame-time measurement"]
+    fn benchmark_pending_retirement_queue_scan() {
+        use std::collections::VecDeque;
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        const ENTRIES: usize = 65_536;
+        const ITERATIONS: usize = 250;
+
+        let mut old = VecDeque::with_capacity(ENTRIES);
+        let mut new = Store::default();
+        for started in 1..=ENTRIES as u64 {
+            old.push_back((started, 0, 64));
+            new.going.push_back((started, 0, 64));
+        }
+        new.going_bytes = ENTRIES as u64 * 64;
+
+        let before = Instant::now();
+        for _ in 0..ITERATIONS {
+            old.retain(|&(started, at, _)| 0 < started || 100 < at + GOING_FRAMES);
+            black_box(old.iter().map(|entry| entry.2).sum::<u64>());
+        }
+        let old_elapsed = before.elapsed();
+
+        let before = Instant::now();
+        for _ in 0..ITERATIONS {
+            new.prune_going(0, 100);
+            black_box(new.going_bytes);
+        }
+        let new_elapsed = before.elapsed();
+
+        eprintln!(
+            "pending queue entries={ENTRIES}, iterations={ITERATIONS}, old={old_elapsed:?}, new={new_elapsed:?}"
+        );
     }
 }
 
