@@ -397,6 +397,117 @@ pub(crate) struct Framed {
     why: u8,
 }
 
+/// Objects ready for release. Keep the common single-object case inline,
+/// avoiding a temporary heap allocation for every immediately retired view.
+enum Ready {
+    None,
+    One(Ended),
+    Many(Vec<Ended>),
+}
+
+impl Ready {
+    /// Reserves the whole releasable prefix before collecting it under `ORDER`.
+    /// Zero and one item stay inline.
+    fn with_capacity(capacity: usize) -> Self {
+        if capacity > 1 {
+            Self::Many(Vec::with_capacity(capacity))
+        } else {
+            Self::None
+        }
+    }
+
+    fn push(&mut self, ended: Ended) {
+        let current = std::mem::replace(self, Self::None);
+        *self = match current {
+            Self::None => Self::One(ended),
+            Self::One(first) => Self::Many(vec![first, ended]),
+            Self::Many(mut batch) => {
+                batch.push(ended);
+                Self::Many(batch)
+            }
+        };
+    }
+}
+
+#[cfg(test)]
+mod ready_tests {
+    use super::{Ended, Order, Ready, SetInner, WAITING_MOST};
+    use std::collections::BTreeSet;
+
+    #[test]
+    fn one_ready_object_stays_inline() {
+        let mut ready = Ready::None;
+        ready.push(Ended::Set(SetInner::default()));
+        assert!(matches!(ready, Ready::One(_)));
+    }
+
+    #[test]
+    fn multiple_ready_objects_promote_to_a_batch() {
+        let mut ready = Ready::None;
+        ready.push(Ended::Set(SetInner::default()));
+        ready.push(Ended::Set(SetInner::default()));
+        assert!(matches!(ready, Ready::Many(batch) if batch.len() == 2));
+    }
+
+    #[test]
+    fn preallocated_ready_batch_does_not_grow_while_filling() {
+        let count = 4096;
+        let mut ready = Ready::with_capacity(count);
+        let (pointer, capacity) = match &ready {
+            Ready::Many(batch) => (batch.as_ptr(), batch.capacity()),
+            _ => panic!("a multi-item reservation is a batch"),
+        };
+
+        for _ in 0..count {
+            ready.push(Ended::Set(SetInner::default()));
+        }
+
+        assert!(
+            matches!(ready, Ready::Many(batch) if batch.len() == count && batch.capacity() == capacity && batch.as_ptr() == pointer)
+        );
+    }
+
+    #[test]
+    fn ready_keeps_the_prefix_at_or_after_the_oldest_live_list() {
+        let ended = (0..4)
+            .map(|stamp| (stamp, Ended::Set(SetInner::default())))
+            .collect();
+        let mut order = Order {
+            serial: 4,
+            live: BTreeSet::from([2]),
+            ended,
+        };
+
+        let ready = order.ready();
+
+        assert!(matches!(ready, Ready::Many(batch) if batch.len() == 2));
+        assert_eq!(
+            order.ended.iter().map(|(stamp, _)| *stamp).collect::<Vec<_>>(),
+            [2, 3]
+        );
+    }
+
+    #[test]
+    fn ready_releases_the_whole_65537_item_prefix_with_one_reserved_batch() {
+        let count = WAITING_MOST + 1;
+        let ended = (0..count)
+            .map(|stamp| (stamp as u64, Ended::Set(SetInner::default())))
+            .collect();
+        let mut order = Order {
+            serial: count as u64,
+            live: BTreeSet::from([count as u64]),
+            ended,
+        };
+
+        let ready = order.ready();
+
+        assert!(
+            matches!(ready, Ready::Many(batch) if batch.len() == count && batch.capacity() >= count)
+        );
+        assert!(order.ended.is_empty());
+    }
+}
+
 /// The count of lists made live, the live lists, and what ended and waits
 /// for them ([`Live`], [`retire`]; the module notes, "The order of lists").
 /// The serial is given and the stamp read under this lock, which is what
@@ -419,13 +530,17 @@ static ORDER: Mutex<Order> = Mutex::new(Order { serial: 0, live: BTreeSet::new()
 impl Order {
     /// What may be given back now: what ended with a stamp below every
     /// live list's serial (no list that could have found it is live).
-    fn ready(&mut self) -> Vec<Ended> {
+    fn ready(&mut self) -> Ready {
         let oldest = self.live.first().copied().unwrap_or(u64::MAX);
-        let mut ready = Vec::new();
-        while self.ended.front().is_some_and(|(stamp, _)| *stamp < oldest) {
-            if let Some((_, ended)) = self.ended.pop_front() {
-                ready.push(ended);
-            }
+        // `ended` is stamped in increasing serial order, so ready items are a prefix.
+        let ready_count = self.ended.partition_point(|(stamp, _)| *stamp < oldest);
+        let mut ready = Ready::with_capacity(ready_count);
+        for _ in 0..ready_count {
+            let (_, ended) = self
+                .ended
+                .pop_front()
+                .expect("the releasable prefix was counted");
+            ready.push(ended);
         }
         ready
     }
@@ -510,11 +625,12 @@ fn retire_all(ended: impl IntoIterator<Item = Ended>) {
 /// Lets go the ended views and sets no live list can find any more: a
 /// burst (a sweep's, #889: 65,537 waited at once) on the releasing thread,
 /// not on the thread that records or submits.
-fn let_go(ready: Vec<Ended>) {
-    if ready.len() >= REAPED_FROM {
-        crate::host::reap_now(0, ready);
-    } else {
-        drop(ready);
+fn let_go(ready: Ready) {
+    match ready {
+        Ready::None => {}
+        Ready::One(ended) => drop(ended),
+        Ready::Many(ready) if ready.len() >= REAPED_FROM => crate::host::reap_now(0, ready),
+        Ready::Many(ready) => drop(ready),
     }
 }
 
