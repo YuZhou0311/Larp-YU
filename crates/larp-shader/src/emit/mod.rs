@@ -319,6 +319,10 @@ pub fn w32_barrier_opt() -> bool {
 ///   which half has a lane (where every lane has one).
 ///   64 one read for one place of a buffer the program cannot change,
 ///   over the blocks above it.
+///   128 hoists loop-invariant pure ops and immutable loads out of natural loops.
+///   256 eliminates redundant intra-block TGSM barriers (`LARP_W32_BARRIER_OPT`).
+///   512 merges contiguous provably non-wrapping scalar `rawBufferLoad.f32`
+///   calls into wide loads.
 ///
 /// Part of the translation: the shader cache keys on it (`larp-gpu`'s
 /// does).
