@@ -1223,6 +1223,57 @@ mod tests {
         assert_eq!(nvidia_shadow_policy(H, "compute", Some("0"), Some(62147), true, true), NvidiaShadowPolicy::SkipByOverride);
         assert_eq!(nvidia_shadow_policy("07c93bfb77fecebb", "compute", Some("0"), Some(61664), true, true), NvidiaShadowPolicy::UseO3);
     }
+
+    #[test]
+    fn purple_outline_shaders_sanitize_math_and_gate_has_obj() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace");
+        let ps = std::fs::read_to_string(dir.join("7c649c422f6208e4.pixel.hlsl"))
+            .expect("read 7c649c422f6208e4.pixel.hlsl");
+        assert!(ps.contains("isfinite(_c3087) ? _c3087 : 0.0f"));
+        assert!(ps.contains("isfinite(_c3088) ? _c3088 : 0.0f"));
+        assert!(ps.contains("isfinite(_c3086) ? _c3086 : 0.0f"));
+        assert!(!ps.contains("max(_c3087, 0.0f)"));
+        assert!(!ps.contains("max(_c3088, 0.0f)"));
+        assert!(!ps.contains("max(_c3086, 0.0f)"));
+        assert!(ps.contains("safe_log2(_201)"));
+
+        for name in ["b96880482a17f632.compute.hlsl", "c4183d3cbee28e8e.compute.hlsl"] {
+            let cs = std::fs::read_to_string(dir.join(name)).expect("read compute shader");
+            assert!(cs.contains("has_obj = (vis.y & 0xffffu) != 0u"));
+            assert!(!cs.contains("has_obj ? uav("));
+            assert!(!cs.contains("1e-12f"));
+            assert!(cs.contains("isfinite("));
+        }
+
+        let cs_classify = std::fs::read_to_string(dir.join("b96880482a17f632.compute.hlsl"))
+            .expect("read b96880482a17f632.compute.hlsl");
+        assert!(cs_classify.contains("if (vis.y == 0u || !has_obj) return false;"));
+
+        let cs_resolve = std::fs::read_to_string(dir.join("c4183d3cbee28e8e.compute.hlsl"))
+            .expect("read c4183d3cbee28e8e.compute.hlsl");
+        assert!(cs_resolve.contains("if (has_obj) {"));
+        assert!(cs_resolve.contains("safe_rsqrt("));
+        assert!(cs_resolve.contains("safe_sqrt("));
+
+        let safe_rsqrt = |l: f32| -> f32 {
+            let r = if l > 0.0 && l.is_finite() { l.sqrt().recip() } else { 0.0 };
+            if r.is_finite() { r } else { 0.0 }
+        };
+        assert!((safe_rsqrt(1e-20_f32) - 1e10_f32).abs() < 1.0);
+        for bad in [0.0_f32, -0.0_f32, -1.0_f32, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(safe_rsqrt(bad).to_bits(), 0);
+        }
+
+        let sanitize_lut_input = |v: f32| -> f32 {
+            let c = if v.is_finite() { v } else { 0.0 };
+            let x = 0.003105052_f32 + c;
+            if x > 0.0 && x.is_finite() { x.log2() } else { -126.0 }
+        };
+        assert!((sanitize_lut_input(-0.001_f32) - (0.002105052_f32).log2()).abs() < 1e-6);
+        assert_eq!(sanitize_lut_input(-0.01_f32).to_bits(), (-126.0_f32).to_bits());
+        assert!(sanitize_lut_input(f32::NAN).is_finite());
+        assert!(sanitize_lut_input(f32::INFINITY).is_finite());
+    }
 }
 
 #[cfg(test)]

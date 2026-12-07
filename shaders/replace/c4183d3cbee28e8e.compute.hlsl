@@ -151,6 +151,8 @@ uint4 table_cbv(uint e, uint row)
 float cb_float(uint slot, uint off) { return asfloat(srv(slot).Load(at(slot, off))); }
 
 float mul_legacy(float a, float b) { precise float p = a * b; return (a == 0.0f || b == 0.0f) ? 0.0f : p; }
+float safe_rsqrt(precise float l) { precise float r = (l > 0.0f && isfinite(l)) ? rsqrt(l) : 0.0f; return isfinite(r) ? r : 0.0f; }
+float safe_sqrt(precise float x) { return (x > 0.0f && isfinite(x)) ? sqrt(x) : 0.0f; }
 float f16lo(uint w) { return f16tof32(w & 0xffffu); }
 float f16hi(uint w) { return f16tof32(w >> 16u); }
 float ubyte(uint w, uint k) { return float((w >> (8u * k)) & 0xffu); }   // v_cvt_f32_ubyte<k>
@@ -229,7 +231,7 @@ float3 octahedral(precise float x, precise float y)
     precise float y2 = ((0.0f <= y) ? -t : t) + y;
     precise float x2 = ((0.0f <= x) ? -t : t) + x;
     precise float l = mad(z, z, mad(x2, x2, mul_legacy(y2, y2)));
-    precise float r = rsqrt(l);
+    precise float r = safe_rsqrt(l);
     precise float3 n = float3(mul_legacy(x2, r), mul_legacy(y2, r), mul_legacy(r, z));
     return n;
 }
@@ -574,7 +576,7 @@ void apply_decal(Bindings g, Pixel p, uint d, bool one_decal, inout Blend acc)
     v100 = mad(v84, p.nv.z, v100);
     l69 = mad(v96, v96, l69);
     l69 = mad(v100, v100, l69);
-    l69 = rsqrt(l69);
+    l69 = safe_rsqrt(l69);
     precise float o86 = mul_legacy(l69, v85);
     precise float o87 = mul_legacy(l69, v96);
     precise float o84 = mul_legacy(l69, v100);
@@ -729,114 +731,119 @@ void main(uint3 group_id : SV_GroupID, uint t : SV_GroupIndex)
         precise float ndc_x = mad(fx + fx, s32, -1.0f);      // v16 at 0x160
         if (vis.y != 0u) {
             // 0x174-0x37c.
-            uint obj = (vis.y & 0xffffu) - 1u;
-            uint inst = vis.y >> 16u;
-            uint instances = table_slot(table0, 1376u), objects = table_slot(table0, 3456u);
-            uint key_views = table_slot(table0, 960u);
-            uint4 c1 = table_cbv(cbv, 1u);
+            bool has_obj = (vis.y & 0xffffu) != 0u;
             precise float s20 = cb_float(consts, 0x28u), s21 = cb_float(consts, 0x2cu), s22 = cb_float(consts, 0x30u);
             precise float s34 = cb_float(consts, 0x44u), s35 = cb_float(consts, 0x48u);
             precise float s8 = cb_float(consts, 0x08u), s9 = cb_float(consts, 0x0cu), s10 = cb_float(consts, 0x10u);
             precise float s11 = cb_float(consts, 0x14u), s12 = cb_float(consts, 0x18u), s13 = cb_float(consts, 0x1cu);
             precise float s14 = cb_float(consts, 0x20u), s15 = cb_float(consts, 0x24u);
             precise float gx = s34 * (s32 * (fx + 0.5f)), gy = s35 * (s33 * (fy + 0.5f));   // v_mul_f32
-            nv = octahedral(mad(asfloat(0x3c008081u), float(vis.z >> 24u), -1.0f),
-                            mad(asfloat(0x3c008081u), float(vis.w >> 24u), -1.0f));
-            uint inst28 = srv(instances).Load(at(instances, inst * 48u + 28u));
-            uint fields = uav(objects).Load(at(objects, obj * 12u + 8u));
-            uint key = srv(instances).Load(at(instances, inst * 48u + 32u)) & 0xffffu;
             precise float depth = tex(table_slot(table0, 2368u)).Load(int3(uint(gx), uint(gy), 0)).x;
-            uint mask_set = (fields & c1.x) >> (firstbitlow(c1.x) & 31u);
-            uint view = srv(key_views).Load(at(key_views, key * 8u));
-            const float k24 = asfloat(0x33800001u);
-            precise float bz = float(vis.z & 0xffffffu), bw = float(vis.w & 0xffffffu);
-            precise float b0 = saturate(mul_legacy(k24, bz));                      // v14
-            precise float b1 = saturate(mul_legacy(k24, bw));                      // v12
-            precise float b2 = saturate(mul_legacy(-bz, k24) + 1.0f) - b1;         // v13
-            uint part = (fields & c1.y) >> (firstbitlow(c1.y) & 31u);              // v11
             precise float vx = mad(s20, ndc_x, mad(ndc_y, s21, s22));             // v21
-            precise float vy = mad(s13, ndc_x, mad(s14, ndc_y, s15));             // v22
-            precise float vz = mad(s10, ndc_x, mad(s11, ndc_y, s12));             // v23
-            precise float vs = mul_legacy(s8, 1.0f / ((s9 + 1.0f) - depth));      // v24
+            precise float vy = mad(s13, ndc_x, mad(ndc_y, s14, s15));             // v22
+            precise float vz = mad(s10, ndc_x, mad(ndc_y, s11, s12));             // v23
+            precise float vs_denom = (s9 + 1.0f) - depth;
+            precise float vs = (vs_denom != 0.0f && isfinite(vs_denom)) ? mul_legacy(s8, 1.0f / vs_denom) : 0.0f;      // v24
             view_vec = float3(mul_legacy(vs, vx), mul_legacy(vs, vy), mul_legacy(vs, vz));
-            has_view = true;
+            has_view = all(isfinite(view_vec));
 
-            if (!(key == 0u || view == 0xffffffffu || 63u < mask_set)) {
-                // 0x384-0x1530: the triangle's position and normal at the pixel.
-                uint w0 = uav(objects).Load(at(objects, obj * 12u));
-                uint w1 = uav(objects).Load(at(objects, obj * 12u + 4u));
-                uint3 idx = triangle_indices(w0, vis.x & 0x7ffffu);
-                Vertices v;
-                v.slot = heap_slot(w1 << 5u);
-                ByteAddressBuffer vb = srv_nu(v.slot);
-                v.pos_word = vb.Load(at(v.slot, 0u));
-                v.val_word = vb.Load(at(v.slot, 4u));
-                v.nrm_word = vb.Load(at(v.slot, 8u));
-                v.qbase = 0.0f; v.qorder = 0u; v.qscale = 0.0f;
-                if ((v.pos_word & 31u) == 2u) {
-                    uint4 qw = vb.Load4(at(v.slot, 96u));
-                    v.qbase = asfloat(qw.xyz); v.qorder = qw.w;
-                    v.qscale = asfloat(vb.Load3(at(v.slot, 112u)));
-                }
-                float3 p0 = vertex_position(v, idx.x), p1 = vertex_position(v, idx.y), p2 = vertex_position(v, idx.z);
-                float3 n0 = vertex_normal(v, idx.x), n1 = vertex_normal(v, idx.y), n2 = vertex_normal(v, idx.z);
-                precise float3 pos, nrm;
-                [unroll] for (uint c = 0u; c < 3u; c++) {
-                    pos[c] = mad(p2[c], b2, mad(p1[c], b1, mul_legacy(p0[c], b0)));
-                    nrm[c] = mad(n2[c], b2, mad(n1[c], b1, mul_legacy(n0[c], b0)));
-                }
-                p.pos = pos;
-                has_pos = true;
-                // 0x1580-0x18a8: the vertex value, at the first vertex three times.
-                float a0 = vertex_value(v, idx.x), a1 = vertex_value(v, idx.x), a2 = vertex_value(v, idx.x);
-                alpha = mad(a2, b2, mad(a1, b1, mul_legacy(a0, b0)));
+            if (has_obj) {
+                uint obj = (vis.y & 0xffffu) - 1u;
+                uint inst = vis.y >> 16u;
+                uint instances = table_slot(table0, 1376u), objects = table_slot(table0, 3456u);
+                uint key_views = table_slot(table0, 960u);
+                uint4 c1 = table_cbv(cbv, 1u);
+                nv = octahedral(mad(asfloat(0x3c008081u), float(vis.z >> 24u), -1.0f),
+                                mad(asfloat(0x3c008081u), float(vis.w >> 24u), -1.0f));
+                uint inst28 = srv(instances).Load(at(instances, inst * 48u + 28u));
+                uint fields = uav(objects).Load(at(objects, obj * 12u + 8u));
+                uint key = srv(instances).Load(at(instances, inst * 48u + 32u)) & 0xffffu;
+                uint mask_set = (fields & c1.x) >> (firstbitlow(c1.x) & 31u);
+                uint view = srv(key_views).Load(at(key_views, key * 8u));
+                const float k24 = asfloat(0x33800001u);
+                precise float bz = float(vis.z & 0xffffffu), bw = float(vis.w & 0xffffffu);
+                precise float b0 = saturate(mul_legacy(k24, bz));                      // v14
+                precise float b1 = saturate(mul_legacy(k24, bw));                      // v12
+                precise float b2 = saturate(mul_legacy(-bz, k24) + 1.0f) - b1;         // v13
+                uint part = (fields & c1.y) >> (firstbitlow(c1.y) & 31u);              // v11
 
-                if (0.0f < alpha) {
-                    live = true;
-                    // 0x18b0-0x19fc: the target's colour and the material byte in its w.
-                    precise float4 c = rwtex(table_slot(table1, 352u))[xy];
-                    uint m = uint(mul_legacy(asfloat(0x437f0000u), c.w));
-                    col = float4(to_linear(c.x), to_linear(c.y), to_linear(c.z), c.w);
-                    uint m5 = m & 31u, m28 = m & 28u;
-                    uint f19 = 0u;
-                    if (!(m28 == 0u || m28 == 4u || m28 == 8u || (m & 15u) == 12u)) {
-                        f19 = 0x2000u;
-                        if (m5 != 29u) f19 = (m5 - 21u < 2u && 7u < m5 - 13u) ? 0x400u : 0u;
+                if (!(key == 0u || view == 0xffffffffu || 63u < mask_set)) {
+                    // 0x384-0x1530: the triangle's position and normal at the pixel.
+                    uint w0 = uav(objects).Load(at(objects, obj * 12u));
+                    uint w1 = uav(objects).Load(at(objects, obj * 12u + 4u));
+                    uint3 idx = triangle_indices(w0, vis.x & 0x7ffffu);
+                    Vertices v;
+                    v.slot = heap_slot(w1 << 5u);
+                    ByteAddressBuffer vb = srv_nu(v.slot);
+                    v.pos_word = vb.Load(at(v.slot, 0u));
+                    v.val_word = vb.Load(at(v.slot, 4u));
+                    v.nrm_word = vb.Load(at(v.slot, 8u));
+                    v.qbase = 0.0f; v.qorder = 0u; v.qscale = 0.0f;
+                    if ((v.pos_word & 31u) == 2u) {
+                        uint4 qw = vb.Load4(at(v.slot, 96u));
+                        v.qbase = asfloat(qw.xyz); v.qorder = qw.w;
+                        v.qscale = asfloat(vb.Load3(at(v.slot, 112u)));
                     }
-                    blend_ok = f19 == 0u;
+                    float3 p0 = vertex_position(v, idx.x), p1 = vertex_position(v, idx.y), p2 = vertex_position(v, idx.z);
+                    float3 n0 = vertex_normal(v, idx.x), n1 = vertex_normal(v, idx.y), n2 = vertex_normal(v, idx.z);
+                    precise float3 pos, nrm;
+                    [unroll] for (uint c = 0u; c < 3u; c++) {
+                        pos[c] = mad(p2[c], b2, mad(p1[c], b1, mul_legacy(p0[c], b0)));
+                        nrm[c] = mad(n2[c], b2, mad(n1[c], b1, mul_legacy(n0[c], b0)));
+                    }
+                    p.pos = pos;
+                    has_pos = true;
+                    // 0x1580-0x18a8: the vertex value, at the first vertex three times.
+                    float a0 = vertex_value(v, idx.x), a1 = vertex_value(v, idx.x), a2 = vertex_value(v, idx.x);
+                    alpha = mad(a2, b2, mad(a1, b1, mul_legacy(a0, b0)));
 
-                    // 0x1a00-0x1c24.
-                    uint rec20 = table_slot(table0, 32u), rec180 = table_slot(table0, 384u), views = table_slot(table0, 1280u);
-                    p.onepart = part != 1u ? 1.0f : 0.0f;
-                    p.part_off = 0x5cu * part;
-                    precise float nl = rsqrt(mad(nrm.z, nrm.z, mad(nrm.x, nrm.x, mul_legacy(nrm.y, nrm.y))));
-                    p.ng = float3(mul_legacy(nl, nrm.x), mul_legacy(nl, nrm.y), mul_legacy(nl, nrm.z));
-                    uint ri = srv(rec20).Load(at(rec20, (inst28 >> 16u) * 416u + 356u));
-                    precise float4 nb = rwtex(table_slot(table1, 320u))[xy];   // .y, .z, .w (dmask 0xe)
-                    precise float3 rec = asfloat(srv(rec180).Load3(at(rec180, ri * 60u)));
-                    uint4 vmask = srv(views).Load4(at(views, view * 1472u + (mask_set << 4u) + 448u));
-                    first_decal = srv(views).Load(at(views, view * 1472u + 160u));
-                    uint e6 = uint(mul_legacy(asfloat(0x437f0000u), nb.y));
-                    uint e20 = uint(mul_legacy(asfloat(0x437f0000u), nb.z));
-                    uint e27 = uint(mul_legacy(asfloat(0x437f0000u), nb.w));
-                    e6 = (e20 << 8u) | e6;
-                    e20 = (e27 << 16u) | e6;
-                    precise float qx = mad(K4095, float(e6 & 0xfffu), -1.0f);
-                    precise float qy = mad(K4095, float((e20 >> 12u) & 0xfffu), -1.0f);
-                    precise float qz = (1.0f - abs(qx)) - abs(qy);   // v29
-                    precise float qt = saturate(-qz);
-                    precise float qy2 = ((0.0f <= qy) ? -qt : qt) + qy;   // v47
-                    precise float qx2 = ((0.0f <= qx) ? -qt : qt) + qx;   // v35
-                    precise float ql = rsqrt(mad(qz, qz, mad(qx2, qx2, mul_legacy(qy2, qy2))));   // v49
-                    nb_y = mul_legacy(qy2, ql); nb_x2 = qx2; nb_z = qz; nb_r = ql;
-                    p.mask_off = (mask_set << 2u) + 0xc0u;
-                    precise float3 rcp_ = float3(1.0f / rec.x, 1.0f / rec.y, 1.0f / rec.z);
-                    p.rc = rcp_;
-                    precise float3 dc_ = float3(col.x - rcp_.x, col.y - rcp_.y, col.z - rcp_.z);
-                    p.dc = dc_;
-                    masks = tile_mask & vmask;
-                    p.view = view;
-                    p.nv = nv;
+                    if (0.0f < alpha) {
+                        live = true;
+                        // 0x18b0-0x19fc: the target's colour and the material byte in its w.
+                        precise float4 c = rwtex(table_slot(table1, 352u))[xy];
+                        uint m = uint(mul_legacy(asfloat(0x437f0000u), c.w));
+                        col = float4(to_linear(c.x), to_linear(c.y), to_linear(c.z), c.w);
+                        uint m5 = m & 31u, m28 = m & 28u;
+                        uint f19 = 0u;
+                        if (!(m28 == 0u || m28 == 4u || m28 == 8u || (m & 15u) == 12u)) {
+                            f19 = 0x2000u;
+                            if (m5 != 29u) f19 = (m5 - 21u < 2u && 7u < m5 - 13u) ? 0x400u : 0u;
+                        }
+                        blend_ok = f19 == 0u;
+
+                        // 0x1a00-0x1c24.
+                        uint rec20 = table_slot(table0, 32u), rec180 = table_slot(table0, 384u), views = table_slot(table0, 1280u);
+                        p.onepart = part != 1u ? 1.0f : 0.0f;
+                        p.part_off = 0x5cu * part;
+                        precise float nl = safe_rsqrt(mad(nrm.z, nrm.z, mad(nrm.x, nrm.x, mul_legacy(nrm.y, nrm.y))));
+                        p.ng = float3(mul_legacy(nl, nrm.x), mul_legacy(nl, nrm.y), mul_legacy(nl, nrm.z));
+                        uint ri = srv(rec20).Load(at(rec20, (inst28 >> 16u) * 416u + 356u));
+                        precise float4 nb = rwtex(table_slot(table1, 320u))[xy];   // .y, .z, .w (dmask 0xe)
+                        precise float3 rec = asfloat(srv(rec180).Load3(at(rec180, ri * 60u)));
+                        uint4 vmask = srv(views).Load4(at(views, view * 1472u + (mask_set << 4u) + 448u));
+                        first_decal = srv(views).Load(at(views, view * 1472u + 160u));
+                        uint e6 = uint(mul_legacy(asfloat(0x437f0000u), nb.y));
+                        uint e20 = uint(mul_legacy(asfloat(0x437f0000u), nb.z));
+                        uint e27 = uint(mul_legacy(asfloat(0x437f0000u), nb.w));
+                        e6 = (e20 << 8u) | e6;
+                        e20 = (e27 << 16u) | e6;
+                        precise float qx = mad(K4095, float(e6 & 0xfffu), -1.0f);
+                        precise float qy = mad(K4095, float((e20 >> 12u) & 0xfffu), -1.0f);
+                        precise float qz = (1.0f - abs(qx)) - abs(qy);   // v29
+                        precise float qt = saturate(-qz);
+                        precise float qy2 = ((0.0f <= qy) ? -qt : qt) + qy;   // v47
+                        precise float qx2 = ((0.0f <= qx) ? -qt : qt) + qx;   // v35
+                        precise float ql = safe_rsqrt(mad(qz, qz, mad(qx2, qx2, mul_legacy(qy2, qy2))));   // v49
+                        nb_y = mul_legacy(qy2, ql); nb_x2 = qx2; nb_z = qz; nb_r = ql;
+                        p.mask_off = (mask_set << 2u) + 0xc0u;
+                        precise float3 rcp_ = float3(1.0f / rec.x, 1.0f / rec.y, 1.0f / rec.z);
+                        p.rc = rcp_;
+                        precise float3 dc_ = float3(col.x - rcp_.x, col.y - rcp_.y, col.z - rcp_.z);
+                        p.dc = dc_;
+                        masks = tile_mask & vmask;
+                        p.view = view;
+                        p.nv = nv;
+                    }
                 }
             }
         }
@@ -936,7 +943,7 @@ void main(uint3 group_id : SV_GroupID, uint t : SV_GroupIndex)
         }
         precise float e2 = mul_legacy(q26, pv8), e4 = mul_legacy(q25, pv8), e10 = mad(q21, pv8, 1.0f), e18 = mul_legacy(q23, pv8);
         pv8 = 1.0f - pv8;
-        precise float el = rsqrt(mad(e18, e18, mad(e10, e10, mad(e4, e4, mul_legacy(e2, e2)))));
+        precise float el = safe_rsqrt(mad(e18, e18, mad(e10, e10, mad(e4, e4, mul_legacy(e2, e2)))));
         precise float qx = mul_legacy(el, e2), qy = mul_legacy(el, e4), qz = mul_legacy(el, e18), qw = mul_legacy(e10, el);
         precise float f22 = mul_legacy(qx, r16), f21 = mul_legacy(qy, r9), f23 = mul_legacy(qz, r17);
         precise float f10 = mad(qy, r17, -f22), f21b = mad(qz, r16, -f21), f22b = mad(qx, r9, -f23);
@@ -960,10 +967,14 @@ void main(uint3 group_id : SV_GroupID, uint t : SV_GroupIndex)
     // turned normal over the quad.
     uint cb2 = table_slot(table0, 736u);
     precise float s4 = cb_float(cb2, 0x620u), s2 = cb_float(cb2, 0x6c0u), s3 = cb_float(cb2, 0x6c4u);
-    precise float f24 = 1.0f / (s3 - s2);
+    precise float ds = s3 - s2;
+    precise float f24 = (ds != 0.0f && isfinite(ds)) ? (1.0f / ds) : 0.0f;
+    if (!isfinite(f24)) f24 = 0.0f;
     precise float3 own = float3(r16, r17, r9);
     precise float3 l0 = quad_turned(p.quad, own), l1 = quad_turned(p.quad + 1u, own), l2 = quad_turned(p.quad + 2u, own);
-    precise float hr = 1.0f / ((abs(r17) + abs(r16)) + abs(r9));
+    precise float l1sum = (abs(r17) + abs(r16)) + abs(r9);
+    precise float hr = (l1sum > 0.0f && isfinite(l1sum)) ? (1.0f / l1sum) : 0.0f;
+    if (!isfinite(hr)) hr = 0.0f;
     precise float k3 = mul_legacy(r16, hr), k4 = mul_legacy(r17, hr), k10 = saturate(mul_legacy(r9, -hr));
     k3 = (0.0f <= k3) ? k10 : -k10;
     k4 = (0.0f <= k4) ? k10 : -k10;
@@ -1005,26 +1016,26 @@ void main(uint3 group_id : SV_GroupID, uint t : SV_GroupIndex)
     precise float u9 = mul_legacy(rv, s4p);
     precise float u22 = mad(-cb_, acc.a20, w22);
     ol = mad(ox2, ox2, ol);
-    u12 = sqrt(u12);
+    u12 = safe_sqrt(u12);
     u9 = min(asfloat(0x3e3851ecu), u9);
     ol = mad(oz_, oz_, ol);
-    u2 = sqrt(u2);
+    u2 = safe_sqrt(u2);
     precise float f8 = blend_ok ? pv8 : 0.0f;
-    precise float u13 = sqrt(u22);
+    precise float u13 = safe_sqrt(u22);
     precise float u21 = 1.0f - u12;
-    precise float u14 = sqrt(u9);
+    precise float u14 = safe_sqrt(u9);
     u2 = 1.0f - u2;
-    precise float orr = rsqrt(ol);
+    precise float orr = safe_rsqrt(ol);
     precise float u9b = 1.0f - u13;
-    precise float o12 = sqrt(u2);
+    precise float o12 = safe_sqrt(u2);
     precise float u2b = u14 + acc.a11;
     precise float h14 = mul_legacy(0.5f, oz_);
     precise float h18 = mul_legacy(0.5f, orr);
-    precise float o9 = sqrt(u9b);
+    precise float o9 = safe_sqrt(u9b);
     precise float o11 = saturate(1.0f - u2b);
     precise float enc_z = mad(h14, orr, 0.5f);   // v2
     precise float enc_y = mad(h18, oy2, 0.5f);   // v3
-    precise float o13 = sqrt(u21);
+    precise float o13 = safe_sqrt(u21);
     precise float enc_x = mad(h18, ox2, 0.5f);   // v4
 
     // 0x3130-0x3360: the six targets, read and written in place.
