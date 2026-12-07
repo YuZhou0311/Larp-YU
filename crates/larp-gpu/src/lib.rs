@@ -124,6 +124,7 @@ mod texlevels;
 mod tdr;
 mod texture;
 mod titleviews;
+mod vrs;
 pub mod planes;
 mod stall;
 pub mod streamed;

@@ -6847,6 +6847,21 @@ impl Host {
         DEVICE.get_or_init(|| self.device.cast().ok()).as_ref()
     }
 
+    /// The host GPU's variable rate shading support (`D3D12_OPTIONS6`); logged once.
+    pub(crate) fn vrs_caps(&self) -> crate::vrs::VrsCaps {
+        static CAPS: OnceLock<crate::vrs::VrsCaps> = OnceLock::new();
+        *CAPS.get_or_init(|| {
+            let caps = crate::vrs::VrsCaps::query(&self.device);
+            tracing::info!(
+                tier = caps.tier,
+                tile_size = caps.tile_size,
+                additional_rates = caps.additional_rates,
+                "host device: variable rate shading"
+            );
+            caps
+        })
+    }
+
     /// Whether the host GPU supports the depth bounds test; logged once.
     pub(crate) fn depth_bounds(&self) -> bool {
         static BOUNDS: OnceLock<bool> = OnceLock::new();

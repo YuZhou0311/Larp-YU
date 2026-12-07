@@ -405,6 +405,13 @@ pub(crate) struct State {
     blend: Option<[f32; 4]>,
     stencil: Option<u32>,
     depth_bounds: Option<[f32; 2]>,
+    /// The shading rate and combiners the title set (`crate::vrs`).
+    vrs_rate: Option<(u32, Option<[u32; 2]>)>,
+    /// The shading-rate image the title set (its address; 0: none).
+    vrs_image: Option<usize>,
+    /// The host resource bound for [`Self::vrs_image`] (downsampled, if it had
+    /// to be): bound again as it is after a cut, with no second downsample.
+    vrs_bound: Option<ID3D12Resource>,
     /// The quad sample mask the title set since it last set a pipeline
     /// ([`State::set_quad_mask`]); none: the pipeline's own sample mask on all
     /// four pixels of the quad. A host list that continues this one after a
@@ -2250,6 +2257,9 @@ impl State {
             blend,
             stencil,
             depth_bounds,
+            vrs_rate,
+            vrs_image,
+            vrs_bound,
             quad_mask,
             quad_classed,
             quad_bits,
@@ -2309,6 +2319,9 @@ impl State {
         *blend = None;
         *stencil = None;
         *depth_bounds = None;
+        *vrs_rate = None;
+        *vrs_image = None;
+        *vrs_bound = None;
         *quad_mask = None;
         *quad_classed = None;
         *quad_bits = 0;
@@ -2816,6 +2829,60 @@ impl State {
         crate::draw::depth_bounds(list, min, max);
     }
 
+    pub(crate) fn set_shading_rate(&mut self, list: &HostList, base_rate: u32, combiners: Option<[u32; 2]>) {
+        if !crate::vrs::active() {
+            return;
+        }
+        self.vrs_rate = Some((base_rate, combiners));
+        crate::vrs::set_shading_rate(list, base_rate, combiners);
+    }
+
+    pub(crate) fn set_shading_rate_image(&mut self, list: &HostList, resource: crate::object::This) {
+        if !crate::vrs::active() {
+            return;
+        }
+        let addr = resource as usize;
+        self.vrs_image = Some(addr);
+        self.shading_rate_image(list, addr);
+    }
+
+    /// The size of the bound render target (else depth), for how many host
+    /// tiles a shading-rate image must cover; the first viewport's if none is
+    /// bound.
+    fn target_size(&self) -> Option<(u32, u32)> {
+        let bound = self.targets.iter().copied().find(|&a| a != 0).or((self.depth != 0).then_some(self.depth));
+        if let Some(addr) = bound
+            && let Some((copy, _)) = crate::resource::host_side(addr as crate::object::This)
+        {
+            // SAFETY: a plain query on a live resource.
+            let desc = unsafe { copy.texture.GetDesc() };
+            if desc.Width > 0 && desc.Height > 0 && desc.Width <= u64::from(u32::MAX) {
+                return Some((desc.Width as u32, desc.Height));
+            }
+        }
+        self.viewports.first().and_then(|vp| {
+            let w = vp.Width.round() as i64;
+            let h = vp.Height.round() as i64;
+            (w > 0 && h > 0).then_some((w as u32, h as u32))
+        })
+    }
+
+    fn shading_rate_image(&mut self, list: &HostList, resource: usize) {
+        const SHADING_RATE_SOURCE: u32 = 0x100_0000;
+        let copy = crate::resource::host_side(resource as crate::object::This).map(|(copy, _)| copy);
+        if let Some(copy) = &copy {
+            list.uses(resource as crate::object::This, copy, SHADING_RATE_SOURCE);
+        }
+        let (downsampled, bound) = crate::vrs::set_shading_rate_image(list, copy.as_ref(), self.target_size());
+        self.vrs_bound = bound;
+        if downsampled {
+            // The downsample pass set its own heap, compute root signature and pipeline.
+            self.host_pipeline = 0;
+            self.host_roots[1] = 0;
+            self.host_heaps = [0; 2];
+        }
+    }
+
     /// Work of the layer's recorded on the host list set its own compute root signature and
     /// pipeline (`crate::rt`): the next dispatch sets the title's again.
     pub(crate) fn host_compute_lost(&mut self) {
@@ -2883,6 +2950,14 @@ impl State {
         }
         if let Some([min, max]) = self.depth_bounds {
             crate::draw::depth_bounds(list, min, max);
+        }
+        if let Some((rate, combiners)) = self.vrs_rate {
+            crate::vrs::set_shading_rate(list, rate, combiners);
+        }
+        if let Some(bound) = &self.vrs_bound {
+            crate::vrs::rebind_shading_rate_image(list, bound);
+        } else if let Some(image) = self.vrs_image {
+            self.shading_rate_image(list, image);
         }
     }
 
