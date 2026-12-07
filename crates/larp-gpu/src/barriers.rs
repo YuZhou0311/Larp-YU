@@ -1171,29 +1171,32 @@ pub(crate) struct Transition {
 /// [`transition_runs`] allows. A title texture is driven by enhanced
 /// barriers alone.
 pub(crate) fn title_transitions(list: &HostList, transitions: &[Transition]) {
+    thread_local! {
+        static RECORDS: std::cell::RefCell<Vec<TextureRecord>> = Default::default();
+    }
     if transitions.is_empty() {
         return;
     }
-    let mut records: Vec<TextureRecord> =
-        Vec::with_capacity(transitions.len().min(MOST_RECORDS as usize));
-    for run in transition_runs(transitions) {
-        records.clear();
-        records.extend(run.iter().map(|t| TextureRecord {
-            sync: [SYNC_ALL, SYNC_ALL],
-            access: [ACCESS_COMMON, ACCESS_COMMON],
-            layout: [state_layout(t.before), state_layout(t.after)],
-            resource: t.resource,
-            sub: [t.subresource, 0, 0, 0, 0, 0],
-            flags: 0,
-            _pad: 0,
-        }));
-        let group = Group {
-            kind: GROUP_TEXTURE,
-            count: records.len() as u32,
-            records: records.as_ptr().cast(),
-        };
-        title_groups(list, 1, std::ptr::from_ref(&group).cast());
-    }
+    RECORDS.with_borrow_mut(|records| {
+        for run in transition_runs(transitions) {
+            records.clear();
+            records.extend(run.iter().map(|t| TextureRecord {
+                sync: [SYNC_ALL, SYNC_ALL],
+                access: [ACCESS_COMMON, ACCESS_COMMON],
+                layout: [state_layout(t.before), state_layout(t.after)],
+                resource: t.resource,
+                sub: [t.subresource, 0, 0, 0, 0, 0],
+                flags: 0,
+                _pad: 0,
+            }));
+            let group = Group {
+                kind: GROUP_TEXTURE,
+                count: records.len() as u32,
+                records: records.as_ptr().cast(),
+            };
+            title_groups(list, 1, std::ptr::from_ref(&group).cast());
+        }
+    });
 }
 
 /// `transitions` cut, in order, into runs that each name a texture at most
