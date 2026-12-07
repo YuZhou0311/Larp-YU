@@ -120,21 +120,64 @@ mod imp {
     }
 
     fn module(dll: &str) -> Option<usize> {
+        module_with(dll, |name| {
+            // System32 only: never pick up a same-named DLL from the current folder or PATH.
+            // SAFETY: NUL-terminated DLL name; only allow-listed system DLLs get here.
+            let handle = unsafe {
+                LoadLibraryExA(
+                    name.as_ptr().cast(),
+                    std::ptr::null_mut(),
+                    LOAD_LIBRARY_SEARCH_SYSTEM32,
+                )
+            };
+            handle as usize
+        })
+    }
+
+    /// Looks up `dll` in [`MODULES`], dropping the mutex before invoking `load`
+    /// so OS loader locks never contend with unrelated cached lookups.
+    fn module_with(dll: &str, load: impl FnOnce(&CString) -> usize) -> Option<usize> {
         let key = dll.to_ascii_lowercase();
-        let mut cache = MODULES.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(&m) = cache.get(&key) {
-            return Some(m);
+        {
+            let cache = MODULES.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(&m) = cache.get(&key) {
+                return Some(m);
+            }
         }
         let name = CString::new(key.as_str()).ok()?;
-        // System32 only: never pick up a same-named DLL from the current folder or PATH.
-        // SAFETY: NUL-terminated DLL name; only allow-listed system DLLs get here.
-        let handle = unsafe {
-            LoadLibraryExA(
-                name.as_ptr().cast(),
-                std::ptr::null_mut(),
-                LOAD_LIBRARY_SEARCH_SYSTEM32,
-            )
-        } as usize;
-        (handle != 0).then(|| *cache.entry(key).or_insert(handle))
+        let handle = load(&name);
+        if handle == 0 {
+            return None;
+        }
+        let mut cache = MODULES.lock().unwrap_or_else(|e| e.into_inner());
+        Some(*cache.entry(key).or_insert(handle))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn module_with_drops_cache_lock_during_load_and_caches_handle() {
+            let key = "__larp_test_synthetic_lock_check__.dll";
+            let h1 = module_with(key, |cstr| {
+                assert_eq!(cstr.to_str().unwrap(), key);
+                assert!(
+                    MODULES.try_lock().is_ok(),
+                    "MODULES lock must not be held while loading DLL"
+                );
+                0x1234_5678
+            });
+            assert_eq!(h1, Some(0x1234_5678));
+
+            let mut loaded_again = false;
+            let h2 = module_with("__LARP_TEST_SYNTHETIC_LOCK_CHECK__.DLL", |_| {
+                loaded_again = true;
+                0x9999
+            });
+            assert_eq!(h2, Some(0x1234_5678));
+            assert!(!loaded_again);
+            assert_eq!(module_with("__larp_test_missing__.dll", |_| 0), None);
+        }
     }
 }
