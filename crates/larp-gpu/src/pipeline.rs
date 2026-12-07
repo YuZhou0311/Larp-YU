@@ -272,23 +272,18 @@ impl Shader {
 
     /// A pixel program's quad mask variant, made on first use: its translation
     /// that begins by killing the pixels the draw's quad sample mask leaves out
-    /// and is depth-tested after it runs
-    /// (`larp_shader::emit::translate_quad_masked`). None for other stages, for
-    /// a program that does not translate, and for one whose code is a
-    /// replacement's (a replacement has no variant): its draws with a quad
-    /// sample mask are drawn whole. Each is said once.
+    /// The program's quad mask variant: a pixel program whose lanes outside
+    /// the draw's quad sample mask are discarded (`USER_QUAD_MASK`) while the
+    /// quad stays intact for derivatives
+    /// (`larp_shader::emit::translate_quad_masked`). None for other stages or
+    /// a program whose console code does not translate. Replaced pixel programs
+    /// still translate their quad-masked variant so quad-masked draws discard
+    /// disabled pixels instead of shading every pixel of the quad whole.
     pub(crate) fn quad_translated(&self) -> Option<&Translated> {
         timed(
             &self.quad,
             || {
-                if self.stage != "pixel" || self.translated()?.replaced {
-                    if self.stage == "pixel" {
-                        tracing::warn!(
-                            hash = %self.hash,
-                            "quad mask variant: none for a replaced pixel program, its draws with a quad sample \
-                             mask are drawn whole"
-                        );
-                    }
+                if self.stage != "pixel" {
                     return None;
                 }
                 let zone = larp_tracy::zone!("shader translation (quad mask variant)", "{}", self.hash);
