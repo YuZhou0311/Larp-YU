@@ -1513,8 +1513,11 @@ pub(crate) fn ended_count() -> u64 {
 pub(crate) fn sweep_stale_kept() -> usize {
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{Duration, Instant};
     static LAST_ENDED: AtomicU64 = AtomicU64::new(0);
+    static LAST_SWEEP: Mutex<Option<Instant>> = Mutex::new(None);
     static PENDING: Mutex<Option<(u64, Vec<u32>)>> = Mutex::new(None);
+    const SWEEP_INTERVAL: Duration = Duration::from_secs(2);
 
     let ready_generations = {
         let mut pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
@@ -1535,6 +1538,16 @@ pub(crate) fn sweep_stale_kept() -> usize {
             let ended = ENDED_COUNT.load(Ordering::Acquire);
             if ended == LAST_ENDED.load(Ordering::Relaxed) {
                 return 0;
+            }
+            {
+                let mut last = LAST_SWEEP.lock().unwrap_or_else(|e| e.into_inner());
+                let now = Instant::now();
+                if let Some(prev) = *last
+                    && now.saturating_duration_since(prev) < SWEEP_INTERVAL
+                {
+                    return 0;
+                }
+                *last = Some(now);
             }
             LAST_ENDED.store(ended, Ordering::Relaxed);
 

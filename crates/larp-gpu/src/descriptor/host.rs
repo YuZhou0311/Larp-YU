@@ -113,6 +113,22 @@ impl<T> KeptStore<T> {
         map.insert(index, res)
     }
 
+    /// Static slot indices (`index < count`) that currently hold a kept
+    /// resource, so stale-slot sweeps visit only populated slots instead of
+    /// scanning the entire descriptor heap (up to 1.2M+ slots).
+    fn static_indices(&self, count: u32) -> Vec<u32> {
+        let mut indices = Vec::new();
+        for stripe in &self.stripes {
+            let map = stripe.0.lock().unwrap_or_else(|e| e.into_inner());
+            for &index in map.keys() {
+                if index < count {
+                    indices.push(index);
+                }
+            }
+        }
+        indices
+    }
+
     #[cfg(test)]
     fn release_range(&self, at: u32, end: u32) -> Vec<T> {
         let from = at as usize;
@@ -1697,7 +1713,7 @@ impl HostHeap {
             return 0;
         }
         let mut cleared = 0usize;
-        for index in 0..self.count {
+        for index in self.kept.static_indices(self.count) {
             let made = self.made[index as usize].load(std::sync::atomic::Ordering::Relaxed);
             if !is_stale_table_made(made, generations) {
                 continue;
