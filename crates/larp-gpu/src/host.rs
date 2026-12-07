@@ -14116,11 +14116,30 @@ pub(crate) fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
 }
 
 const BUFFERS: u32 = 2;
+/// Triple-buffered `FLIP_DISCARD` back buffer count when `dlssfg` frame
+/// generation is enabled so `Present(0, 0)` on `present_queue` never stalls
+/// for a full VBlank behind DWM holding the previous front buffer.
+const FG_BUFFERS: u32 = 3;
 
-/// The swap chain's back buffers: [`BUFFERS`], or more where Streamline's
-/// frame generation owns it (`crate::slfg::buffers`).
+fn buffers_for(slfg_ready: bool, slfg_buffers: u32, dlssfg_asked: u32) -> u32 {
+    if slfg_ready {
+        slfg_buffers
+    } else if dlssfg_asked > 0 {
+        FG_BUFFERS
+    } else {
+        BUFFERS
+    }
+}
+
+/// The swap chain's back buffers: [`BUFFERS`], [`FG_BUFFERS`] when frame
+/// generation is enabled, or more where Streamline's frame generation owns it
+/// (`crate::slfg::buffers`).
 fn buffers() -> u32 {
-    if crate::slfg::ready() { crate::slfg::buffers() } else { BUFFERS }
+    buffers_for(
+        crate::slfg::ready(),
+        if crate::slfg::ready() { crate::slfg::buffers() } else { BUFFERS },
+        crate::dlssfg::asked_count(),
+    )
 }
 
 /// Whether the swap chain was made to present without waiting for the
@@ -17445,7 +17464,16 @@ mod initialized_host_tests {
 }
 #[cfg(test)]
 mod present_queue_sync_tests {
-    use super::{PresentFenceWait, PresentRetiring, classify_present_fence_poll};
+    use super::{BUFFERS, FG_BUFFERS, PresentFenceWait, PresentRetiring, buffers_for, classify_present_fence_poll};
+
+    #[test]
+    fn buffers_for_uses_triple_buffering_for_frame_generation() {
+        assert_eq!(buffers_for(false, 4, 0), BUFFERS);
+        assert_eq!(buffers_for(false, 4, 1), FG_BUFFERS);
+        assert_eq!(buffers_for(false, 4, 3), FG_BUFFERS);
+        assert_eq!(buffers_for(true, 4, 0), 4);
+        assert_eq!(buffers_for(true, 4, 1), 4);
+    }
 
     #[test]
     fn classify_present_fence_distinguishes_reached_removed_and_pending() {
