@@ -85,6 +85,8 @@ struct Memory {
     heaps: HashMap<usize, HeapRun>,
     /// The frame the faults were last read in.
     frame: u64,
+    /// Reused scratch space for fault pages read at each frame boundary.
+    fault_pages: Vec<u32>,
     /// The frame now, for `Numbered::used`.
     now: u64,
     /// Pages asked for this frame that are not the title's memory.
@@ -276,6 +278,7 @@ impl Memory {
             handed: 0,
             heaps: HashMap::new(),
             frame: u64::MAX,
+            fault_pages: Vec::with_capacity(MEMORY_FAULTS as usize - 1),
             now: crate::frame::current(),
             refused: Default::default(),
         })
@@ -513,31 +516,32 @@ impl Memory {
     /// The pages shaders found empty since the last frame: each gets its
     /// copy now.
     fn take_faults(&mut self) {
-        let mut pages = Vec::new();
+        self.fault_pages.clear();
         for i in 1..MEMORY_FAULTS as usize {
             // SAFETY: inside the faults' mapping; the GPU may be writing, a
             // number missed now is written again next frame.
             let at = unsafe { self.faults.1.add(i) };
             // SAFETY: as above.
             let page = unsafe { at.read_volatile() };
+            record_fault_page(&mut self.fault_pages, page);
             if page != 0 {
-                pages.push(page);
                 // SAFETY: as above.
                 unsafe { at.write_volatile(0) };
             }
         }
-        if !pages.is_empty() {
+        if !self.fault_pages.is_empty() {
             // Each is an access that read 0 or was dropped.
             static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
             if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 50 {
                 tracing::warn!(
-                    pages = pages.len(),
-                    first = format_args!("{:#x}", u64::from(pages[0]) * PAGE),
+                    pages = self.fault_pages.len(),
+                    first = format_args!("{:#x}", u64::from(self.fault_pages[0]) * PAGE),
                     "title memory by address: shaders touched pages that had no copy (those accesses read 0 or were dropped); the copies are made now"
                 );
             }
         }
-        for page in pages {
+        for i in 0..self.fault_pages.len() {
+            let page = self.fault_pages[i];
             let _ = self.map(u64::from(page) * PAGE);
         }
     }
@@ -547,6 +551,14 @@ impl Memory {
     fn name(&mut self, address: u64) {
         let _ = self.map(address);
         let _ = self.map((address & !(CELL - 1)) + CELL);
+    }
+}
+
+/// Records a nonzero page in the reusable per-frame fault scratch buffer.
+#[inline]
+fn record_fault_page(pages: &mut Vec<u32>, page: u32) {
+    if page != 0 {
+        pages.push(page);
     }
 }
 
@@ -818,6 +830,29 @@ mod tests {
     /// A numbered copy another holder still has (the table that hands it
     /// out, a list that reads it) keeps its number however long ago it was
     /// named: its pages stay as shaders reach them.
+    #[test]
+    fn fault_page_scratch_handles_maximum_faults_without_reallocation() {
+        let mut pages = Vec::with_capacity(MEMORY_FAULTS as usize - 1);
+        let capacity = pages.capacity();
+
+        for frame in 0..8 {
+            pages.clear();
+            for page in 1..MEMORY_FAULTS {
+                record_fault_page(&mut pages, page);
+            }
+            record_fault_page(&mut pages, 0);
+
+            assert_eq!(pages.len(), MEMORY_FAULTS as usize - 1);
+            assert_eq!(pages.first(), Some(&1));
+            assert_eq!(pages.last(), Some(&(MEMORY_FAULTS - 1)));
+            assert_eq!(
+                pages.capacity(),
+                capacity,
+                "frame {frame} must not grow the scratch buffer"
+            );
+        }
+    }
+
     #[test]
     fn a_numbered_copy_another_holder_has_keeps_its_number() {
         for holders in [2, 3, 64] {
