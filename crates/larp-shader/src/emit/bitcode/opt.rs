@@ -2485,17 +2485,10 @@ impl Module {
         true
     }
 
-    /// Whether `i` is a root SRV load of one of the host's immutable descriptor
-    /// lookup tables (`SLOT_TABLES`, `SLOT_SHIFTS`, `SLOT_STRIDES`). These root
-    /// raw buffers are always bound, hardware bounds-checked, and read-only for
-    /// the entire shader, so they are always safe to hoist out of any loop.
-    fn is_host_table_read(&self, i: u32, ff: &FixedFuncs) -> bool {
-        self.fixed_read(i, false, ff)
-    }
-
-    /// [`LICM`]: hoists loop-invariant pure ops, immutable host-table reads
-    /// (`SLOT_TABLES`/`SLOT_SHIFTS`/`SLOT_STRIDES`), and non-speculative
-    /// read-only loads out of natural loops.
+    /// [`LICM`]: hoists loop-invariant pure ops, immutable buffer reads
+    /// (`SLOT_TABLES`/`SLOT_SHIFTS`/`SLOT_STRIDES`, plus any buffer load when
+    /// the shader stores to no buffer), and non-speculative read-only loads
+    /// out of natural loops.
     ///
     /// When a loop has a single outside predecessor that enters conditionally
     /// (`CondBr(c, header, skip)`), lazily splits a dedicated preheader block on
@@ -2717,13 +2710,13 @@ impl Module {
                 {
                     return false;
                 }
-                // Host immutable descriptor tables (t252/t253/t255) are always bound,
-                // bounds-checked, and read-only, so they may hoist from any loop block.
-                // Arbitrary reads (heap buffers, textures, LDS) hoist strictly
-                // non-speculatively from the loop header into an entry-only preheader.
-                let safe_read = self.is_host_table_read(i, ff)
-                    || (guaranteed_on_entry
-                        && (loop_read_only || (fixed_every && self.fixed_read(i, true, ff))));
+                // Immutable buffer reads (`SLOT_TABLES`/`SLOT_SHIFTS`/`SLOT_STRIDES` always,
+                // plus any buffer load when the shader stores to no buffer) are hardware
+                // bounds-checked and read-only for the whole shader, so they hoist cleanly
+                // into the loop preheader. Texture fetches, LDS loads, and buffer reads in
+                // buffer-writing shaders hoist strictly non-speculatively from the header.
+                let safe_read = self.fixed_read(i, fixed_every, ff)
+                    || (guaranteed_on_entry && loop_read_only);
                 if !safe_read {
                     return false;
                 }
