@@ -6726,6 +6726,14 @@ struct RelayFetch {
 /// [`late_helper`].
 fn relay_worker() {
     frame_thread();
+    // SAFETY: elevating this event-driven GPU completion lander prevents OS
+    // scheduling delays from cascading into frame-time spikes.
+    unsafe {
+        use windows::Win32::System::Threading::{
+            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+        };
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+    }
     let Some(host) = host() else {
         return;
     };

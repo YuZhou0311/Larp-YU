@@ -1362,6 +1362,16 @@ unsafe impl Send for NgxFeature {}
 // SAFETY: as above.
 unsafe impl Sync for NgxFeature {}
 
+/// Serializes DXGI swap-chain backbuffer acquisition, `present_queue`
+/// submission, `Present()` calls, and `before_resize()` WITHOUT requiring
+/// `PRESENTING` to stay locked across blocking DXGI `Present()` calls.
+///
+/// Strict lock ordering invariant (deadlock-free): always acquire
+/// `PRESENT_CALL` BEFORE `PRESENTING` whenever both are needed. The hot
+/// path of [`present`] acquires only `PRESENTING` and never waits on a
+/// `Present()` in flight on [`pacer`].
+static PRESENT_CALL: Mutex<()> = Mutex::new(());
+
 static PRESENTING: Mutex<Option<Presenting>> = Mutex::new(None);
 
 /// Told when [`Presenting::frames`] gains or drains a frame.
@@ -1773,26 +1783,27 @@ impl Presenting {
         self.present_retiring.push((self.present_sent, thing));
     }
 
-    /// Shows one picture from `pictures`: copies/composites into the swap
-    /// chain's current back buffer on `present_queue`, then calls `Present`.
-    fn show_pictures(
+    /// Records and submits one picture copy/composite onto `present_queue`,
+    /// returning the swap chain to `Present` after `PRESENTING` is released.
+    /// Caller must hold `PRESENT_CALL`.
+    fn queue_show(
         &mut self,
         host: &Host,
         pictures: &Arc<Pictures>,
         window: ([u32; 2], DXGI_FORMAT),
         shown: Shown,
         wait_gen: Option<u64>,
-    ) {
+    ) -> Option<IDXGISwapChain3> {
         let source = match shown {
             Shown::Kept => &pictures.kept,
             Shown::Generated(i) => &pictures.generated[i],
         };
-        // SAFETY: our swap chain.
+        // SAFETY: our swap chain; serialized by `PRESENT_CALL`.
         let back = unsafe {
             let index = self.swap_chain.GetCurrentBackBufferIndex();
             self.swap_chain.GetBuffer::<ID3D12Resource>(index)
         };
-        let Ok(back) = back else { return };
+        let Ok(back) = back else { return None };
         let (size, format) = window;
         // Copied where it has the window's size, drawn stretched where not.
         let whole = [pictures.made_for.0, pictures.made_for.1] == size
@@ -1836,20 +1847,32 @@ impl Presenting {
         if ran {
             // Keep `pictures` (and any overlay upload buffer) alive until `present_queue` finishes reading them.
             self.retire_present(Box::new((pictures.clone(), panel)));
-            self.present();
+            Some(self.swap_chain.clone())
+        } else {
+            None
         }
     }
 
-    fn present(&self) {
-        let _zone = larp_tracy::zone!("frame generation: swap chain Present");
-        // SAFETY: our swap chain, whose current buffer a list on the queue writes.
-        crate::host::presented(unsafe { self.swap_chain.Present(0, crate::host::present_flags()) });
-        PRESENTED.fetch_add(1, Relaxed);
+    /// Shows one picture from `pictures`: copies/composites into the swap
+    /// chain's current back buffer on `present_queue`, then calls `Present`.
+    /// Caller must hold `PRESENT_CALL`.
+    fn show_pictures(
+        &mut self,
+        host: &Host,
+        pictures: &Arc<Pictures>,
+        window: ([u32; 2], DXGI_FORMAT),
+        shown: Shown,
+        wait_gen: Option<u64>,
+    ) {
+        if let Some(sc) = self.queue_show(host, pictures, window, shown, wait_gen) {
+            present_swap_chain(&sc);
+        }
     }
 
-    /// Finishes a pending frame immediately: drops any remaining generated
-    /// pictures and presents its title picture (`Kept`).
-    fn finish_frame(&mut self, host: &Host, frame: PendingFrame) {
+    /// Pops and prepares a pending frame for immediate `Kept` presentation:
+    /// drops any remaining generated pictures and queues `Kept` on `present_queue`.
+    /// Caller must hold `PRESENT_CALL`.
+    fn queue_finish_frame(&mut self, host: &Host, frame: PendingFrame, wait_gen: Option<u64>) -> Option<IDXGISwapChain3> {
         let skipped = if frame.started {
             frame.waiting.iter().filter(|(_, s)| matches!(s, Shown::Generated(_))).count() as u64
         } else {
@@ -1861,7 +1884,18 @@ impl Presenting {
         let needs_kept = !frame.started || frame.waiting.iter().any(|(_, s)| *s == Shown::Kept);
         if needs_kept {
             LATE.fetch_add(1, Relaxed);
-            self.show_pictures(host, &frame.pictures, frame.window, Shown::Kept, Some(frame.gen_value));
+            self.queue_show(host, &frame.pictures, frame.window, Shown::Kept, wait_gen)
+        } else {
+            None
+        }
+    }
+
+    /// Finishes a pending frame immediately: drops any remaining generated
+    /// pictures and presents its title picture (`Kept`). Caller must hold `PRESENT_CALL`.
+    fn finish_frame(&mut self, host: &Host, frame: PendingFrame) {
+        let wait = (!frame.started).then_some(frame.gen_value);
+        if let Some(sc) = self.queue_finish_frame(host, frame, wait) {
+            present_swap_chain(&sc);
         }
     }
 
@@ -2512,6 +2546,15 @@ pub(crate) fn present(
         // Off, and nothing of ours is left.
         return false;
     }
+    // Serializing `Present()` on a dedicated mutex keeps `PRESENTING` unlocked
+    // while DXGI blocks inside `Present()`. Acquire `PRESENT_CALL` up front only
+    // when turning FG off (`switch` flushes pending frames) or when `plain`
+    // forces an immediate fallback flush.
+    let mut _present_call = if target.1 == 0 || plain {
+        Some(held(&PRESENT_CALL))
+    } else {
+        None
+    };
     let mut presenting = held(&PRESENTING);
     let _zone = larp_tracy::zone!("frame generation: present");
     let each = switch(&mut presenting, host, swap_chain, (window, format), target);
@@ -2533,15 +2576,24 @@ pub(crate) fn present(
         WAITING.notify_all();
         return false;
     }
-    // Cap queued title frames at 3 without blocking the title thread: if CPU
-    // runs 3 frames ahead (or a fence stalls), flush the oldest frame right
-    // away so `present()` can never stall behind `pacer()`.
-    while p.frames.len() >= 3 {
-        if let Some(oldest) = p.frames.pop_front() {
-            p.finish_frame(host, oldest);
-            WAITING.notify_all();
+    // Cap queued title frames at 3 without holding PRESENTING across Present():
+    // if CPU runs 3 frames ahead, follow strict PRESENT_CALL -> PRESENTING lock order.
+    if p.frames.len() >= 3 {
+        if _present_call.is_none() {
+            drop(presenting);
+            _present_call = Some(held(&PRESENT_CALL));
+            presenting = held(&PRESENTING);
+        }
+        if let Some(p) = presenting.as_mut() {
+            while p.frames.len() >= 3 {
+                if let Some(oldest) = p.frames.pop_front() {
+                    p.finish_frame(host, oldest);
+                    WAITING.notify_all();
+                }
+            }
         }
     }
+    let Some(p) = presenting.as_mut() else { return false };
     p.window = (window, format);
     TITLE_FRAMES.fetch_add(1, Relaxed);
     let now = Instant::now();
@@ -2550,18 +2602,29 @@ pub(crate) fn present(
     }
     let inputs = held(&SUBMITTED).take();
     // Why this frame is presented as it is, if it is.
-    let aside = |p: &mut Presenting, counter: &AtomicU64| {
-        p.flush_all(host);
-        p.wait();
+    let aside = |mut presenting: std::sync::MutexGuard<'_, Option<Presenting>>,
+                 mut call: Option<std::sync::MutexGuard<'_, ()>>,
+                 counter: &AtomicU64| {
+        if call.is_none() {
+            drop(presenting);
+            call = Some(held(&PRESENT_CALL));
+            presenting = held(&PRESENTING);
+        }
+        if let Some(p) = presenting.as_mut() {
+            p.flush_all(host);
+            p.wait();
+            p.anew = true;
+            p.earlier = None;
+        }
         counter.fetch_add(1, Relaxed);
-        p.anew = true;
-        p.earlier = None;
+        drop(presenting);
+        drop(call);
         false
     };
     if plain {
-        return aside(p, &STEPPED_ASIDE);
+        return aside(presenting, _present_call, &STEPPED_ASIDE);
     }
-    let Some(inputs) = inputs else { return aside(p, &NO_INPUTS) };
+    let Some(inputs) = inputs else { return aside(presenting, _present_call, &NO_INPUTS) };
     let Some(view) = inputs.camera.as_ref().and_then(|camera| View::of(camera, &inputs)) else {
         static SAID: AtomicBool = AtomicBool::new(false);
         if !SAID.swap(true, Relaxed) {
@@ -2574,7 +2637,7 @@ pub(crate) fn present(
                  are presented as they are (said once; counted)"
             );
         }
-        return aside(p, &NO_CAMERA);
+        return aside(presenting, _present_call, &NO_CAMERA);
     };
     {
         static SAID: AtomicBool = AtomicBool::new(false);
@@ -2609,7 +2672,7 @@ pub(crate) fn present(
         },
     };
     if p.refused == Some(wanted) {
-        return aside(p, failed);
+        return aside(presenting, _present_call, failed);
     }
     let Some(pictures) = p.pictures_for(size, format, each as usize, over) else {
         give_up(
@@ -2617,7 +2680,7 @@ pub(crate) fn present(
             format_args!("no textures for the generated frames"),
             || None,
         );
-        return aside(p, failed);
+        return aside(presenting, _present_call, failed);
     };
     let reset = p.anew || inputs.reset || p.earlier.is_none();
     let earlier = p.earlier.unwrap_or(view);
@@ -2856,12 +2919,13 @@ pub(crate) fn present(
     }
     if !ran {
         // Nothing of ours ran: the caller's copy shows the frame.
+        drop(pictures);
         give_up(
             generator,
             format_args!("a list of ours did not run"),
             || None,
         );
-        return aside(p, failed);
+        return aside(presenting, _present_call, failed);
     }
     if feature.is_none() || failure.is_some() {
         failed.fetch_add(1, Relaxed);
@@ -2888,11 +2952,20 @@ pub(crate) fn present(
                 );
             }
         }
-        // Flush earlier frames, then show this frame's own picture on present_queue.
-        p.flush_all(host);
-        p.anew = true;
-        p.earlier = None;
-        p.show_pictures(host, &pictures, p.window, Shown::Kept, Some(gen_value));
+        // Flush earlier frames, then show this frame's own picture on present_queue
+        // under strict PRESENT_CALL -> PRESENTING lock ordering.
+        if _present_call.is_none() {
+            drop(presenting);
+            _present_call = Some(held(&PRESENT_CALL));
+            presenting = held(&PRESENTING);
+        }
+        if let Some(p) = presenting.as_mut() {
+            p.flush_all(host);
+            p.anew = true;
+            p.earlier = None;
+            p.show_pictures(host, &pictures, p.window, Shown::Kept, Some(gen_value));
+        }
+        drop(pictures);
         return true;
     }
     p.failures = 0;
@@ -2917,10 +2990,21 @@ pub(crate) fn present(
     true
 }
 
+/// Calls DXGI `Present` on `swap_chain` (caller holds `PRESENT_CALL`, NOT
+/// `PRESENTING`, so blocking in DXGI never stalls the title's present thread).
+fn present_swap_chain(swap_chain: &IDXGISwapChain3) {
+    let _zone = larp_tracy::zone!("frame generation: swap chain Present");
+    // SAFETY: our swap chain, whose current buffer a list on the queue writes;
+    // serialized by `PRESENT_CALL`.
+    crate::host::presented(unsafe { swap_chain.Present(0, crate::host::present_flags()) });
+    PRESENTED.fetch_add(1, Relaxed);
+}
+
 /// The swap chain's buffers are about to be made again: nothing of ours
 /// waits to be shown, and no list of ours that names a buffer still runs.
 /// Returns `true` only if both FG fences actually drained.
 pub(crate) fn before_resize() -> bool {
+    let _present_call = held(&PRESENT_CALL);
     let mut presenting = held(&PRESENTING);
     let Some(p) = presenting.as_mut() else { return true };
     for frame in p.frames.drain(..) {
@@ -2947,12 +3031,16 @@ fn fence_reached(completed: u64, target: u64) -> bool {
     completed != u64::MAX && completed >= target
 }
 
-/// Smooths a newly measured GPU-to-GPU frame step into `current` (75/25 EMA).
+/// Smooths a newly measured GPU-to-GPU frame step into `current` (75/25 EMA),
+/// slew-limiting single-frame outliers to `[current/2, current*3/2]` so one
+/// transient hitch cannot distort pacing and cascade into dropped frames.
 fn smooth_gpu_interval(current: Duration, last_ready: Option<Instant>, now: Instant) -> Duration {
     match last_ready {
         None => current,
         Some(prev) => {
-            let step = clamp_step(now.saturating_duration_since(prev));
+            let min_step = (current / 2).max(Duration::from_millis(4));
+            let max_step = (current * 3 / 2).max(Duration::from_millis(8));
+            let step = clamp_step(now.saturating_duration_since(prev)).clamp(min_step, max_step);
             (current * 3 + step) / 4
         }
     }
@@ -2987,6 +3075,14 @@ fn anchor_wait_cap(interval: Duration, each: u32) -> Duration {
 /// and `Kept` evenly across the measured GPU-to-GPU frame interval.
 fn pacer() {
     crate::host::frame_thread();
+    // SAFETY: elevating this event-driven display-pacing thread avoids OS
+    // scheduling delays behind background/streaming work, tightening 1% low pacing.
+    unsafe {
+        let _ = windows::Win32::System::Threading::SetThreadPriority(
+            windows::Win32::System::Threading::GetCurrentThread(),
+            windows::Win32::System::Threading::THREAD_PRIORITY_ABOVE_NORMAL,
+        );
+    }
     let Some(host) = crate::host::host() else { return };
     // Auto-reset Win32 event for low-latency wake when `gen_fence` completes.
     // SAFETY: plain Win32 event creation.
@@ -3033,21 +3129,38 @@ fn pacer() {
                 presenting = held(&PRESENTING);
                 continue;
             }
-            // GPU just finished generating `front`: update true GPU-to-GPU interval,
-            // anchor remaining pictures to `gpu_now` (before `show_pictures` CPU time
-            // so `into_gen` and `into_kept` stay symmetric), and show `Generated(0)`
-            // immediately on `present_queue`.
-            let gpu_now = Instant::now();
-            p.gpu_interval = smooth_gpu_interval(p.gpu_interval, p.last_gpu_ready.replace(gpu_now), gpu_now);
-            let pictures = front.pictures.clone();
-            let window = front.window;
-            let each = front.each;
-            p.show_pictures(host, &pictures, window, Shown::Generated(0), Some(gen_value));
-            let schedule = build_frame_schedule(gpu_now, p.gpu_interval, each);
-            if let Some(front_mut) = p.frames.front_mut() {
-                front_mut.started = true;
-                front_mut.waiting = schedule;
+            // GPU just finished generating `front`: acquire PRESENT_CALL -> PRESENTING
+            // so `swap_chain.Present()` runs with PRESENTING unlocked.
+            drop(presenting);
+            let _present_call = held(&PRESENT_CALL);
+            presenting = held(&PRESENTING);
+            let to_present = if let Some(p) = presenting.as_mut()
+                && let Some(front) = p.frames.front()
+                && !front.started
+                && front.gen_value == gen_value
+            {
+                let gpu_now = Instant::now();
+                p.gpu_interval = smooth_gpu_interval(p.gpu_interval, p.last_gpu_ready.replace(gpu_now), gpu_now);
+                let pictures = front.pictures.clone();
+                let window = front.window;
+                let each = front.each;
+                // `gen_fence` already passed `gen_value`, so no cross-queue GPU wait is needed.
+                let sc = p.queue_show(host, &pictures, window, Shown::Generated(0), None);
+                let schedule = build_frame_schedule(gpu_now, p.gpu_interval, each);
+                if let Some(front_mut) = p.frames.front_mut() {
+                    front_mut.started = true;
+                    front_mut.waiting = schedule;
+                }
+                sc
+            } else {
+                None
+            };
+            drop(presenting);
+            if let Some(sc) = to_present {
+                present_swap_chain(&sc);
             }
+            drop(_present_call);
+            presenting = held(&PRESENTING);
             continue;
         }
 
@@ -3061,6 +3174,8 @@ fn pacer() {
         // If the NEXT queued frame already finished on GPU, flush `front`'s
         // `Kept` immediately so Frame N+1 is never delayed behind a slow timer.
         if let Some(next) = p.frames.get(1) {
+            let next_gen = next.gen_value;
+            let front_gen = front.gen_value;
             // SAFETY: reading fence completion value.
             let gen_done = unsafe { p.gen_fence.GetCompletedValue() };
             if gen_done == u64::MAX {
@@ -3069,11 +3184,26 @@ fn pacer() {
                 WAITING.notify_all();
                 continue;
             }
-            if fence_reached(gen_done, next.gen_value) {
-                if let Some(done) = p.frames.pop_front() {
-                    p.finish_frame(host, done);
+            if fence_reached(gen_done, next_gen) {
+                drop(presenting);
+                let _present_call = held(&PRESENT_CALL);
+                presenting = held(&PRESENTING);
+                let to_present = if let Some(p) = presenting.as_mut()
+                    && p.frames.front().is_some_and(|f| f.started && f.gen_value == front_gen)
+                    && let Some(done) = p.frames.pop_front()
+                {
+                    let sc = p.queue_finish_frame(host, done, None);
                     WAITING.notify_all();
+                    sc
+                } else {
+                    None
+                };
+                drop(presenting);
+                if let Some(sc) = to_present {
+                    present_swap_chain(&sc);
                 }
+                drop(_present_call);
+                presenting = held(&PRESENTING);
                 continue;
             }
         }
@@ -3081,12 +3211,12 @@ fn pacer() {
         let now = Instant::now();
         if due > now {
             let remaining = due - now;
-            if remaining > Duration::from_millis(2) {
-                let wait = (remaining - Duration::from_micros(1500)).min(Duration::from_millis(2));
+            if remaining > Duration::from_micros(900) {
+                let wait = (remaining - Duration::from_micros(800)).min(Duration::from_millis(2));
                 presenting = WAITING.wait_timeout(presenting, wait).unwrap_or_else(|e| e.into_inner()).0;
             } else {
-                // High-precision final wait (strictly bounded <= 2 ms) without holding PRESENTING lock.
-                let deadline = due.min(now + Duration::from_millis(2));
+                // High-precision final wait (strictly bounded <= 900 us) without holding PRESENTING lock.
+                let deadline = due.min(now + Duration::from_micros(900));
                 drop(presenting);
                 while Instant::now() < deadline {
                     std::thread::yield_now();
@@ -3095,21 +3225,41 @@ fn pacer() {
             }
             continue;
         }
-        let pictures = front.pictures.clone();
-        let window = front.window;
-        let gen_value = front.gen_value;
-        let due_pick = p.frames.front_mut().and_then(|f| take_due(&mut f.waiting, now));
-        if let Some((shown, skipped)) = due_pick {
-            if skipped != 0 {
-                DROPPED.fetch_add(skipped, Relaxed);
+        let front_gen = front.gen_value;
+        drop(presenting);
+        let _present_call = held(&PRESENT_CALL);
+        presenting = held(&PRESENTING);
+        let to_present = if let Some(p) = presenting.as_mut()
+            && p.frames.front().is_some_and(|f| f.started && f.gen_value == front_gen)
+        {
+            let now = Instant::now();
+            let due_pick = p.frames.front_mut().and_then(|f| take_due(&mut f.waiting, now));
+            if let Some((shown, skipped)) = due_pick {
+                if skipped != 0 {
+                    DROPPED.fetch_add(skipped, Relaxed);
+                }
+                let pictures = p.frames.front().unwrap().pictures.clone();
+                let window = p.frames.front().unwrap().window;
+                let _zone = larp_tracy::zone!("frame generation: show a waiting picture");
+                // `front.started` implies `gen_fence` already completed for `front`.
+                let sc = p.queue_show(host, &pictures, window, shown, None);
+                if p.frames.front().is_some_and(|f| f.waiting.is_empty()) {
+                    p.frames.pop_front();
+                    WAITING.notify_all();
+                }
+                sc
+            } else {
+                None
             }
-            let _zone = larp_tracy::zone!("frame generation: show a waiting picture");
-            p.show_pictures(host, &pictures, window, shown, Some(gen_value));
-            if p.frames.front().is_some_and(|f| f.waiting.is_empty()) {
-                p.frames.pop_front();
-                WAITING.notify_all();
-            }
+        } else {
+            None
+        };
+        drop(presenting);
+        if let Some(sc) = to_present {
+            present_swap_chain(&sc);
         }
+        drop(_present_call);
+        presenting = held(&PRESENTING);
     }
 }
 
@@ -3394,6 +3544,31 @@ mod pacing_tests {
         assert_eq!(clamp_step(Duration::from_micros(66_667)), Duration::from_micros(66_667));
         assert_eq!(clamp_step(Duration::from_millis(120)), Duration::from_millis(120));
         assert_eq!(clamp_step(Duration::from_millis(250)), Duration::from_millis(160));
+    }
+
+    #[test]
+    fn smooth_gpu_interval_dampens_single_frame_spikes() {
+        let t0 = Instant::now();
+        let base = Duration::from_millis(33);
+        // A single 120 ms streaming hitch is slew-limited to 1.5x (49.5 ms), so
+        // EMA only nudges ~37 ms instead of jumping to 55+ ms and cascading drops.
+        let after_spike = smooth_gpu_interval(base, Some(t0), t0 + Duration::from_millis(120));
+        assert!(
+            after_spike <= Duration::from_millis(38),
+            "single spike distorted EMA too far: {after_spike:?}"
+        );
+        // Sustained genuine step change (50 ms) still converges smoothly in ~6 frames.
+        let mut interval = base;
+        let mut last = t0;
+        for _ in 0..10 {
+            let now = last + Duration::from_millis(50);
+            interval = smooth_gpu_interval(interval, Some(last), now);
+            last = now;
+        }
+        assert!(
+            interval >= Duration::from_millis(47) && interval <= Duration::from_millis(51),
+            "expected convergence to ~50 ms, got {interval:?}"
+        );
     }
 
     #[test]
