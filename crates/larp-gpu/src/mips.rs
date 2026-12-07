@@ -1776,7 +1776,10 @@ mod going_tests {
         assert_eq!(store.going.len(), 3);
         assert_eq!(store.going_bytes, 60);
 
+        // The store only prunes once per frame.
         store.trim_at(20, 5);
+        assert_eq!(store.going.len(), 3);
+        store.trim_at(21, 5);
         assert!(store.going.is_empty());
         assert_eq!(store.going_bytes, 0);
     }
