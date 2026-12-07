@@ -28,6 +28,29 @@ use std::path::PathBuf;
 use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
 
+/// The process's allocator: mimalloc, whose per-thread heaps keep the
+/// translation workers and the recording threads from queueing on the
+/// system heap's locks (one 19,077-shader translation on 20 threads, median
+/// of five: 233.0 s on the system heap, 136.4 s on mimalloc, for some 650 MB
+/// more peak commit while it runs). It replaces no `malloc`: what
+/// goes through Rust's allocator (ours, and `XMemAllocDefault`'s blocks)
+/// comes from mimalloc, while the title's CRT `malloc`, `XMemVirtualAlloc`,
+/// the graphics runtime and the driver keep the system's heaps and
+/// `VirtualAlloc`, and no block is freed by an allocator other than its
+/// own. Its memory comes from `VirtualAlloc` with no fixed address (at most
+/// a hint from 2 TiB up), so it takes nothing the loader or XMem asks for by
+/// address, and its blocks stay above 2^40 as the system heap's do; freed
+/// pages are decommitted after `MIMALLOC_PURGE_DELAY` (1000 ms by default).
+#[cfg(not(feature = "diagnostics"))]
+#[global_allocator]
+static HEAP: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+/// In diagnostics builds every block of ours is counted on its way to
+/// mimalloc (`larp_gpu` `copystat`'s memory lines).
+#[cfg(feature = "diagnostics")]
+#[global_allocator]
+static HEAP: larp_gpu::Counting<mimalloc::MiMalloc> = larp_gpu::Counting(mimalloc::MiMalloc);
+
 #[derive(Parser)]
 #[command(
     name = "larp",
