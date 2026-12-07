@@ -37,7 +37,7 @@
 //! bytes are compared on the CPU afterwards, as for any unordered access
 //! view): a dirty-page mask written by the shader would bound both.
 
-use std::collections::HashMap;
+use std::collections::{BinaryHeap, HashMap};
 use std::sync::{Arc, Mutex};
 
 use larp_shader::emit::{MEMORY_FAULTS, MEMORY_PAGES};
@@ -77,6 +77,10 @@ struct Memory {
     by_shadow: HashMap<(usize, u64), CopyNumber>,
     /// Zero-based copy indices given back, free.
     free: Vec<CopyNumber>,
+    /// Idle copies in least-recently-used order, built at most once per frame.
+    idle_candidates: BinaryHeap<std::cmp::Reverse<(u64, usize)>>,
+    /// Frame in which `idle_candidates` was built.
+    idle_candidates_frame: u64,
     /// Numbers handed out so far: each hand-out's id (`Numbered::id`).
     handed: u64,
     /// Per host view heap (by address): the first slot of its run, the
@@ -282,6 +286,8 @@ impl Memory {
             copies: Vec::new(),
             by_shadow: HashMap::new(),
             free: Vec::new(),
+            idle_candidates: BinaryHeap::with_capacity(COPIES as usize),
+            idle_candidates_frame: u64::MAX,
             handed: 0,
             heaps: HashMap::new(),
             frame: u64::MAX,
@@ -455,14 +461,21 @@ impl Memory {
             self.copies.push(None);
             return Some(self.copies.len() - 1);
         }
-        let n = self
-            .copies
-            .iter()
-            .enumerate()
-            .filter_map(|(n, c)| c.as_ref().map(|c| (n, c)))
-            .filter(|(_, c)| c.used.get() + IDLE_FRAMES <= self.now)
-            .min_by_key(|(_, c)| c.used.get())
-            .map(|(n, _)| n)?;
+        if self.idle_candidates_frame != self.now {
+            collect_idle_candidates(
+                self.copies
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(n, c)| c.as_ref().map(|c| (n, c.used.get()))),
+                self.now,
+                &mut self.idle_candidates,
+            );
+            self.idle_candidates_frame = self.now;
+        }
+        let (candidates, copies) = (&mut self.idle_candidates, &self.copies);
+        let n = take_idle_candidate(candidates, self.now, |n| {
+            copies.get(n).and_then(Option::as_ref).map(|c| c.used.get())
+        })?;
         self.give_back(n);
         self.free.pop().map(usize::from)
     }
@@ -559,6 +572,38 @@ impl Memory {
         let _ = self.map(address);
         let _ = self.map((address & !(CELL - 1)) + CELL);
     }
+}
+
+/// Builds a reusable min-heap of copies old enough to be reclaimed.
+/// `Reverse((last, index))` makes the oldest copy, then the lowest index,
+/// come out first, matching the former `min_by_key` scan's behavior.
+fn collect_idle_candidates(
+    used: impl Iterator<Item = (usize, u64)>,
+    now: u64,
+    candidates: &mut BinaryHeap<std::cmp::Reverse<(u64, usize)>>,
+) {
+    let mut entries = std::mem::take(candidates).into_vec();
+    entries.clear();
+    entries.extend(
+        used.filter(|(_, last)| *last + IDLE_FRAMES <= now)
+            .map(|(n, last)| std::cmp::Reverse((last, n))),
+    );
+    *candidates = BinaryHeap::from(entries);
+}
+
+/// Takes the oldest still-idle candidate. A copy may have been named again
+/// or released since the per-frame candidate snapshot was built.
+fn take_idle_candidate(
+    candidates: &mut BinaryHeap<std::cmp::Reverse<(u64, usize)>>,
+    now: u64,
+    mut used: impl FnMut(usize) -> Option<u64>,
+) -> Option<usize> {
+    while let Some(std::cmp::Reverse((_, n))) = candidates.pop() {
+        if used(n).is_some_and(|last| last + IDLE_FRAMES <= now) {
+            return Some(n);
+        }
+    }
+    None
 }
 
 /// Records a nonzero page in the reusable per-frame fault scratch buffer.
@@ -837,6 +882,87 @@ mod tests {
     /// A numbered copy another holder still has (the table that hands it
     /// out, a list that reads it) keeps its number however long ago it was
     /// named: its pages stay as shaders reach them.
+    #[test]
+    fn idle_copy_candidates_are_lru_ordered_with_stable_index_ties() {
+        let used = [100, 104, 100, 105, 99];
+        let mut candidates = BinaryHeap::with_capacity(used.len());
+
+        collect_idle_candidates(used.iter().copied().enumerate(), 112, &mut candidates);
+        let reclaimed: Vec<usize> =
+            std::iter::from_fn(|| candidates.pop().map(|std::cmp::Reverse((_, n))| n)).collect();
+        assert_eq!(reclaimed, [4, 0, 2, 1]);
+    }
+
+    #[test]
+    fn idle_copy_candidates_skip_copies_named_again_after_snapshot() {
+        let mut used = [Some(100), Some(99), None];
+        let mut candidates = BinaryHeap::with_capacity(used.len());
+
+        collect_idle_candidates(
+            used.iter()
+                .enumerate()
+                .filter_map(|(n, used)| used.map(|used| (n, used))),
+            108,
+            &mut candidates,
+        );
+        used[0] = Some(108);
+
+        assert_eq!(
+            take_idle_candidate(&mut candidates, 108, |n| used[n]),
+            Some(1)
+        );
+        assert_eq!(take_idle_candidate(&mut candidates, 108, |n| used[n]), None);
+    }
+
+    #[test]
+    fn idle_copy_candidate_batch_avoids_repeated_full_table_scans() {
+        let used: Vec<u64> = (0..u64::from(COPIES)).collect();
+        let mut candidates = BinaryHeap::with_capacity(COPIES as usize);
+        let mut scanned = 0;
+        let now = IDLE_FRAMES + u64::from(COPIES);
+
+        collect_idle_candidates(
+            used.iter().copied().enumerate().map(|(n, last)| {
+                scanned += 1;
+                (n, last)
+            }),
+            now,
+            &mut candidates,
+        );
+
+        let mut checked = 0;
+        let mut reclaimed = 0;
+        while take_idle_candidate(&mut candidates, now, |n| {
+            checked += 1;
+            Some(used[n])
+        })
+        .is_some()
+        {
+            reclaimed += 1;
+        }
+
+        assert_eq!(scanned, COPIES as usize);
+        assert_eq!(checked, COPIES as usize);
+        assert_eq!(reclaimed, COPIES as usize);
+    }
+
+    #[test]
+    fn idle_copy_candidate_scratch_handles_a_full_table_without_growth() {
+        let used: Vec<u64> = (0..u64::from(COPIES)).collect();
+        let mut candidates = BinaryHeap::with_capacity(COPIES as usize);
+        let capacity = candidates.capacity();
+
+        for frame in 0..8 {
+            collect_idle_candidates(
+                used.iter().copied().enumerate(),
+                IDLE_FRAMES + u64::from(COPIES) + frame,
+                &mut candidates,
+            );
+            assert_eq!(candidates.len(), COPIES as usize);
+            assert_eq!(candidates.capacity(), capacity);
+        }
+    }
+
     #[test]
     fn fault_page_scratch_handles_maximum_faults_without_reallocation() {
         let mut pages = Vec::with_capacity(MEMORY_FAULTS as usize - 1);
