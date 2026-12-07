@@ -1500,6 +1500,83 @@ pub(crate) fn ended_count() -> u64 {
     ENDED_COUNT.load(std::sync::atomic::Ordering::SeqCst)
 }
 
+/// Periodic sweeper: clears static shader-visible descriptor slots whose
+/// view-table entry was forgotten by [`forget`], writing a type-matched null
+/// descriptor and retiring the pinned `ID3D12Resource` COM reference via
+/// `host::retire`.
+///
+/// The descriptor-heap overwrite itself is deferred via `stage::Order` until
+/// every command list that was live when the `VIEWS` generations snapshot was
+/// taken has finished and been reset (`stage::order_passed(stamp)`), so no
+/// pre-forget command list can observe a null descriptor where it expected the
+/// forgotten resource.
+pub(crate) fn sweep_stale_kept() -> usize {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static LAST_ENDED: AtomicU64 = AtomicU64::new(0);
+    static PENDING: Mutex<Option<(u64, Vec<u32>)>> = Mutex::new(None);
+
+    let ready_generations = {
+        let mut pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((stamp, _)) = pending.as_ref() {
+            if stage::order_passed(*stamp) {
+                pending.take().map(|(_, gens)| gens)
+            } else {
+                return 0;
+            }
+        } else {
+            None
+        }
+    };
+
+    let generations = match ready_generations {
+        Some(gens) => gens,
+        None => {
+            let ended = ENDED_COUNT.load(Ordering::Acquire);
+            if ended == LAST_ENDED.load(Ordering::Relaxed) {
+                return 0;
+            }
+            LAST_ENDED.store(ended, Ordering::Relaxed);
+
+            let generations: Vec<u32> = {
+                let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+                views.list.iter().map(|(_, g)| *g).collect()
+            };
+            // Take the list-order stamp *after* snapshotting generations so any
+            // entry already forgotten in `generations` was forgotten strictly
+            // before `stamp`.
+            let stamp = stage::order_serial();
+            if !stage::order_passed(stamp) {
+                *PENDING.lock().unwrap_or_else(|e| e.into_inner()) = Some((stamp, generations));
+                return 0;
+            }
+            generations
+        }
+    };
+
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let mut cleared = 0usize;
+    for &(start, _, at) in heaps.iter() {
+        // SAFETY: SHADER_HEAPS read lock keeps every listed Heap alive until
+        // after we drop the guard.
+        let heap = unsafe { &*(at as *const Heap) };
+        if heap.samplers() {
+            continue;
+        }
+        let Some(Some(host)) = heap.host.get() else {
+            continue;
+        };
+        let Some(step) = increment(heap.desc.kind) else {
+            continue;
+        };
+        cleared += host.sweep_stale_kept(start, u64::from(step), &generations);
+    }
+    if cleared > 0 {
+        tracing::debug!(cleared, "descriptor sweep: unpinned stale static kept slots");
+    }
+    cleared
+}
+
 /// The table entries whose views releases ended with counts in
 /// `(after, upto]`; `None` if the log no longer has them all.
 pub(crate) fn ended_in(after: u64, upto: u64) -> Option<Vec<u32>> {

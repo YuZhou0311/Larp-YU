@@ -527,6 +527,18 @@ struct Order {
 
 static ORDER: Mutex<Order> = Mutex::new(Order { serial: 0, live: BTreeSet::new(), ended: VecDeque::new() });
 
+/// Current monotonic command-list serial (`Order::serial`).
+pub(super) fn order_serial() -> u64 {
+    ORDER.lock().unwrap_or_else(|e| e.into_inner()).serial
+}
+
+/// Whether every command list that was live at or before `stamp` has finished
+/// and been reset (`Order::live`'s oldest serial > `stamp`).
+pub(super) fn order_passed(stamp: u64) -> bool {
+    let order = ORDER.lock().unwrap_or_else(|e| e.into_inner());
+    order.live.first().copied().unwrap_or(u64::MAX) > stamp
+}
+
 impl Order {
     /// What may be given back now: what ended with a stamp below every
     /// live list's serial (no list that could have found it is live).
