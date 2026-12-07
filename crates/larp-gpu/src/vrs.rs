@@ -213,6 +213,12 @@ pub(crate) fn validate_rate_image_desc_for(
     Ok((desc.Width as u32, desc.Height))
 }
 
+/// Whether the downsample pass may read the image through an SRV: a rate image
+/// may legally carry `DENY_SHADER_RESOURCE`, which forbids that.
+fn shader_readable(desc: &D3D12_RESOURCE_DESC) -> bool {
+    desc.Flags.0 & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE.0 == 0
+}
+
 /// Determines the integer downsample factor from console VRS tiles (8x8) to host
 /// VRS tiles (e.g. 16x16 -> factor 2). Returns 1 when a direct 1:1 bind is valid.
 pub(crate) const fn tile_downsample_factor(
@@ -399,6 +405,20 @@ pub(crate) fn set_shading_rate_image(
         // SAFETY: validated `R8_UINT` 2D shading-rate image kept alive until list finishes.
         unsafe { list5.RSSetShadingRateImage(Some(&tex.texture)) };
         return (false, Some(tex.texture.clone()));
+    }
+    if !shader_readable(&desc) {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            tracing::warn!(
+                width = img_w,
+                height = img_h,
+                "vrs: a rate image that denies shader reads cannot be downsampled; \
+                 unbound instead (said once)"
+            );
+        });
+        // SAFETY: an open direct list on a Tier 2 device.
+        unsafe { list5.RSSetShadingRateImage(None) };
+        return (false, None);
     }
 
     match downsample_rate_image(
@@ -1102,6 +1122,15 @@ mod tests {
             conservative_combine_rates(&[SHADING_RATE_2X1 as u8; 4], true),
             SHADING_RATE_2X1 as u8
         );
+    }
+
+    #[test]
+    fn deny_shader_resource_is_valid_but_not_downsampled() {
+        let mut desc = valid_vrs_desc(240, 135);
+        assert!(shader_readable(&desc));
+        desc.Flags = D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE;
+        assert_eq!(validate_rate_image_desc(&desc), Ok((240, 135)));
+        assert!(!shader_readable(&desc));
     }
 
     #[test]
