@@ -1311,10 +1311,33 @@ pub(crate) fn shown_after_let_go(texture: &ID3D12Resource, slot: u32, by: &str) 
     }
 }
 
-/// Drops `object` once every submission running now has finished: at once
-/// if none is.
+/// Minimum retirement submission number while `larp-queue` holds an enqueued
+/// submission or present that has not yet incremented `STARTED`: strictly above
+/// `finished` even when `started == finished`.
+#[inline]
+pub(crate) fn safe_async_retire_target(started: u64, finished: u64) -> u64 {
+    started.max(finished) + 1
+}
+
+/// Drops `object` once every submission running now (or queued on `larp-queue`)
+/// has finished: at once only if none is running and none is queued.
 pub(crate) fn retire<T: 'static>(object: T) {
-    let Some(stamp) = pending_retirement_stamp() else {
+    let async_pending = crate::queue::has_pending_async_work();
+    let stamp = match pending_retirement_stamp() {
+        Some(s) if async_pending => {
+            let started = STARTED.load(Ordering::Acquire);
+            let finished = FINISHED.load(Ordering::Acquire);
+            Some(s.max(safe_async_retire_target(started, finished)))
+        }
+        Some(s) => Some(s),
+        None if async_pending => {
+            let started = STARTED.load(Ordering::Acquire);
+            let finished = FINISHED.load(Ordering::Acquire);
+            Some(safe_async_retire_target(started, finished))
+        }
+        None => None,
+    };
+    let Some(stamp) = stamp else {
         RETIREMENTS[0].fetch_add(1, Ordering::Relaxed);
         drop(object);
         return;
@@ -1337,7 +1360,22 @@ static REAPER_BYTES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicU
 const REAPER_BYTE_BUDGET: usize = 64 * 1024 * 1024;
 
 pub(crate) fn retire_release<T: Send + 'static>(bytes: usize, object: T) {
-    let Some(stamp) = pending_retirement_stamp() else {
+    let async_pending = crate::queue::has_pending_async_work();
+    let stamp = match pending_retirement_stamp() {
+        Some(s) if async_pending => {
+            let started = STARTED.load(Ordering::Acquire);
+            let finished = FINISHED.load(Ordering::Acquire);
+            Some(s.max(safe_async_retire_target(started, finished)))
+        }
+        Some(s) => Some(s),
+        None if async_pending => {
+            let started = STARTED.load(Ordering::Acquire);
+            let finished = FINISHED.load(Ordering::Acquire);
+            Some(safe_async_retire_target(started, finished))
+        }
+        None => None,
+    };
+    let Some(stamp) = stamp else {
         RETIREMENTS[0].fetch_add(1, Ordering::Relaxed);
         drop(object);
         return;
@@ -6265,6 +6303,7 @@ pub(crate) fn settle_now(why: usize) {
     if !late() {
         return;
     }
+    crate::queue::flush_async_if_external();
     let Some(host) = host() else {
         return;
     };
@@ -7572,6 +7611,22 @@ impl Host {
         self.copy_send_refs(number, &refs);
     }
 
+    /// Signals `self.copy_fence` immediately on `self.copy_queue` behind the
+    /// copy command lists just submitted (under `self.submitted`), so PCIe DMA
+    /// completion advances `copy_fence` while CPU preparation continues and
+    /// `Host::behind_copies` sees `GetCompletedValue() >= value` without
+    /// injecting a GPU-side cross-queue `Wait`.
+    fn signal_copy_queue_now(&self) {
+        let value = self.copy_sent.load(Ordering::Acquire) + 1;
+        // SAFETY: our copy queue and its fence, serialized under `self.submitted`.
+        if let Err(e) = unsafe { self.copy_queue.Signal(&self.copy_fence, value) } {
+            fail(format_args!("the copy queue's fence could not be signalled ({e})"));
+        }
+        self.copy_sent.store(value, Ordering::Release);
+        COPY_COUNTS[COPY_SIGNAL_COUNT].fetch_add(1, Ordering::Relaxed);
+        COPIES_UNSIGNALLED.store(false, Ordering::Relaxed);
+    }
+
     pub(crate) fn copy_send_refs(&self, number: u64, copies: &[CopyRef<'_>]) {
         let _zone = larp_tracy::zone!("copy_send");
         if copies.is_empty() {
@@ -7641,12 +7696,17 @@ impl Host {
                     }
                 }
                 COPY_COUNTS[COPY_LIST_COUNT].fetch_add(1, Ordering::Relaxed);
-                COPIES_UNSIGNALLED.store(true, Ordering::Relaxed);
+                if crate::perf_flags::opt_early_copy_flush() {
+                    self.signal_copy_queue_now();
+                } else {
+                    COPIES_UNSIGNALLED.store(true, Ordering::Relaxed);
+                }
                 return;
             }
             // Reuse the already-open base list for the first fallback run.
             first_list = Some((lease, list));
         }
+        let early_signal = crate::perf_flags::opt_early_copy_flush();
         for r_idx in 0..count {
             let Some((lease, list)) = first_list.take().or_else(|| self.copy_list()) else {
                 fail(format_args!("no list for the copy queue"));
@@ -7672,7 +7732,12 @@ impl Host {
                 }
             }
             COPY_COUNTS[COPY_LIST_COUNT].fetch_add(1, Ordering::Relaxed);
-            COPIES_UNSIGNALLED.store(true, Ordering::Relaxed);
+            if !early_signal {
+                COPIES_UNSIGNALLED.store(true, Ordering::Relaxed);
+            }
+        }
+        if early_signal && count > 0 {
+            self.signal_copy_queue_now();
         }
     }
 
@@ -10084,6 +10149,30 @@ impl Host {
         // (`crate::texevents`, the video planes): on the queue ahead of
         // every list of this submission.
         self.object_send(this_submission);
+        let early_copy_flush = crate::perf_flags::opt_early_copy_flush();
+        if early_copy_flush {
+            // Kick copy-queue DMA (`pieces`, `small_send`, `heapfeed`) and
+            // streamed `texture_send` up front so PCIe DMA overlaps CPU
+            // preparation (`ask_once`, `run_deferred`, `prelude`, `batch.flush`,
+            // `take_snapshots`) instead of starting right before `behind_copies`.
+            if !crate::perf_flags::opt_copy_batch() {
+                crate::submitzones::to(crate::submitzones::Place::PiecesSend);
+                self.pieces_send(this_submission);
+            }
+            crate::submitzones::to(crate::submitzones::Place::TextureSend);
+            self.texture_send(this_submission);
+            crate::submitzones::to(crate::submitzones::Place::SmallSend);
+            if crate::perf_flags::opt_copy_batch() {
+                self.small_and_heap_send(this_submission);
+            } else {
+                if crate::shadow::owned_sends_waiting() {
+                    self.small_send(this_submission);
+                }
+                if crate::heapfeed::queued() {
+                    crate::heapfeed::send(self, this_submission);
+                }
+            }
+        }
         // The ranges shaders write are counted for it (with the relay).
         crate::shadow::preparing(this_submission);
         let started = std::time::Instant::now();
@@ -10300,14 +10389,16 @@ impl Host {
         }
         // The pieces' uploads (`crate::pieces`): ahead of everything of
         // this submission (merged into `small_and_heap_send` when copy batching is ON).
-        if !crate::perf_flags::opt_copy_batch() {
+        if !early_copy_flush && !crate::perf_flags::opt_copy_batch() {
             crate::submitzones::to(crate::submitzones::Place::PiecesSend);
             self.pieces_send(this_submission);
         }
         // Textures of the title's events (`crate::texevents`): their copies
         // ahead of this submission's lists, then the slots the events wrote.
-        crate::submitzones::to(crate::submitzones::Place::TextureSend);
-        self.texture_send(this_submission);
+        if !early_copy_flush {
+            crate::submitzones::to(crate::submitzones::Place::TextureSend);
+            self.texture_send(this_submission);
+        }
         // Buffer objects (`crate::bufobj`, diagnostics): the lists that used
         // one while a write lock on it was open, against the lock now; and
         // the check's sweep, once a frame.
@@ -16153,6 +16244,14 @@ mod lazy_touch_and_submit_tests {
     #[test]
     fn clone_step_shadow_returns_none_for_out_of_bounds() {
         assert!(clone_step_shadow(&[], 0, 0).is_none());
+    }
+
+    #[test]
+    fn safe_async_retire_target_stays_strictly_above_finished() {
+        assert_eq!(super::safe_async_retire_target(0, 0), 1);
+        assert_eq!(super::safe_async_retire_target(42, 42), 43);
+        assert_eq!(super::safe_async_retire_target(45, 42), 46);
+        assert_eq!(super::safe_async_retire_target(40, 42), 43);
     }
 }
 
