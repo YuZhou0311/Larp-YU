@@ -1650,11 +1650,11 @@ mod host {
                 });
             });
             if slot == 0 {
-                self.ps_cache = if super::playstation::mode() == super::playstation::Mode::Off {
-                    Vec::new()
+                if super::playstation::mode() == super::playstation::Mode::Off {
+                    self.ps_cache.clear();
                 } else {
-                    super::playstation::pads()
-                };
+                    super::playstation::pads_into(&mut self.ps_cache);
+                }
             }
             if CONNECTED[slot].load(Ordering::Relaxed) {
                 let mut state = XINPUT_STATE::default();
