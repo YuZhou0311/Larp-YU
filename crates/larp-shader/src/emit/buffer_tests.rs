@@ -110,6 +110,162 @@ fn normalized_quotients_are_nearest_for_every_code() {
     }
 }
 
+mod lower_tests {
+    use super::super::{lower, validator};
+    use crate::native::{ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource};
+    use crate::{io, ir, resource, structure};
+
+    const S_ENDPGM: u32 = 0xBF81_0000;
+
+    const fn s_mov_b32(sdst: u8, src0: u8) -> u32 {
+        0xBE80_0000 | (sdst as u32) << 16 | 0x03 << 8 | src0 as u32
+    }
+
+    const fn s_load_dwordx4(dst: u8, base: u8) -> [u32; 2] {
+        [0x3D << 26 | 0x02 << 18 | (dst as u32) << 6 | (base as u32 >> 1), 125 << 25]
+    }
+
+    const fn s_load_dwordx8(dst: u8, base: u8) -> [u32; 2] {
+        [0x3D << 26 | 0x03 << 18 | (dst as u32) << 6 | (base as u32 >> 1), 125 << 25]
+    }
+
+    const fn vop1(op: u16, vdst: u8, src0: u16) -> u32 {
+        0x7E00_0000 | (vdst as u32) << 17 | (op as u32) << 9 | (src0 as u32 & 0x1FF)
+    }
+
+    const fn buffer_store_dword(vdata: u8, srsrc: u8, byte_off: u16) -> [u32; 2] {
+        [
+            0x38 << 26 | 0x1C << 18 | (byte_off as u32 & 0xFFF),
+            0x80 << 24 | ((srsrc as u32 >> 2) & 0x1F) << 16 | (vdata as u32) << 8,
+        ]
+    }
+
+    const fn mtbuf(op: u8, vdata: u8, srsrc: u8, format: u8) -> [u32; 2] {
+        [
+            0x3A << 26 | (format as u32 & 0x7F) << 19 | (op as u32 & 7) << 16,
+            0x80 << 24 | (op as u32 >> 3 & 1) << 21 | (srsrc as u32 >> 2 & 0x1F) << 16 | (vdata as u32) << 8,
+        ]
+    }
+
+    const fn mimg(op: u8, dim: u8, dmask: u8, vdata: u8, vaddr: u8, tex_rsrc: u8, samp_rsrc: u8) -> [u32; 2] {
+        [
+            0x3C << 26
+                | ((op as u32 & 0x7F) << 18)
+                | ((dmask as u32 & 0xF) << 8)
+                | ((dim as u32 & 7) << 3)
+                | ((op as u32 >> 7) & 1),
+            ((samp_rsrc as u32 >> 2) & 0x1F) << 21
+                | ((tex_rsrc as u32 >> 2) & 0x1F) << 16
+                | (vdata as u32) << 8
+                | vaddr as u32,
+        ]
+    }
+
+    fn lower_and_validate(mut native: NativeProgram) -> Vec<u8> {
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+        let io = io::raise(&p, &native).expect("io::raise");
+        let l = lower::lower(&lower::Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: 0,
+        })
+        .expect("lower");
+        let mut dxil = l.dxil;
+        if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+            v.validate(&mut dxil).expect("DXIL validation failed");
+        }
+        let _ = &mut native;
+        dxil
+    }
+
+    fn lower_cs_image_op(op: u8, dim: u8, dmask: u8) -> Vec<u8> {
+        let mut words = vec![s_mov_b32(5, 0x80), s_mov_b32(7, 0x80), s_mov_b32(9, 0x80)];
+        words.extend_from_slice(&s_load_dwordx8(12, 4));
+        words.extend_from_slice(&s_load_dwordx4(20, 6));
+        words.extend_from_slice(&s_load_dwordx4(24, 8));
+        for i in 0..4u16 {
+            words.push(vop1(0x001, (i + 1) as u8, i));
+        }
+        words.extend_from_slice(&mimg(op, dim, dmask, 8, 1, 12, 20));
+        words.extend_from_slice(&buffer_store_dword(8, 24, 0));
+        words.push(S_ENDPGM);
+        lower_and_validate(NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 16,
+            layout: vec![
+                RootParam { root: RootType::Constants, table_offset_dwords: 0, sgprs: 4, base_register: 0, user_data: 0, slot: 0 },
+                RootParam { root: RootType::Table, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 4, slot: 1 },
+                RootParam { root: RootType::Table, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 6, slot: 2 },
+                RootParam { root: RootType::Table, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 8, slot: 3 },
+            ],
+            used: vec![
+                UsedResource { kind: ResourceType::Srv, root: RootType::Table, table_offset_dwords: 0, lower_bound: 0, stride: 0, dwords: 8, user_data: 4, slot: 1 },
+                UsedResource { kind: ResourceType::Sampler, root: RootType::Table, table_offset_dwords: 0, lower_bound: 0, stride: 0, dwords: 4, user_data: 6, slot: 2 },
+                UsedResource { kind: ResourceType::Uav, root: RootType::Table, table_offset_dwords: 0, lower_bound: 0, stride: 0, dwords: 4, user_data: 8, slot: 3 },
+            ],
+            io: StageIo::Cs(ComputeIo { rsrc2: 10 << 1, threads: [1, 1, 1] }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        })
+    }
+
+    #[test]
+    fn cube_array_cmp_and_gather_l_array_validate_dxil() {
+        // dim = 3 (cube / cube array) image_sample_lz with dmask = 0xf
+        lower_cs_image_op(0x27, 3, 0xf);
+        // image_sample_c_lz with non-channel-0 dmask = 0x2
+        lower_cs_image_op(0x2f, 1, 0x2);
+        // image_gather4_l on Texture2DArray (dim = 5)
+        lower_cs_image_op(0x44, 5, 0x1);
+    }
+
+    #[test]
+    fn tbuffer_d16_and_cvt_16_validate_dxil() {
+        for format in [69u8, 71] {
+            let mut words = vec![s_mov_b32(5, 0x80)];
+            words.extend_from_slice(&s_load_dwordx4(8, 4));
+            words.push(vop1(0x001, 1, 0));
+            words.push(vop1(0x052, 2, 256 + 1)); // v_cvt_u16_f16
+            words.push(vop1(0x053, 3, 256 + 1)); // v_cvt_i16_f16
+            words.extend_from_slice(&mtbuf(0x0b, 4, 8, format)); // tbuffer_load_format_d16_xyzw v[4:5]
+            words.extend_from_slice(&buffer_store_dword(2, 8, 0));
+            words.extend_from_slice(&buffer_store_dword(3, 8, 4));
+            words.extend_from_slice(&buffer_store_dword(4, 8, 8));
+            words.extend_from_slice(&buffer_store_dword(5, 8, 12));
+            words.push(S_ENDPGM);
+            lower_and_validate(NativeProgram {
+                stage: HwStage::Cs,
+                wave64: false,
+                vgprs: 8,
+                layout: vec![
+                    RootParam { root: RootType::Constants, table_offset_dwords: 0, sgprs: 4, base_register: 0, user_data: 0, slot: 0 },
+                    RootParam { root: RootType::Table, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 4, slot: 1 },
+                ],
+                used: vec![UsedResource {
+                    kind: ResourceType::Uav,
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    lower_bound: 0,
+                    stride: 0,
+                    dwords: 4,
+                    user_data: 4,
+                    slot: 1,
+                }],
+                io: StageIo::Cs(ComputeIo { rsrc2: 6 << 1, threads: [1, 1, 1] }),
+                code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+            });
+        }
+    }
+}
+
 #[cfg(windows)]
 mod gpu {
     use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
