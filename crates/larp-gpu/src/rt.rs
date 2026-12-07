@@ -5474,9 +5474,7 @@ pub(crate) fn report(frames: f64) {
 
 #[cfg(test)]
 mod live_parts_tests {
-    use super::{
-        all_distinct_by, live_parts, live_table_layout, needs_pool_barrier, next_table, resolve_job_flags,
-    };
+    use super::live_parts;
 
     #[test]
     fn live_parts_keeps_entry_arrays_aligned_and_filters_optional_holds() {
