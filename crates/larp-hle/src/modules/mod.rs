@@ -21,6 +21,7 @@ pub mod kernel;
 pub mod lifecycle;
 pub mod media;
 pub mod net;
+pub(crate) mod float_mode;
 pub mod placement;
 pub mod speech;
 pub mod storage;

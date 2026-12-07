@@ -66,6 +66,10 @@ pub mod Win32 {
     }
 }
 
+// Use the production float-mode helper too: the XMA worker now calls it.
+#[path = "../../../crates/larp-hle/src/modules/float_mode.rs"]
+mod float_mode;
+
 #[path = "../../../crates/larp-hle/src/modules/audio.rs"]
 mod audio;
 
