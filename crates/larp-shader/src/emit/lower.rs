@@ -5601,6 +5601,27 @@ impl<'a> Lower<'a> {
     /// is the smallest number among them).
     fn med3(&mut self, a: V, b: V, third: V) -> V {
         let c = self.cur;
+        // Bit-exact native clamp for `med3(v, lo_const, hi_const)` (2 FMNMX
+        // ops instead of 11): when two arguments are non-NaN constants
+        // `lo <= hi` (excluding mixed -0/+0), `FMin(FMax(v, lo), hi)` matches
+        // `med3` for every IEEE-754 value of `v`, including NaN (since DXIL
+        // `FMax(NaN, lo) = lo` and `FMin(lo, hi) = lo == least`).
+        let k = [a, b, third].map(|x| self.s.m.float_k(x));
+        let ordered = match k {
+            [None, Some(x), Some(y)] => Some((a, b, third, x, y)),
+            [Some(x), None, Some(y)] => Some((b, a, third, x, y)),
+            [Some(x), Some(y), None] => Some((third, a, b, x, y)),
+            _ => None,
+        };
+        if let Some((v, k1, k2, x, y)) = ordered
+            && !x.is_nan()
+            && !y.is_nan()
+            && !(x == 0.0 && y == 0.0 && x.to_bits() != y.to_bits())
+        {
+            let (lo, hi) = if x <= y { (k1, k2) } else { (k2, k1) };
+            let raised = self.binary(35, v, lo);
+            return self.binary(36, raised, hi);
+        }
         let lo = self.binary(36, a, b);
         let hi = self.binary(35, a, b);
         let t = self.binary(36, hi, third);
@@ -5684,6 +5705,17 @@ impl<'a> Lower<'a> {
         }
         let m = self.s.m.bin(c, Bin::Mul, a, b);
         let zero = self.s.m.f32(0);
+        // When one factor is a normal non-zero finite constant it can never
+        // equal 0 (even under FTZ), so check only the other factor.
+        let nonzero_normal = |x: V| self.s.m.float_k(x).is_some_and(|k| k.is_normal());
+        if nonzero_normal(a) {
+            let z = self.s.m.cmp(c, pred::OEQ, b, zero);
+            return self.s.m.select(c, z, zero, m);
+        }
+        if nonzero_normal(b) {
+            let z = self.s.m.cmp(c, pred::OEQ, a, zero);
+            return self.s.m.select(c, z, zero, m);
+        }
         let az = self.s.m.cmp(c, pred::OEQ, a, zero);
         let bz = self.s.m.cmp(c, pred::OEQ, b, zero);
         let z = self.s.m.bin(c, Bin::Or, az, bz);

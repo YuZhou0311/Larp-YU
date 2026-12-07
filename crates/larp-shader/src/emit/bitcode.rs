@@ -431,6 +431,16 @@ impl Module {
         let t = self.float();
         self.constant(t, Const::Float(bits))
     }
+    /// The value of an f32 constant; `None` for anything else.
+    pub fn float_k(&self, v: V) -> Option<f32> {
+        match v {
+            V::Const(i) => match self.consts[i as usize].1 {
+                Const::Float(bits) => Some(f32::from_bits(bits)),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
     pub fn undef(&mut self, ty: Ty) -> V {
         self.constant(ty, Const::Undef)
     }
