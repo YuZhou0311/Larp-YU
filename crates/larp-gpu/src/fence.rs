@@ -4,9 +4,9 @@
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 
-use crate::object::{self, E_NOTIMPL, FENCE, HRESULT, Iid, Object, S_OK, Table, This, guid};
+use crate::object::{self, FENCE, HRESULT, Iid, Object, S_OK, Table, This, guid};
 use crate::resource::PAGEABLE_IIDS;
 
 pub(crate) const FENCE_IIDS: [Iid; 4] = [
@@ -140,6 +140,9 @@ struct Fence {
     /// Strict leaf lock with respect to Win32 `SetEvent` (which runs unlocked
     /// unless TLS is already tearing down).
     waiters: Mutex<Vec<(u64, usize)>>,
+    /// Signalled whenever [`set`] publishes a new fence value so null-event
+    /// blocking callers of `SetEventOnCompletion` wake without lost signals.
+    changed: Condvar,
 }
 
 fn fence<'a>(this: This) -> &'a Fence {
@@ -161,6 +164,7 @@ pub(crate) extern "system" fn create(
         flags,
         rewind_seq: AtomicU64::new(0),
         waiters: Mutex::new(Vec::new()),
+        changed: Condvar::new(),
     });
     object::hand_out(FENCE, fence, iid, &FENCE_IIDS, out)
 }
@@ -180,6 +184,55 @@ extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT
 }
 extern "system" fn release(this: This) -> u32 {
     object::release_boxed::<Fence>(this)
+}
+
+/// An owned COM reference to a [`Fence`], keeping it alive while a queue holds
+/// a wait or signal (or a deferred late signal) against it even if the title
+/// releases its own reference first.
+pub(crate) struct FenceRef(usize);
+
+impl FenceRef {
+    /// Retains an additional COM reference to `this` (a live [`Fence`]).
+    pub(crate) fn retain(this: This) -> Self {
+        object::add_ref(this);
+        Self(this as usize)
+    }
+
+    pub(crate) fn as_this(&self) -> This {
+        self.0 as This
+    }
+
+    pub(crate) fn addr(&self) -> usize {
+        self.0
+    }
+}
+
+impl Drop for FenceRef {
+    fn drop(&mut self) {
+        release(self.as_this());
+    }
+}
+
+impl Fence {
+    /// Blocks until `self.value` reaches at least `value` (`SetEventOnCompletion`
+    /// with a null event handle). Invokes `settle` once without holding
+    /// `self.waiters` when `value` has not been reached yet, then waits on
+    /// `self.changed` under `self.waiters` so signals from [`set`] cannot be lost.
+    fn wait_null_event_with(&self, value: u64, settle: impl FnOnce()) -> HRESULT {
+        {
+            let _waiters = self.waiters.lock().unwrap_or_else(|e| e.into_inner());
+            if self.value.load(Ordering::Acquire) >= value {
+                return S_OK;
+            }
+        }
+        settle();
+        let waiters = self.waiters.lock().unwrap_or_else(|e| e.into_inner());
+        let _waiters = self
+            .changed
+            .wait_while(waiters, |_| self.value.load(Ordering::Acquire) < value)
+            .unwrap_or_else(|e| e.into_inner());
+        S_OK
+    }
 }
 /// The title's call: the value.
 extern "system" fn completed(this: This) -> u64 {
@@ -227,31 +280,14 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
         }
     }
     if event.is_null() {
-        // Re-check under `waiters` before refusing: a concurrent rewind that
-        // still leaves `value` reached (e.g. `9 -> 3` while waiting for `2`)
-        // exits the fast path on `rewind_seq != seq0` and must still return `S_OK`.
-        {
-            let _waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
-            if fence.value.load(Ordering::Acquire) >= value {
-                return S_OK;
+        return fence.wait_null_event_with(value, || {
+            // With submissions sent to the card and not waited for
+            // (`crate::host::late`) the signal may be behind them: settle
+            // them without holding `fence.waiters` before blocking.
+            if crate::host::late() {
+                crate::host::settle_for_fence();
             }
-        }
-        // With submissions sent to the card and not waited for
-        // (`crate::host::late`) the signal may be behind them: they are
-        // settled, which sets it.
-        if crate::host::late() {
-            crate::host::settle_for_fence();
-            let _waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
-            if fence.value.load(Ordering::Acquire) >= value {
-                return S_OK;
-            }
-            tracing::warn!(value, "fence: a blocking wait (no event) is not implemented; refused");
-            return E_NOTIMPL;
-        }
-        // shortcut: a null event means "block until reached"; nothing can
-        // reach it while no GPU work runs, so fail instead of hanging.
-        tracing::warn!(value, "fence: a blocking wait (no event) is not implemented; refused");
-        return E_NOTIMPL;
+        });
     }
     let mut waiters = Some(fence.waiters.lock().unwrap_or_else(|e| e.into_inner()));
     if fence.value.load(Ordering::Acquire) >= value {
@@ -332,6 +368,7 @@ pub(crate) fn set(this: This, value: u64) {
             }
         }
         drop(waiters);
+        fence.changed.notify_all();
     }
     // Run post-signal hooks strictly after `with_signal_guard` and `waiters`
     // have both been released so no lock is acquired while pinned.
@@ -478,14 +515,26 @@ mod tests {
         assert_eq!(set_event_on_completion(out, 10, event), S_OK);
         let waited = unsafe { WaitForSingleObject(event, 0) };
         assert_eq!(waited, WAIT_OBJECT_0);
-        // Already-reached null event returns S_OK; unreached null event preserves E_NOTIMPL.
+        // Already-reached null event returns S_OK; unreached null event blocks until reached.
         assert_eq!(set_event_on_completion(out, 5, std::ptr::null_mut()), S_OK);
-        assert_eq!(set_event_on_completion(out, 99, std::ptr::null_mut()), E_NOTIMPL);
+        let f_block = Arc::new(OwnedFence(out));
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (f_w, done_w) = (f_block.clone(), done.clone());
+        let waiter = std::thread::spawn(move || {
+            let hr = set_event_on_completion(f_w.0, 99, std::ptr::null_mut());
+            done_w.store(true, Ordering::Release);
+            hr
+        });
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        assert!(!done.load(Ordering::Acquire), "unreached null event must block");
+        set(out, 99);
+        assert_eq!(waiter.join().unwrap(), S_OK);
+        assert!(done.load(Ordering::Acquire));
         assert!(fence(out).waiters.lock().unwrap().is_empty());
         assert_eq!(fence(out).rewind_seq.load(Ordering::Acquire), 0);
 
         unsafe { CloseHandle(event) };
-        release(out);
+        drop(f_block);
     }
 
     #[test]
@@ -684,27 +733,33 @@ mod tests {
     fn concurrent_rewind_after_fast_path_load_null_event_rechecks_under_lock() {
         use std::sync::Barrier;
 
-        // Case 1: rewind 9 -> 3 while null-event caller waits for 8 => E_NOTIMPL.
+        // Case 1: rewind 9 -> 3 while null-event caller waits for 8 => must block until 8 is reached.
         {
             let mut out: This = std::ptr::null_mut();
             assert_eq!(create(std::ptr::null_mut(), 9, 0, &FENCE_IIDS[0], &mut out), S_OK);
             let f = Arc::new(OwnedFence(out));
             let loaded = Arc::new(Barrier::new(2));
             let rewound = Arc::new(Barrier::new(2));
+            let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
 
-            let (f_w, b_l, b_r) = (f.clone(), loaded.clone(), rewound.clone());
+            let (f_w, b_l, b_r, done_w) = (f.clone(), loaded.clone(), rewound.clone(), done.clone());
             let caller = std::thread::spawn(move || {
                 let _hook = test_hooks::on_after_fast_load(move || {
                     b_l.wait();
                     b_r.wait();
                 });
-                set_event_on_completion(f_w.0, 8, std::ptr::null_mut())
+                let hr = set_event_on_completion(f_w.0, 8, std::ptr::null_mut());
+                done_w.store(true, Ordering::Release);
+                hr
             });
 
             loaded.wait();
             set(f.0, 3);
             rewound.wait();
-            assert_eq!(caller.join().unwrap(), E_NOTIMPL);
+            std::thread::sleep(std::time::Duration::from_millis(15));
+            assert!(!done.load(Ordering::Acquire), "rewound null-event waiter must block until reached");
+            set(f.0, 8);
+            assert_eq!(caller.join().unwrap(), S_OK);
             assert_eq!(fence(f.0).rewind_seq.load(Ordering::Acquire) & 1, 0);
         }
 

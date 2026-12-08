@@ -116,6 +116,7 @@ impl<T> KeptStore<T> {
     /// Static slot indices (`index < count`) that currently hold a kept
     /// resource, so stale-slot sweeps visit only populated slots instead of
     /// scanning the entire descriptor heap (up to 1.2M+ slots).
+    #[cfg(test)]
     fn static_indices(&self, count: u32) -> Vec<u32> {
         let mut indices = Vec::new();
         for stripe in &self.stripes {
@@ -262,6 +263,7 @@ const NULL_KIND_BUF_UAV: u8 = 3;
 const NULL_KIND_DEFAULT_SRV: u8 = 4;
 const NULL_KIND_BUF_UAV_RAW: u8 = 5;
 const NULL_KIND_BUF_UAV_FLOAT: u8 = 6;
+const NULL_KIND_TEX_UAV: u8 = 7;
 
 fn null_kind_for(view: &View) -> u8 {
     let is_buffer = |r: &usize| crate::resource::buffer_bytes(*r as crate::object::This).is_some();
@@ -272,6 +274,20 @@ fn null_kind_for(view: &View) -> u8 {
         View::Placed(true, resource, _) if resource[0] == 1 => null_kind_buf_uav(view),
         View::Unordered(r, _, desc) if is_buffer(r) || desc.is_some_and(|d| d[1] == 1) => null_kind_buf_uav(view),
         _ => NULL_KIND_OTHER,
+    }
+}
+
+/// Null descriptor kind saved in `view_null_kind` for sweeping forgotten slots:
+/// preserves texture UAVs (`NULL_KIND_TEX_UAV`) in addition to CBV / buffer SRV
+/// / buffer UAV kinds without affecting the `By::Write` `null_kind` cache.
+fn sweep_null_kind_for(view: &View) -> u8 {
+    let kind = null_kind_for(view);
+    if kind != NULL_KIND_OTHER {
+        return normalized_null_kind(kind);
+    }
+    match view {
+        View::Placed(true, ..) | View::Unordered(..) => NULL_KIND_TEX_UAV,
+        _ => NULL_KIND_DEFAULT_SRV,
     }
 }
 
@@ -381,6 +397,7 @@ const REMADE_AWAY: u64 = u32::MAX as u64;
 
 /// Whether a slot's `made` record names a `VIEWS` table entry whose generation
 /// has advanced since the slot was written (`descriptor::forget`).
+#[cfg(test)]
 fn is_stale_table_made(made: u64, generations: &[u32]) -> bool {
     if made == 0 || made == REMADE_AWAY {
         return false;
@@ -1509,7 +1526,7 @@ impl HostHeap {
     /// Unmakes any shader-visible descriptor slot whose view table entry has
     /// ended (`descriptor::forget`, because its title `Resource` was released),
     /// so released committed textures and buffers cannot stay pinned in VRAM.
-    pub(crate) fn unmake_ended_views(&self) -> usize {
+    pub(crate) fn unmake_ended_views(&self, base: u64, step: u64) -> usize {
         if self.sampler {
             return 0;
         }
@@ -1533,14 +1550,33 @@ impl HostHeap {
         let ended = super::filter_ended_entries(&candidates);
         let mut count = 0;
         for (index, expected_key) in ended {
+            let handle = base + u64::from(index) * step;
             let _stripe = self.made_locks[self.stripes.at(index)]
                 .0
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            if self.made.get(index as usize).is_some_and(|s| s.load(std::sync::atomic::Ordering::Relaxed) == expected_key) {
-                self.unmake(index);
-                count += 1;
+            if !self
+                .made
+                .get(index as usize)
+                .is_some_and(|s| s.load(std::sync::atomic::Ordering::Relaxed) == expected_key)
+            {
+                continue;
             }
+            if !crate::texevents::linger_over(handle) {
+                continue;
+            }
+            let kind = self.view_null_kind[index as usize].load(std::sync::atomic::Ordering::Relaxed);
+            let written_kind = write_null_kind(kind, self.cpu(index));
+            self.set_shift(index, 0);
+            #[cfg(feature = "diagnostics")]
+            self.set_null_why(index, 0);
+            self.made[index as usize].store(0, std::sync::atomic::Ordering::Relaxed);
+            self.null_kind[index as usize].store(written_kind, std::sync::atomic::Ordering::Relaxed);
+            self.keep(index, None);
+            self.note_buffer(index, None);
+            crate::texevents::not_shown(handle);
+            crate::texevents::nulled();
+            count += 1;
         }
         count
     }
@@ -1771,7 +1807,13 @@ impl HostHeap {
             crate::nullviews::clear();
             crate::nullviews::path(crate::nullviews::PATH_LIST);
         }
-        let kept = make(view, self.cpu(index));
+        // A sampler's record in a view heap is never made (`sampler_in_views`):
+        // the null-view path below covers it.
+        let kept = if !self.sampler && sampler_in_views(view, "a slot made for a list") {
+            None
+        } else {
+            make(view, self.cpu(index))
+        };
         if kept.is_none() {
             null_for(view, self.cpu(index));
         }
@@ -1797,6 +1839,7 @@ impl HostHeap {
     /// (`descriptor::forget`) with a valid null view and retires their pinned
     /// `ID3D12Resource` COM references so released textures/buffers and freed
     /// alias-pool heaps can be reclaimed from VRAM.
+    #[cfg(test)]
     pub(super) fn sweep_stale_kept(&self, heap_start: u64, step: u64, generations: &[u32]) -> usize {
         if self.sampler {
             return 0;
@@ -2302,6 +2345,8 @@ impl HostHeap {
                     (Some(_), None) => {}
                 }
                 event.map(|(kept, _)| (kept, 0))
+            } else if !self.sampler && sampler_in_views(&view, "a title slot mirrored") {
+                None
             } else {
                 let res = make(&view, self.cpu(index));
                 if self.sampler {
@@ -2313,7 +2358,7 @@ impl HostHeap {
             if kept.is_none() && !self.sampler {
                 let wanted = null_kind_for(&view);
                 self.view_null_kind[index as usize].store(
-                    normalized_null_kind(wanted),
+                    sweep_null_kind_for(&view),
                     std::sync::atomic::Ordering::Relaxed,
                 );
                 if crate::perf_flags::opt_view_mirror()
@@ -2329,7 +2374,7 @@ impl HostHeap {
             } else if kept.is_some() {
                 self.null_kind[index as usize].store(NULL_KIND_OTHER, std::sync::atomic::Ordering::Relaxed);
                 self.view_null_kind[index as usize].store(
-                    normalized_null_kind(null_kind_for(&view)),
+                    sweep_null_kind_for(&view),
                     std::sync::atomic::Ordering::Relaxed,
                 );
             }
@@ -3979,6 +4024,23 @@ fn constant_bytes(size: u32) -> u32 {
     size.min(LARGEST).next_multiple_of(256)
 }
 
+/// A sampler's record in a heap of views: the title's view heap lies in
+/// its frame allocator memory, so a slot can hold a sampler record left
+/// from earlier use. D3D12 allows `CreateSampler` only in a sampler heap;
+/// a sampler is never read through a view-heap slot, so give a null view
+/// there instead.
+fn sampler_in_views(view: &View, place: &'static str) -> bool {
+    if !matches!(view, View::Sampler(_) | View::ConsoleSampler(_)) {
+        return false;
+    }
+    static SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seen = SEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if seen <= 16 || seen.is_power_of_two() {
+        tracing::warn!(seen, place, "a sampler's record in a heap of views: a null view there instead");
+    }
+    true
+}
+
 /// Makes the host descriptor for `view` at `at`: the host resource it
 /// views, and for a raw buffer view the bytes by which it begins before
 /// the title's view (`raw_window`; 0 for any other view), which the slot's
@@ -4508,7 +4570,8 @@ fn normalized_null_kind(kind: u8) -> u8 {
         | NULL_KIND_BUF_SRV
         | NULL_KIND_BUF_UAV
         | NULL_KIND_BUF_UAV_RAW
-        | NULL_KIND_BUF_UAV_FLOAT => kind,
+        | NULL_KIND_BUF_UAV_FLOAT
+        | NULL_KIND_TEX_UAV => kind,
         _ => NULL_KIND_DEFAULT_SRV,
     }
 }
@@ -4567,6 +4630,23 @@ fn write_null_kind(kind: u8, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> u8 {
             crate::shows::wrote(at, None, "null");
         }
         NULL_KIND_BUF_SRV => null_buffer_view(at),
+        NULL_KIND_TEX_UAV => {
+            let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                Format: DXGI_FORMAT_R32_FLOAT,
+                ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
+                ..Default::default()
+            };
+            // SAFETY: a slot of our heap; a null resource is allowed with a desc.
+            unsafe {
+                host.device.CreateUnorderedAccessView(
+                    None::<&ID3D12Resource>,
+                    None::<&ID3D12Resource>,
+                    Some(&desc),
+                    at,
+                )
+            };
+            crate::shows::wrote(at, None, "null");
+        }
         _ => null_view(at),
     }
     kind
@@ -6543,5 +6623,26 @@ mod tests {
         let v = unsafe { volume.Anonymous.Texture3D };
         assert_eq!(v.MipSlice, 3);
         assert_eq!((v.FirstWSlice, v.WSize), (1, 1));
+    }
+
+    #[test]
+    fn only_sampler_records_are_samplers_in_a_heap_of_views() {
+        assert!(sampler_in_views(&View::Sampler([0; 13]), "test"));
+        assert!(sampler_in_views(&View::ConsoleSampler([0; 27]), "test"));
+        assert!(!sampler_in_views(&View::Constant(0, 256), "test"));
+        assert!(!sampler_in_views(&View::Shader(0, None), "test"));
+        assert!(!sampler_in_views(&View::Unordered(0, 0, None), "test"));
+    }
+
+    #[test]
+    fn null_kind_preserves_texture_uav_descriptor_type() {
+        let mut tex_desc = [0u32; 14];
+        tex_desc[0] = 3; // TEXTURE2D
+        let mut buf_desc = [0u32; 14];
+        buf_desc[0] = 1; // BUFFER
+        assert_eq!(null_kind_for(&View::Placed(true, tex_desc, [0; 16])), NULL_KIND_OTHER);
+        assert_eq!(sweep_null_kind_for(&View::Placed(true, tex_desc, [0; 16])), NULL_KIND_TEX_UAV);
+        assert_eq!(normalized_null_kind(NULL_KIND_TEX_UAV), NULL_KIND_TEX_UAV);
+        assert_ne!(sweep_null_kind_for(&View::Placed(true, buf_desc, [0; 16])), NULL_KIND_TEX_UAV);
     }
 }

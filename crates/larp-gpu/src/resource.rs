@@ -12,7 +12,7 @@ use std::ptr::NonNull;
 use larp_formats::texture;
 
 use crate::object::{
-    self, E_INVALIDARG, E_OUTOFMEMORY, HEAP, HRESULT, Iid, Object, RESOURCE, S_OK, Table, This,
+    self, E_INVALIDARG, E_NOTIMPL, E_OUTOFMEMORY, HEAP, HRESULT, Iid, Object, RESOURCE, S_OK, Table, This,
     guid,
 };
 
@@ -841,29 +841,137 @@ pub(crate) extern "system" fn allocation_info(
         unsafe { std::slice::from_raw_parts(descs, count as usize) }
     };
     // SAFETY: the caller passes room for the value.
-    unsafe { out.write(place(descs.iter(), |_, _| ())) };
+    unsafe { out.write(place(descs.iter().copied().map(Some), |_, _| ())) };
     out
 }
 
-/// The newer description: the plain one, then a sampler feedback mip
-/// region (width, height, depth).
+/// The newer description (`D3D12_RESOURCE_DESC1`, its layout checked against
+/// the windows crate's type below): the plain description and the sampler
+/// feedback mip region.
 #[repr(C)]
+#[derive(Debug, Clone, Copy)]
 pub(crate) struct ResourceDesc1 {
-    desc: ResourceDesc,
+    dimension: u32,
+    alignment: u64,
+    width: u64,
+    height: u32,
+    depth_or_array_size: u16,
+    mip_levels: u16,
+    format: u32,
+    sample_count: u32,
+    sample_quality: u32,
+    layout: u32,
+    flags: u32,
     mip_region: [u32; 3],
 }
-const _: () = assert!(size_of::<ResourceDesc1>() == 72);
+const _: () = {
+    use core::mem::{align_of, offset_of, size_of};
+    use windows::Win32::Graphics::Direct3D12::{D3D12_MIP_REGION, D3D12_RESOURCE_DESC1};
+
+    assert!(size_of::<ResourceDesc1>() == 64);
+    assert!(size_of::<ResourceDesc1>() == size_of::<D3D12_RESOURCE_DESC1>());
+    assert!(align_of::<ResourceDesc1>() == align_of::<D3D12_RESOURCE_DESC1>());
+    assert!(offset_of!(ResourceDesc1, dimension) == offset_of!(D3D12_RESOURCE_DESC1, Dimension));
+    assert!(offset_of!(ResourceDesc1, alignment) == offset_of!(D3D12_RESOURCE_DESC1, Alignment));
+    assert!(offset_of!(ResourceDesc1, width) == offset_of!(D3D12_RESOURCE_DESC1, Width));
+    assert!(offset_of!(ResourceDesc1, height) == offset_of!(D3D12_RESOURCE_DESC1, Height));
+    assert!(
+        offset_of!(ResourceDesc1, depth_or_array_size)
+            == offset_of!(D3D12_RESOURCE_DESC1, DepthOrArraySize)
+    );
+    assert!(offset_of!(ResourceDesc1, mip_levels) == offset_of!(D3D12_RESOURCE_DESC1, MipLevels));
+    assert!(offset_of!(ResourceDesc1, format) == offset_of!(D3D12_RESOURCE_DESC1, Format));
+    assert!(
+        offset_of!(ResourceDesc1, sample_count)
+            == offset_of!(D3D12_RESOURCE_DESC1, SampleDesc.Count)
+    );
+    assert!(
+        offset_of!(ResourceDesc1, sample_quality)
+            == offset_of!(D3D12_RESOURCE_DESC1, SampleDesc.Quality)
+    );
+    assert!(offset_of!(ResourceDesc1, layout) == offset_of!(D3D12_RESOURCE_DESC1, Layout));
+    assert!(offset_of!(ResourceDesc1, flags) == offset_of!(D3D12_RESOURCE_DESC1, Flags));
+    assert!(
+        offset_of!(ResourceDesc1, mip_region)
+            == offset_of!(D3D12_RESOURCE_DESC1, SamplerFeedbackMipRegion)
+    );
+    assert!(size_of::<[u32; 3]>() == size_of::<D3D12_MIP_REGION>());
+};
+
+impl ResourceDesc1 {
+    fn is_sampler_feedback(&self) -> bool {
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_FORMAT_SAMPLER_FEEDBACK_MIN_MIP_OPAQUE,
+            DXGI_FORMAT_SAMPLER_FEEDBACK_MIP_REGION_USED_OPAQUE,
+        };
+        self.format == DXGI_FORMAT_SAMPLER_FEEDBACK_MIN_MIP_OPAQUE.0 as u32
+            || self.format == DXGI_FORMAT_SAMPLER_FEEDBACK_MIP_REGION_USED_OPAQUE.0 as u32
+    }
+
+    fn as_desc(self) -> ResourceDesc {
+        ResourceDesc {
+            dimension: self.dimension,
+            alignment: self.alignment,
+            width: self.width,
+            height: self.height,
+            depth_or_array_size: self.depth_or_array_size,
+            mip_levels: self.mip_levels,
+            format: self.format,
+            sample_count: self.sample_count,
+            sample_quality: self.sample_quality,
+            layout: self.layout,
+            flags: self.flags,
+        }
+    }
+
+    fn from_desc(desc: ResourceDesc) -> Self {
+        Self {
+            dimension: desc.dimension,
+            alignment: desc.alignment,
+            width: desc.width,
+            height: desc.height,
+            depth_or_array_size: desc.depth_or_array_size,
+            mip_levels: desc.mip_levels,
+            format: desc.format,
+            sample_count: desc.sample_count,
+            sample_quality: desc.sample_quality,
+            layout: desc.layout,
+            flags: desc.flags,
+            mip_region: [0; 3],
+        }
+    }
+}
+
+unsafe fn desc1_words(desc: *const ResourceDesc1) -> [u32; 14] {
+    // SAFETY: caller ensures `desc` points to a readable 64-byte `ResourceDesc1`.
+    let raw = unsafe {
+        desc.cast::<[std::mem::MaybeUninit<u32>; 16]>()
+            .read_unaligned()
+    };
+    let mut words = [0u32; 14];
+    // SAFETY: word 0 (`dimension`) and words 2..13 (`alignment`..`flags`) are
+    // initialized non-padding fields of `ResourceDesc1`.
+    unsafe {
+        words[0] = raw[0].assume_init();
+        for i in 2..13 {
+            words[i] = raw[i].assume_init();
+        }
+    }
+    words
+}
 
 /// Where one resource goes in [`allocation_info2`]'s placement.
 #[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct AllocationInfo1 {
     offset: u64,
     alignment: u64,
     size: u64,
 }
 
-/// Device method 0x360 (`ID3D12Device8`): [`allocation_info`] for newer
-/// descriptions, also telling where each resource goes.
+/// Device method 0x360 (`ID3D12Device8::GetResourceAllocationInfo2`):
+/// [`allocation_info`] for 64-byte `D3D12_RESOURCE_DESC1` descriptions, also
+/// telling where each resource goes.
 pub(crate) extern "system" fn allocation_info2(
     out: *mut AllocationInfo,
     _: This,
@@ -872,27 +980,34 @@ pub(crate) extern "system" fn allocation_info2(
     descs: *const ResourceDesc1,
     each: *mut AllocationInfo1,
 ) -> *mut AllocationInfo {
-    let descs = if descs.is_null() {
-        &[][..]
-    } else {
-        // SAFETY: the title passes `count` descriptions.
-        unsafe { std::slice::from_raw_parts(descs, count as usize) }
-    };
-    let total = place(descs.iter().map(|d| &d.desc), |i, info| {
-        if !each.is_null() {
-            // SAFETY: the title passes room for `count` entries.
-            unsafe { each.add(i).write(info) };
-        }
-    });
+    let count = if descs.is_null() { 0 } else { count as usize };
+    let total = place(
+        (0..count).map(|i| {
+            // SAFETY: the title passes `count` contiguous 64-byte descriptions.
+            let desc1 = unsafe { descs.add(i).read_unaligned() };
+            if desc1.is_sampler_feedback() {
+                tracing::warn!(?desc1, "sampler feedback resources are not supported");
+                None
+            } else {
+                Some(desc1.as_desc())
+            }
+        }),
+        |i, info| {
+            if !each.is_null() {
+                // SAFETY: the title passes room for `count` entries.
+                unsafe { each.add(i).write(info) };
+            }
+        },
+    );
     // SAFETY: the caller passes room for the value.
     unsafe { out.write(total) };
     out
 }
 
 /// Resources placed one after another: the whole footprint, telling `each`
-/// where every resource goes. Unknown sizes give the documented `u64::MAX`.
-fn place<'a>(
-    descs: impl Iterator<Item = &'a ResourceDesc>,
+/// where every resource goes. Unknown sizes give `u64::MAX`.
+fn place(
+    descs: impl Iterator<Item = Option<ResourceDesc>>,
     mut each: impl FnMut(usize, AllocationInfo1),
 ) -> AllocationInfo {
     let mut total = AllocationInfo {
@@ -900,8 +1015,13 @@ fn place<'a>(
         alignment: KIB_64,
     };
     for (i, desc) in descs.enumerate() {
-        let Some(one) = footprint(desc) else {
-            tracing::warn!(?desc, "no size for this resource");
+        let Some((desc, one)) = desc.and_then(|desc| {
+            let Some(one) = footprint(&desc) else {
+                tracing::warn!(?desc, "no size for this resource");
+                return None;
+            };
+            Some((desc, one))
+        }) else {
             each(
                 i,
                 AllocationInfo1 {
@@ -2161,6 +2281,22 @@ impl HostTexture {
             .apply(self.shape, sub, layout);
     }
 
+    /// The layout of flattened subresource `subresource` after the lists
+    /// submitted so far, or `None` if out of range for `self.shape`.
+    pub(crate) fn layout_of(&self, subresource: u32) -> Option<u32> {
+        let [mips, slices, planes] = self.shape;
+        let total = mips.checked_mul(slices)?.checked_mul(planes)?;
+        if subresource >= total {
+            return None;
+        }
+        let layouts = self.layouts.lock().unwrap_or_else(|e| e.into_inner());
+        if layouts.each.is_empty() {
+            Some(layouts.all)
+        } else {
+            layouts.each.get(subresource as usize).copied()
+        }
+    }
+
     /// Its mips, array slices and planes.
     pub(crate) fn shape(&self) -> [u32; 3] {
         self.shape
@@ -2854,7 +2990,7 @@ pub(crate) extern "system" fn create_committed3(
     _: This,
     heap: *const HeapProperties,
     heap_flags: u32,
-    desc: *const ResourceDesc,
+    desc: *const ResourceDesc1,
     layout: u32,
     clear: *const c_void,
     _protected: This,
@@ -2863,6 +2999,21 @@ pub(crate) extern "system" fn create_committed3(
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
+    let desc = if desc.is_null() {
+        None
+    } else {
+        // SAFETY: when non-null, the title passes a readable 64-byte `D3D12_RESOURCE_DESC1`.
+        let desc1 = unsafe { desc.read_unaligned() };
+        if desc1.is_sampler_feedback() {
+            tracing::warn!(?desc1, "sampler feedback resources are not supported");
+            if !out.is_null() {
+                // SAFETY: checked non-null; the title passes room for a pointer.
+                unsafe { out.write(std::ptr::null()) };
+            }
+            return E_NOTIMPL;
+        }
+        Some(desc1.as_desc())
+    };
     let casts: &[u32] = if castable_count == 0 || castable.is_null() {
         &[]
     } else {
@@ -2873,12 +3024,15 @@ pub(crate) extern "system" fn create_committed3(
         crate::formatviews::add(crate::formatviews::N::TitleLists, 1);
         static SAID: std::sync::Once = std::sync::Once::new();
         SAID.call_once(|| {
-            // SAFETY: the title passes a description (null is tolerated).
-            let desc = unsafe { desc.as_ref() }.copied();
-            tracing::debug!(?desc, ?casts, "format views: the title made a committed resource with a castable list (said once; counted)");
+            tracing::debug!(
+                ?desc,
+                ?casts,
+                "format views: the title made a committed resource with a castable list (said once; counted)"
+            );
         });
     }
-    committed(heap, heap_flags, desc, layout, clear, casts, iid, out)
+    let desc_ptr = desc.as_ref().map_or(std::ptr::null(), std::ptr::from_ref);
+    committed(heap, heap_flags, desc_ptr, layout, clear, casts, iid, out)
 }
 
 /// Device method 0x428, one of the `ID3D12Device9` to `ID3D12Device11`
@@ -2887,32 +3041,44 @@ pub(crate) extern "system" fn create_committed3(
 /// layout, clear value, iid, out)`, as `CreatePlacedResourceX` with
 /// enhanced barriers. GPU addresses are CPU addresses, so the resource is
 /// a view of that memory. `D3D12_RESOURCE_DESC1` starts like the plain
-/// description; its sampler feedback region is not needed.
+/// description; `DXGI_FORMAT_SAMPLER_FEEDBACK_*` descriptors are rejected at
+/// every [`ResourceDesc1`] entry point (`E_NOTIMPL` / `u64::MAX`), so
+/// `SamplerFeedbackMipRegion` is never discarded on sampler-feedback
+/// resources.
 pub(crate) extern "system" fn create_at_address(
     this: This,
     address: u64,
-    desc: *const ResourceDesc,
+    desc: *const ResourceDesc1,
     layout: u32,
     clear: *const c_void,
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
-    // SAFETY: the title passes a description (null is tolerated).
-    let Some(&desc) = (unsafe { desc.as_ref() }) else {
+    if desc.is_null() {
         return E_INVALIDARG;
-    };
+    }
+    // SAFETY: `desc` is non-null; the title passes a readable 64-byte `D3D12_RESOURCE_DESC1`.
+    let desc1 = unsafe { desc.read_unaligned() };
+    if desc1.is_sampler_feedback() {
+        tracing::warn!(?desc1, "sampler feedback resources are not supported");
+        if !out.is_null() {
+            // SAFETY: checked non-null; the title passes room for a pointer.
+            unsafe { out.write(std::ptr::null()) };
+        }
+        return E_NOTIMPL;
+    }
+    // SAFETY: `desc` is non-null; the title passes a readable 64-byte `D3D12_RESOURCE_DESC1`.
+    let (words, desc) = (unsafe { desc1_words(desc) }, desc1.as_desc());
     if address == 0 {
         return E_INVALIDARG;
     }
     if crate::mips::is_handle(address) {
-        return at_handle(address, desc, layout, clear, iid, out);
+        return at_handle(address, desc, &words, layout, clear, iid, out);
     }
     // A texture object of the title's in the streaming arena: in a
     // resource's chunk, where a loaded texture's object is at its handle,
     // it is counted (`crate::mips::arena_texture`).
     if !this.is_null() && desc.dimension != BUFFER && crate::pager::in_arena(address as usize, 1) {
-        // SAFETY: 56 bytes in the description's layout.
-        let words = unsafe { std::ptr::from_ref(&desc).cast::<[u32; 14]>().read_unaligned() };
         crate::mips::arena_texture(address, false, &words);
     }
     tracing::trace!(
@@ -3000,10 +3166,16 @@ pub(crate) extern "system" fn create_at_address(
 /// passed to it, and it is in its resting state when any list that names
 /// it runs (its upload's drain goes ahead of every list of the submission
 /// that first could; `crate::mips` counts a layout that writes).
-fn at_handle(handle: u64, desc: ResourceDesc, layout: u32, clear: *const c_void, iid: *const Iid, out: *mut This) -> HRESULT {
-    // SAFETY: 56 bytes in the description's layout.
-    let words = unsafe { std::ptr::from_ref(&desc).cast::<[u32; 14]>().read_unaligned() };
-    let (texture, rest) = match crate::mips::object_asked(handle, &words, layout) {
+fn at_handle(
+    handle: u64,
+    desc: ResourceDesc,
+    words: &[u32; 14],
+    layout: u32,
+    clear: *const c_void,
+    iid: *const Iid,
+    out: *mut This,
+) -> HRESULT {
+    let (texture, rest) = match crate::mips::object_asked(handle, words, layout) {
         crate::mips::AtHandle::Mip => {
             if !out.is_null() {
                 // SAFETY: the title's out pointer.
@@ -3492,11 +3664,12 @@ fn texture_at_table(address: u64, desc: &[u32; 14]) -> Option<This> {
     if d.dimension == BUFFER {
         return None;
     }
+    let d1 = ResourceDesc1::from_desc(d);
     let mut out = std::ptr::null();
     let made = create_at_address(
         std::ptr::null(),
         address,
-        &d,
+        &d1,
         0,
         std::ptr::null(),
         &RESOURCE_IIDS[0],

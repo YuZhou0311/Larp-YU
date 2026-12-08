@@ -254,7 +254,7 @@ fn side(layout: u32, access: u32, sync: u32, depth_unordered: bool) -> (u32, u32
     // (ALL names every stage: no other bit goes with it. NONE goes with no
     // access.)
     let with_copy = |sync: u32| if sync & SYNC_ALL != 0 || sync == SYNC_NONE { sync } else { sync | SYNC_COPY };
-    match layout {
+    let (layout, access, sync) = match layout {
         LAYOUT_DISPLAYED => (LAYOUT_COMMON, ACCESS_COMMON, SYNC_ALL),
         LAYOUT_UNORDERED_ACCESS if depth_unordered => {
             if access == ACCESS_NO_ACCESS {
@@ -272,7 +272,17 @@ fn side(layout: u32, access: u32, sync: u32, depth_unordered: bool) -> (u32, u32
             }
         }
         _ => (layout, access, sync),
-    }
+    };
+    // The enhanced-barrier spec requires NONE to pair with NO_ACCESS and
+    // ALL to stand alone. Widen malformed title scopes conservatively.
+    let sync = if sync & SYNC_ALL != 0 {
+        SYNC_ALL
+    } else if sync == SYNC_NONE && access != ACCESS_NO_ACCESS {
+        SYNC_ALL
+    } else {
+        sync
+    };
+    (layout, access, sync)
 }
 
 /// The layout a title texture's host texture is made in for the layout the
@@ -361,13 +371,59 @@ pub(crate) fn state_layout(state: u32) -> u32 {
 /// (one of COPY_SOURCE, COPY_DEST, SHADER_RESOURCE) with no change of
 /// layout, by the specification's table of the accesses each layout is
 /// compatible with.
-fn holds(layout: u32, access: u32) -> bool {
+pub(crate) fn holds(layout: u32, access: u32) -> bool {
     match access {
         ACCESS_SHADER_RESOURCE => matches!(layout, 0 | 1 | 6 | 18 | 19 | 21),
         ACCESS_COPY_SOURCE => matches!(layout, 0 | 1 | 7 | 18 | 19 | 22),
         ACCESS_COPY_DEST => matches!(layout, 0 | 8 | 18 | 23),
         _ => false,
     }
+}
+
+/// Whether `D3D12_BARRIER_SUBRESOURCE_RANGE` `sub` covers flattened
+/// `subresource` on a texture of `shape = [mips, slices, planes]`.
+pub(crate) fn subresource_in_range(shape: [u32; 3], sub: [u32; 6], subresource: u32) -> bool {
+    let [mips, slices, planes] = shape;
+    let Some(total) = mips.checked_mul(slices).and_then(|n| n.checked_mul(planes)) else {
+        return false;
+    };
+    if subresource >= total {
+        return false;
+    }
+    if sub[1] == 0 {
+        return sub[0] == u32::MAX || sub[0] == subresource;
+    }
+    let mip = subresource % mips;
+    let slice = (subresource / mips) % slices;
+    let plane = subresource / (mips * slices);
+    mip >= sub[0]
+        && mip < sub[0].saturating_add(sub[1])
+        && slice >= sub[2]
+        && slice < sub[2].saturating_add(sub[3])
+        && plane >= sub[4]
+        && plane < sub[4].saturating_add(sub[5])
+}
+
+/// Resolves the current host layout of flattened `subresource` starting from
+/// `initial` and applying barrier `(sub, layout)` entries in recording order.
+pub(crate) fn resolve_subresource_layout(
+    shape: [u32; 3],
+    initial: u32,
+    entries: impl IntoIterator<Item = ([u32; 6], u32)>,
+    subresource: u32,
+) -> Option<u32> {
+    let [mips, slices, planes] = shape;
+    let total = mips.checked_mul(slices)?.checked_mul(planes)?;
+    if subresource >= total {
+        return None;
+    }
+    let mut layout = initial;
+    for (sub, stated) in entries {
+        if subresource_in_range(shape, sub, subresource) {
+            layout = stated;
+        }
+    }
+    Some(layout)
 }
 
 /// The texture barriers that take host texture `texture` of a title
@@ -2223,5 +2279,78 @@ mod tests {
             [ACCESS_COMMON, ACCESS_DEPTH_STENCIL_WRITE]
         )
         .touches_twin());
+    }
+
+    #[test]
+    fn sync_none_is_kept_only_with_no_access() {
+        let cases = [
+            (LAYOUT_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE, false),
+            (LAYOUT_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS, true),
+            (LAYOUT_COPY_DEST, ACCESS_COPY_DEST, false),
+            (LAYOUT_RENDER_TARGET, ACCESS_COMMON, false),
+        ];
+        for (layout, access, depth_unordered) in cases {
+            let (_, actual_access, sync) = side(layout, access, SYNC_NONE, depth_unordered);
+            assert_ne!(actual_access, ACCESS_NO_ACCESS);
+            assert_eq!(sync, SYNC_ALL);
+        }
+        assert_eq!(
+            side(LAYOUT_SHADER_RESOURCE, ACCESS_NO_ACCESS, SYNC_NONE, false),
+            (LAYOUT_GENERIC_READ, ACCESS_NO_ACCESS, SYNC_NONE),
+        );
+        assert_eq!(
+            side(LAYOUT_UNDEFINED, ACCESS_NO_ACCESS, SYNC_NONE, false),
+            (LAYOUT_UNDEFINED, ACCESS_NO_ACCESS, SYNC_NONE),
+        );
+    }
+
+    #[test]
+    fn sync_all_is_never_combined_with_other_scopes() {
+        let (_, _, sync) = side(
+            LAYOUT_SHADER_RESOURCE,
+            ACCESS_SHADER_RESOURCE,
+            SYNC_ALL | SYNC_COPY,
+            false,
+        );
+        assert_eq!(sync, SYNC_ALL);
+    }
+
+    #[test]
+    fn copy_source_holds_only_compatible_layouts() {
+        for layout in [LAYOUT_COMMON, LAYOUT_GENERIC_READ, LAYOUT_COPY_SOURCE, LAYOUT_DIRECT_GENERIC_READ] {
+            assert!(holds(layout, ACCESS_COPY_SOURCE), "layout {layout} should allow COPY_SOURCE");
+        }
+        for layout in [
+            LAYOUT_RENDER_TARGET,
+            LAYOUT_UNORDERED_ACCESS,
+            LAYOUT_COPY_DEST,
+            LAYOUT_SHADER_RESOURCE,
+            LAYOUT_UNDEFINED,
+        ] {
+            assert!(!holds(layout, ACCESS_COPY_SOURCE), "layout {layout} must be bracketed before COPY_SOURCE");
+        }
+    }
+
+    #[test]
+    fn multi_subresource_nonzero_mip_and_slice_layouts_require_copy_source_bracket() {
+        let shape = [4, 3, 1];
+        let mip2_slice0 = 2;
+        let mip1_slice2 = 1 + 2 * 4;
+        let entries = [
+            (WHOLE, LAYOUT_SHADER_RESOURCE),
+            ([mip2_slice0, 0, 0, 0, 0, 0], LAYOUT_RENDER_TARGET),
+            ([1, 2, 1, 2, 0, 1], LAYOUT_UNORDERED_ACCESS),
+            ([0, 0, 0, 0, 0, 0], LAYOUT_COPY_SOURCE),
+        ];
+        let rt_layout = resolve_subresource_layout(shape, LAYOUT_COMMON, entries, mip2_slice0).unwrap();
+        assert_eq!(rt_layout, LAYOUT_RENDER_TARGET);
+        assert!(!holds(rt_layout, ACCESS_COPY_SOURCE));
+        let uav_layout = resolve_subresource_layout(shape, LAYOUT_COMMON, entries, mip1_slice2).unwrap();
+        assert_eq!(uav_layout, LAYOUT_UNORDERED_ACCESS);
+        assert!(!holds(uav_layout, ACCESS_COPY_SOURCE));
+        let copy_layout = resolve_subresource_layout(shape, LAYOUT_COMMON, entries, 0).unwrap();
+        assert_eq!(copy_layout, LAYOUT_COPY_SOURCE);
+        assert!(holds(copy_layout, ACCESS_COPY_SOURCE));
+        assert_eq!(resolve_subresource_layout(shape, LAYOUT_COMMON, entries, 12), None);
     }
 }

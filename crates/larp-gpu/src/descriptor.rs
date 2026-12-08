@@ -392,10 +392,14 @@ pub(crate) fn unmake_stale_pool(before: u64) -> usize {
 pub(crate) fn unmake_ended_views() -> usize {
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
     let mut total = 0;
-    for &(_, _, h) in heaps.iter() {
+    for &(start, _, h) in heaps.iter() {
         // SAFETY: registered heaps are live (removed in Drop under SHADER_HEAPS write lock).
-        if let Some(Some(host)) = unsafe { &*(h as *const Heap) }.host.get() {
-            total += host.unmake_ended_views();
+        let heap = unsafe { &*(h as *const Heap) };
+        let Some(step) = increment(heap.desc.kind) else {
+            continue;
+        };
+        if let Some(Some(host)) = heap.host.get() {
+            total += host.unmake_ended_views(start, u64::from(step));
         }
     }
     total
@@ -1633,6 +1637,8 @@ pub(crate) fn ended_count() -> u64 {
 /// taken has finished and been reset (`stage::order_passed(stamp)`), so no
 /// pre-forget command list can observe a null descriptor where it expected the
 /// forgotten resource.
+#[cfg(test)]
+#[allow(dead_code)]
 pub(crate) fn sweep_stale_kept() -> usize {
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicU64, Ordering};
