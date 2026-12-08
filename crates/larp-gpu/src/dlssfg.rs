@@ -1355,15 +1355,21 @@ pub(crate) fn last_pace_target() -> Option<PaceTarget> {
     held(&LAST_PACE_TARGET).clone()
 }
 
-/// Low-latency 1-frame-in-flight pacing (`LARP_FG_LOW_LATENCY`, on by default):
+/// Lock-free title-thread GPU pacing (`LARP_FG_LOW_LATENCY`, default depth `2`):
 /// called on the title's `Present` thread right after enqueueing Frame N's
 /// `Present` onto `larp-queue`. Waits cleanly without holding any locks until
-/// `target.fence >= target.value` (Frame N-1's `copy_fence` when async FG is
-/// active, or `gen_fence` on sync FG), keeping `larp-queue` 100% awake to feed
+/// `target.fence >= target.value`, keeping `larp-queue` 100% awake to feed
 /// `queues[GRAPHICS]` while preventing the title from bursting 3+ frames ahead
-/// into overflow stalls.
+/// into `p.frames` overflow stalls.
+///
+/// Default depth `2` (waiting on Frame N-2's `gen_fence`) allows 2 frames in
+/// flight on `queues[GRAPHICS]`, matching RAGE's update+render CPU pipeline and
+/// avoiding double-stalling alongside NVIDIA Reflex on heavy 10k+ draw scenes,
+/// while still bounding `p.frames` to <= 2 pending frames. Set
+/// `LARP_FG_LOW_LATENCY=1` for strict 1-frame-in-flight pacing on `copy_fence`,
+/// or `LARP_FG_LOW_LATENCY=0` to disable pacing entirely.
 pub(crate) fn wait_for_gen_pace(target: Option<PaceTarget>) {
-    if !low_latency_pacing() || generated_each() == 0 {
+    if fg_pace_depth() == 0 || generated_each() == 0 {
         return;
     }
     if let Some(PaceTarget { fence, value }) = target
@@ -1373,22 +1379,33 @@ pub(crate) fn wait_for_gen_pace(target: Option<PaceTarget>) {
     }
 }
 
-/// Whether low-latency 1-frame-in-flight GPU pacing (`LARP_FG_LOW_LATENCY`) is enabled.
-fn low_latency_pacing() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        !std::env::var("LARP_FG_LOW_LATENCY")
-            .ok()
-            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
-    })
+/// Parses `LARP_FG_LOW_LATENCY` into an in-flight frame depth cap:
+/// - `0` / `off` / `false` / `no`: disabled (0)
+/// - `1` / `strict`: strict 1-frame-in-flight pacing on `copy_fence` / `gen_fence`
+/// - `2` / `on` / `true` / `yes` / `auto` / unset: 2-frame-in-flight pacing (default)
+fn parse_fg_pace_depth(value: Option<&str>) -> u64 {
+    match value.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("0" | "off" | "false" | "no") => 0,
+        Some("1" | "strict") => 1,
+        Some("2" | "on" | "true" | "yes" | "auto") | None => 2,
+        Some(other) => other.parse::<u64>().ok().map(|d| d.min(2)).unwrap_or(2),
+    }
 }
 
-/// Computes the target `gen_fence` value to wait for so at most 1 previous
-/// generated frame stays uncompleted on GPU (keeping the just-submitted frame
-/// running on GPU with zero bubbles).
-#[cfg(test)]
-fn pace_target_for(gen_value: u64) -> u64 {
-    gen_value.saturating_sub(1)
+/// Configured in-flight frame depth cap for FG pacing (`LARP_FG_LOW_LATENCY`).
+fn fg_pace_depth() -> u64 {
+    static DEPTH: OnceLock<u64> = OnceLock::new();
+    *DEPTH.get_or_init(|| parse_fg_pace_depth(std::env::var("LARP_FG_LOW_LATENCY").ok().as_deref()))
+}
+
+/// Computes the target fence value published by Frame `N-1` (with `gen_value`)
+/// so Frame `N`'s `Present` keeps at most `depth` frames in flight on GPU.
+fn pace_target_for_depth(gen_value: u64, depth: u64) -> u64 {
+    match depth {
+        0 => 0,
+        1 => gen_value,
+        d => gen_value.saturating_sub(d - 1),
+    }
 }
 
 /// Waits on `fence` to reach `target` using a thread-local auto-reset Win32 event
@@ -3116,19 +3133,29 @@ pub(crate) fn present(
     // Hand the generated frame to `pacer`: as soon as `gen_fence` reaches
     // `gen_value`, `pacer` immediately shows `Generated(0)` on `present_queue`,
     // then spaces `Generated(1..each)` and `Kept` evenly across the measured
-    // GPU-to-GPU frame interval. Publish the graphics-completion fence
-    // (`ag.copy_fence` when async FG ran, else `gen_fence`) so the title's
-    // Present thread wakes as soon as `queues[GRAPHICS]` finishes Frame N-1
-    // instead of waiting an extra ~4.5 ms for async FG evaluation.
-    let pace_target = match (async_copy_seq, p.async_gen.as_ref()) {
-        (Some(copy_seq), Some(ag)) => Some(PaceTarget {
-            fence: ag.copy_fence.clone(),
-            value: copy_seq,
-        }),
-        _ => Some(PaceTarget {
-            fence: p.gen_fence.clone(),
-            value: gen_value,
-        }),
+    // GPU-to-GPU frame interval. Publish the pacing fence target according to
+    // `LARP_FG_LOW_LATENCY` (default depth 2: `gen_fence @ gen_value - 1` keeps
+    // 2 frames in flight so 10k+ draw scenes never starve the GPU alongside Reflex
+    // while bounding `p.frames` <= 2; depth 1 targets `ag.copy_fence` on async FG).
+    let pace_target = match fg_pace_depth() {
+        0 => None,
+        1 => match (async_copy_seq, p.async_gen.as_ref()) {
+            (Some(copy_seq), Some(ag)) => Some(PaceTarget {
+                fence: ag.copy_fence.clone(),
+                value: copy_seq,
+            }),
+            _ => Some(PaceTarget {
+                fence: p.gen_fence.clone(),
+                value: gen_value,
+            }),
+        },
+        depth => {
+            let value = pace_target_for_depth(gen_value, depth);
+            (value != 0).then(|| PaceTarget {
+                fence: p.gen_fence.clone(),
+                value,
+            })
+        }
     };
     *held(&LAST_PACE_TARGET) = pace_target;
     p.frames.push_back(PendingFrame {
@@ -3591,15 +3618,29 @@ impl ForStreamline {
 mod pacing_tests {
     use super::{
         Duration, Instant, Shown, anchor_wait_cap, build_frame_schedule, clamp_step, fence_reached,
-        pace_target_for, smooth_gpu_interval,
+        pace_target_for_depth, parse_fg_pace_depth, smooth_gpu_interval,
     };
 
     #[test]
-    fn pace_target_keeps_one_frame_in_flight() {
-        assert_eq!(pace_target_for(0), 0);
-        assert_eq!(pace_target_for(1), 0);
-        assert_eq!(pace_target_for(2), 1);
-        assert_eq!(pace_target_for(100), 99);
+    fn pace_target_depth_and_env_parsing() {
+        assert_eq!(parse_fg_pace_depth(None), 2);
+        assert_eq!(parse_fg_pace_depth(Some("auto")), 2);
+        assert_eq!(parse_fg_pace_depth(Some("2")), 2);
+        assert_eq!(parse_fg_pace_depth(Some("1")), 1);
+        assert_eq!(parse_fg_pace_depth(Some("strict")), 1);
+        assert_eq!(parse_fg_pace_depth(Some("0")), 0);
+        assert_eq!(parse_fg_pace_depth(Some("off")), 0);
+
+        // Depth 2: Frame N-1 publishes gen_value - 1 so Frame N waits on Frame N-2.
+        assert_eq!(pace_target_for_depth(0, 2), 0);
+        assert_eq!(pace_target_for_depth(1, 2), 0);
+        assert_eq!(pace_target_for_depth(2, 2), 1);
+        assert_eq!(pace_target_for_depth(100, 2), 99);
+        // Depth 1: Frame N-1 publishes gen_value so Frame N waits on Frame N-1.
+        assert_eq!(pace_target_for_depth(1, 1), 1);
+        assert_eq!(pace_target_for_depth(100, 1), 100);
+        // Depth 0: disabled.
+        assert_eq!(pace_target_for_depth(100, 0), 0);
     }
 
     #[test]
