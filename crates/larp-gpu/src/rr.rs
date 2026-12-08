@@ -316,6 +316,45 @@ impl View {
         world_to_view[3][3] = 1.0;
         Some(View { world_to_view, view_to_world: inverse, position, scale })
     }
+
+    /// Builds a [`View`] directly from the title viewport camera hook (`crate::dlssfg::Camera`).
+    pub(crate) fn of_camera(cam: &crate::dlssfg::Camera) -> Option<View> {
+        let m = cam.matrix;
+        let axis = |i: usize| [m[i][0], m[i][1], m[i][2]];
+        let (right, up, back, position) = (axis(0), axis(1), axis(2), axis(3));
+        if ![right, up, back, position].iter().flatten().all(|v| v.is_finite()) {
+            return None;
+        }
+        let dot = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+        let unit = |a: [f32; 3]| (dot(a, a) - 1.0).abs() < 0.02;
+        let ortho = |a: [f32; 3], b: [f32; 3]| dot(a, b).abs() < 0.02;
+        if !(unit(right) && unit(up) && unit(back) && ortho(right, up) && ortho(up, back) && ortho(back, right)) {
+            return None;
+        }
+        let fov = cam.fov_degrees.to_radians();
+        let aspect = cam.aspect;
+        if !(fov > 0.01 && fov < 3.1 && aspect > 0.1 && aspect < 10.0) {
+            return None;
+        }
+        let sy = 1.0 / (fov * 0.5).tan();
+        let sx = sy / aspect;
+        if !(sx.is_finite() && sy.is_finite() && sx > 0.0 && sy > 0.0) {
+            return None;
+        }
+        let view_to_world = [
+            [right[0], right[1], right[2], 0.0],
+            [up[0], up[1], up[2], 0.0],
+            [back[0], back[1], back[2], 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ];
+        let world_to_view = [
+            [right[0], up[0], back[0], 0.0],
+            [right[1], up[1], back[1], 0.0],
+            [right[2], up[2], back[2], 0.0],
+            [-dot(position, right), -dot(position, up), -dot(position, back), 1.0],
+        ];
+        Some(View { world_to_view, view_to_world, position, scale: [sx, sy] })
+    }
 }
 
 pub(crate) fn note_view(words: &[u32]) {
@@ -336,7 +375,24 @@ pub(crate) fn view() -> Option<View> {
     if env_flag("LARP_RR_CAMERA") == Some(false) {
         return None;
     }
-    let mut v = (*VIEW.lock().unwrap_or_else(|e| e.into_inner()))?;
+    let from_dispatch = *VIEW.lock().unwrap_or_else(|e| e.into_inner());
+    let mut v = match from_dispatch {
+        Some(v) => v,
+        None => {
+            let cam = crate::dlssfg::current_camera()?;
+            let v = View::of_camera(&cam)?;
+            static SAID_FALLBACK: AtomicBool = AtomicBool::new(false);
+            if !SAID_FALLBACK.swap(true, Relaxed) {
+                tracing::info!(
+                    forward = ?v.view_to_world[2],
+                    position = ?v.position,
+                    scale = ?v.scale,
+                    "Ray Reconstruction: using viewport camera hook for WorldToView and NoV"
+                );
+            }
+            v
+        }
+    };
     if env_flag("LARP_RR_TRANSLATION") == Some(false) {
         v.world_to_view[3] = [0.0, 0.0, 0.0, 1.0];
     }
@@ -643,5 +699,34 @@ mod tests {
         for (actual, expected) in transformed.iter().zip([0.0f32, 0.0, 0.0, 1.0]) {
             assert!((actual - expected).abs() < 1e-5, "got {transformed:?}");
         }
+    }
+
+    #[test]
+    fn view_of_camera_maps_position_to_origin_and_computes_projection_scale() {
+        let pos = [12.5f32, -34.25, 7.75];
+        let cam = crate::dlssfg::Camera {
+            matrix: [
+                [0.0, 1.0, 0.0, 0.0],
+                [-1.0, 0.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [pos[0], pos[1], pos[2], 1.0],
+            ],
+            near: 0.1,
+            far: 1000.0,
+            fov_degrees: 90.0,
+            aspect: 16.0 / 9.0,
+        };
+        let view = View::of_camera(&cam).expect("valid viewport camera");
+        let p = [pos[0], pos[1], pos[2], 1.0f32];
+        let mut transformed = [0.0f32; 4];
+        for j in 0..4 {
+            transformed[j] = (0..4).map(|i| p[i] * view.world_to_view[i][j]).sum();
+        }
+        for (actual, expected) in transformed.iter().zip([0.0f32, 0.0, 0.0, 1.0]) {
+            assert!((actual - expected).abs() < 1e-5, "got {transformed:?}");
+        }
+        // 90-degree vertical FOV => sy = 1 / tan(45 deg) = 1.0, sx = sy / aspect = 9/16.
+        assert!((view.scale[1] - 1.0).abs() < 1e-5, "scale={:?}", view.scale);
+        assert!((view.scale[0] - 9.0 / 16.0).abs() < 1e-5, "scale={:?}", view.scale);
     }
 }

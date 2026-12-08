@@ -3299,7 +3299,16 @@ impl State {
     fn user_value(&self, compute: bool, slot: u8, root: RootType, dword: u32) -> u32 {
         match (self.roots_ref(compute).get(usize::from(slot)), root) {
             (Some(Root::Table(handle)), RootType::Table) => match self.heap_of(*handle) {
-                Some(heap) => (handle - heap.start) as u32,
+                Some(heap) => {
+                    let byte_off = (handle - heap.start) as u32;
+                    // Host no-wrap invariant relied on by `larp-shader`'s pre-shifted
+                    // `RootType::Table` base offset (`total <= 0x0100_0000`).
+                    debug_assert!(
+                        byte_off <= u32::MAX - 0x0100_0000,
+                        "descriptor table byte offset {byte_off:#x} risks u32 wrap with 16 MiB static table offset"
+                    );
+                    byte_off
+                }
                 None => {
                     once!(
                         handle = format_args!("{handle:#x}"),
@@ -3345,9 +3354,14 @@ impl State {
     ) -> u32 {
         use larp_shader::emit::{
             USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
+            USER_ZERO,
         };
         // Set between the parts of a large dispatch (`group_base`).
         if kind == USER_GROUP_BASE {
+            return 0;
+        }
+        // Added to the row of every other user-data read (`USER_ZERO`).
+        if kind == USER_ZERO {
             return 0;
         }
         // The pixels of the quad the draw enables ([`State::quad_pipeline`]).
@@ -5980,7 +5994,16 @@ impl State {
             }
         };
         if !lone {
-            made.extend(starts.iter().map(|p| (p.slot, (p.offset * 8) as u32)));
+            made.extend(starts.iter().map(|p| {
+                let byte_off = (p.offset * 8) as u32;
+                // Host no-wrap invariant relied on by `larp-shader`'s pre-shifted
+                // `RootType::Table` base offset (`total <= 0x0100_0000`).
+                debug_assert!(
+                    byte_off <= u32::MAX - 0x0100_0000,
+                    "staged table byte offset {byte_off:#x} risks u32 wrap with 16 MiB static table offset"
+                );
+                (p.slot, byte_off)
+            }));
         }
         Some(host.gpu_handle(view))
     }

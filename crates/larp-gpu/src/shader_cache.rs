@@ -79,6 +79,7 @@ fn build() -> &'static [u8; 32] {
             larp_shader::emit::mesh_ls32() as u8,
             u8::from(larp_shader::emit::w32_barrier_opt()),
             u8::from(larp_shader::emit::host_native16()),
+            u8::from(larp_shader::emit::host_nvidia()),
         ]);
         // So are the switches a translation reads: without them here a
         // run with a translator switch set is served the translations an
