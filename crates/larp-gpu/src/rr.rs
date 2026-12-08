@@ -30,7 +30,7 @@ static USED: AtomicU64 = AtomicU64::new(0);
 static FELL_BACK: AtomicU64 = AtomicU64::new(0);
 static LAST_TAKEN: AtomicU8 = AtomicU8::new(0);
 static SWITCHES: AtomicU64 = AtomicU64::new(0);
-static HIT: Mutex<Option<(usize, u64)>> = Mutex::new(None);
+static HIT: Mutex<Option<(usize, u64, bool)>> = Mutex::new(None);
 static VIEW: Mutex<Option<View>> = Mutex::new(None);
 
 fn env_flag(name: &str) -> Option<bool> {
@@ -367,22 +367,21 @@ pub(crate) fn note_view(words: &[u32]) {
     }
 }
 
-pub(crate) fn note_hit_distance(resource: usize) {
-    *HIT.lock().unwrap_or_else(|e| e.into_inner()) = Some((resource, crate::queue::presented() + 1));
+pub(crate) fn note_hit_distance(resource: usize, signed_full_res: bool) {
+    *HIT.lock().unwrap_or_else(|e| e.into_inner()) = Some((resource, crate::queue::presented() + 1, signed_full_res));
 }
 
 pub(crate) fn view() -> Option<View> {
     if env_flag("LARP_RR_CAMERA") == Some(false) {
         return None;
     }
-    let from_dispatch = *VIEW.lock().unwrap_or_else(|e| e.into_inner());
-    let mut v = match from_dispatch {
-        Some(v) => v,
-        None => {
-            let cam = crate::dlssfg::current_camera()?;
-            let v = View::of_camera(&cam)?;
-            static SAID_FALLBACK: AtomicBool = AtomicBool::new(false);
-            if !SAID_FALLBACK.swap(true, Relaxed) {
+    // Always prefer the title's live viewport camera hook (`dlssfg::current_camera`), which carries
+    // the exact camera world position (+Z up) and projection scale on every frame; fall back to
+    // the reflection shader CBV only when the viewport camera hook is unavailable.
+    let mut v = match crate::dlssfg::current_camera().and_then(|cam| View::of_camera(&cam)) {
+        Some(v) => {
+            static SAID_HOOK: AtomicBool = AtomicBool::new(false);
+            if !SAID_HOOK.swap(true, Relaxed) {
                 tracing::info!(
                     forward = ?v.view_to_world[2],
                     position = ?v.position,
@@ -392,6 +391,7 @@ pub(crate) fn view() -> Option<View> {
             }
             v
         }
+        None => (*VIEW.lock().unwrap_or_else(|e| e.into_inner()))?,
     };
     if env_flag("LARP_RR_TRANSLATION") == Some(false) {
         v.world_to_view[3] = [0.0, 0.0, 0.0, 1.0];
@@ -518,14 +518,30 @@ pub(crate) fn gather(
     }
     let mut held = Vec::new();
     let mut hit_tex = None;
+    let mut hit_signed = false;
     if env_flag("LARP_RR_HIT").or_else(|| env_flag("DARNER_RR_HIT")) != Some(false) {
         let noted = *HIT.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((res, frame)) = noted
+        if let Some((res, frame, signed_full)) = noted
             && now.saturating_sub(frame) <= FRESH_FRAMES
             && let Ok(tex) = prepared_texture(list, res, "specular hit distance", &mut held, [1, 1])
-            && matches!(unsafe { tex.GetDesc() }.Format.0 as u32, 41 | 54)
         {
-            hit_tex = Some(tex);
+            // SAFETY: live D3D12 resource.
+            let desc = unsafe { tex.GetDesc() };
+            let fmt = desc.Format.0 as u32;
+            if matches!(fmt, 9 | 10 | 33 | 34 | 41 | 54) {
+                static SAID_HIT: AtomicBool = AtomicBool::new(false);
+                if !SAID_HIT.swap(true, Relaxed) {
+                    tracing::info!(
+                        width = desc.Width,
+                        height = desc.Height,
+                        format = fmt,
+                        signed_full,
+                        "Ray Reconstruction: bound real SpecularHitDistance buffer"
+                    );
+                }
+                hit_tex = Some(tex);
+                hit_signed = signed_full;
+            }
         }
     }
     let mut slot_tex = |slot: usize, name: &str| -> Result<ID3D12Resource, String> {
@@ -572,7 +588,16 @@ pub(crate) fn gather(
             .and_then(|slot| slot_tex(slot, "specular motion vectors").ok())
             .filter(|t| matches!(unsafe { t.GetDesc() }.Format.0, 16 | 34));
         let reactive_color = color.filter(|_| convert::reactive_enabled());
-        let made = match convert::record(list, render, convert::Kinds::of(map), &inputs, hit_tex.as_ref(), reactive_color, view()) {
+        let made = match convert::record(
+            list,
+            render,
+            convert::Kinds::of(map),
+            &inputs,
+            hit_tex.as_ref(),
+            hit_signed,
+            reactive_color,
+            view(),
+        ) {
             Ok(m) => m,
             Err(why) => return fallback(&why),
         };

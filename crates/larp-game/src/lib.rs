@@ -54,18 +54,6 @@ pub const KNOWN_BUILDS: &[KnownBuild] = &[KnownBuild {
             expect: &[0x8b, 0x8d, 0x38, 0x01, 0x00, 0x00],
             write: &[0x31, 0xc9, 0x0f, 0x1f, 0x40, 0x00],
         },
-        CodePatch {
-            name: "shadows: denoise stage not called",
-            rva: 0x142_8187,
-            expect: &[0xe8, 0xa4, 0x22, 0x00, 0x00],
-            write: &[0x0f, 0x1f, 0x44, 0x00, 0x00],
-        },
-        CodePatch {
-            name: "shadows: denoise stage not called (second mask)",
-            rva: 0x142_81d4,
-            expect: &[0xe8, 0x57, 0x22, 0x00, 0x00],
-            write: &[0x0f, 0x1f, 0x44, 0x00, 0x00],
-        },
     ],
     denoiser_histories: &[
         CodePatch {

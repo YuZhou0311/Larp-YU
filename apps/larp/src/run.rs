@@ -475,12 +475,13 @@ fn apply_denoiser_patches(hash: &str, base: usize, rr_active: bool) {
     };
     let setting = std::env::var("LARP_TITLE_DENOISERS").unwrap_or_default();
     let setting = setting.trim();
-    let (why, lists): (&str, &[&[larp_game::CodePatch]]) = if setting == "1" {
-        ("", &[])
-    } else if setting == "0" {
+    // Default keeps the title's spatial/temporal denoisers intact: doing so eliminates stationary
+    // tiled blue-noise grain in RT shadows & reflections, avoids wet-scene GPU-busy stalls, and
+    // keeps `71883e40620a567a` active so DLSS RR gets the full-res `SpecularHitDistance` buffer.
+    let (why, lists): (&str, &[&[larp_game::CodePatch]]) = if setting == "0" {
         ("LARP_TITLE_DENOISERS=0", &[build.denoiser_filters, build.denoiser_histories])
-    } else if rr_active {
-        ("Ray Reconstruction", &[build.denoiser_filters])
+    } else if setting.eq_ignore_ascii_case("filters") && rr_active {
+        ("LARP_TITLE_DENOISERS=filters", &[build.denoiser_filters])
     } else {
         ("", &[])
     };

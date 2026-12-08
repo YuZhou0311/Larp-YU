@@ -5644,11 +5644,25 @@ impl State {
             if !words.is_empty() {
                 crate::rr::note_view(&words);
             }
+            // Full-res bilateral-upsampled reflection hit distance (`RGBA16F` / typeless, abs(.x) meters, +-10000 = miss).
+            if let Some((resource, _, desc)) = self.resolve_table_resource(true, 1, 16)
+                && matches!(desc.Format.0 as u32, 9 | 10)
+            {
+                crate::rr::note_hit_distance(resource, true);
+            }
         }
-        if p.stages.iter().any(|s| s.shader.hash == "63381c3250b287fa")
-            && let Some((resource, _, _)) = self.resolve_table_resource(true, 1, 56)
-        {
-            crate::rr::note_hit_distance(resource);
+        if p.stages.iter().any(|s| s.shader.hash == "63381c3250b287fa") {
+            // Prefer full-res signed reflection hit distance UAV (`s1+80`, RGBA16F); fallback to half-res
+            // reflection hit distance SRV (`s1+16`, R16G16F). Never read `s1+56` (primary linear depth).
+            if let Some((resource, _, desc)) = self.resolve_table_resource(true, 1, 80)
+                && matches!(desc.Format.0 as u32, 9 | 10)
+            {
+                crate::rr::note_hit_distance(resource, true);
+            } else if let Some((resource, _, desc)) = self.resolve_table_resource(true, 1, 16)
+                && matches!(desc.Format.0 as u32, 33 | 34)
+            {
+                crate::rr::note_hit_distance(resource, false);
+            }
         }
     }
 

@@ -27,7 +27,7 @@ pub(super) fn reactive_enabled() -> bool {
     *ENABLED.get_or_init(|| {
         super::env_flag("LARP_RR_REACTIVE")
             .or_else(|| super::env_flag("DARNER_RR_REACTIVE"))
-            .unwrap_or(true)
+            .unwrap_or(false)
     })
 }
 
@@ -83,7 +83,7 @@ Texture2D<float4> albedo_in : register(t0);
 Texture2D<float4> normals_in : register(t1);
 Texture2D<float4> rough_in : register(t2);
 Texture2D<float4> specular_in : register(t3);
-Texture2D<float> hit_in : register(t4);
+Texture2D<float4> hit_in : register(t4);
 Texture2D<float4> color_in : register(t5);
 RWTexture2D<float4> albedo_out : register(u0);
 RWTexture2D<float4> specular_out : register(u1);
@@ -134,7 +134,16 @@ void main(uint3 id : SV_DispatchThreadID) {
     if ((flags & 1u) != 0u) {
         uint2 hit_size;
         hit_in.GetDimensions(hit_size.x, hit_size.y);
-        hit_distance = hit_in[min(id.xy * hit_size / uint2(width, height), hit_size - 1)];
+        uint2 hc = (hit_size.x == width && hit_size.y == height)
+            ? id.xy
+            : min(id.xy * hit_size / uint2(width, height), hit_size - 1);
+        float raw_hit = hit_in[hc].x;
+        if ((flags & 4u) != 0u) {
+            float d = abs(raw_hit);
+            hit_distance = (isfinite(d) && d < 9999.0) ? d : 0.0;
+        } else {
+            hit_distance = (isfinite(raw_hit) && raw_hit > 0.0) ? raw_hit : 0.0;
+        }
     }
     hit_out[id.xy] = hit_distance;
     if ((flags & 2u) != 0u) {
@@ -336,7 +345,11 @@ impl ViewRing {
             for (i, input) in inputs.iter().enumerate() {
                 device.CreateShaderResourceView(input.texture, Some(&srv(view_format(input))), at(i));
             }
-            let hit_format = hit.map_or(DXGI_FORMAT_R32_FLOAT, |h| h.GetDesc().Format);
+            let hit_format = hit.map_or(FORMAT, |h| match h.GetDesc().Format.0 as u32 {
+                9 => DXGI_FORMAT_R16G16B16A16_FLOAT,
+                33 => DXGI_FORMAT_R16G16_FLOAT,
+                _ => h.GetDesc().Format,
+            });
             device.CreateShaderResourceView(hit, Some(&srv(hit_format)), at(4));
             let color_format = color.map_or(FORMAT, |c| c.GetDesc().Format);
             device.CreateShaderResourceView(color, Some(&srv(color_format)), at(5));
@@ -385,9 +398,9 @@ fn targets(device: &ID3D12Device, size: [u32; 2]) -> Result<[ID3D12Resource; 5],
     Ok(made)
 }
 
-fn constants(render: [u32; 2], view: Option<super::View>, hit: bool, reactive: bool) -> [u32; 16] {
+fn constants(render: [u32; 2], view: Option<super::View>, hit: bool, hit_signed: bool, reactive: bool) -> [u32; 16] {
     let camera = view.filter(|v| v.scale[0] > 0.0 && v.scale[1] > 0.0);
-    let flags = u32::from(hit) | (u32::from(reactive) << 1);
+    let flags = u32::from(hit) | (u32::from(reactive) << 1) | (u32::from(hit_signed) << 2);
     let mut words = [render[0], render[1], NOV.to_bits(), u32::from(camera.is_some()), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, flags];
     if let Some(v) = camera {
         for (row, axis) in v.view_to_world.iter().take(3).enumerate() {
@@ -411,6 +424,7 @@ pub(super) fn record(
     kinds: Kinds,
     inputs: &[Input<'_>; 4],
     hit: Option<&ID3D12Resource>,
+    hit_signed: bool,
     color: Option<&ID3D12Resource>,
     view: Option<super::View>,
 ) -> Result<[ID3D12Resource; 5], String> {
@@ -421,7 +435,7 @@ pub(super) fn record(
     let outputs = targets(&host.device, render)?;
     let ring = view_ring(&host.device)?;
     let gpu_table = ring.write(&host.device, inputs, hit, color, &outputs);
-    let words = constants(render, view, hit.is_some(), color.is_some());
+    let words = constants(render, view, hit.is_some(), hit_signed, color.is_some());
     for tex in &outputs {
         list.keep(tex);
     }
