@@ -3395,9 +3395,345 @@ pub fn speech(blake3_hex: &str, base: usize) {
     }
 }
 
+/// Serializes the retail build's shallow-water disturber double-buffer swap,
+/// water surface phase, static-disturber emission and static-bounds rebuild.
+///
+/// The title runs `MasterGraph` (`SwapDisturbers` and `UpdateStaticBounds` on
+/// the update thread) in parallel with `phase 17: water surface`
+/// (`WaterSurfacePhase` at `+0x00A8DDE0` on a subrender worker). Three
+/// unsynchronized races surface when host command translation stretches phase
+/// 17 across the swap point:
+/// 1. `SwapDisturbers` (`+0x06E2200`) flips `curBuf` and clears the new write
+///    buffer while `WaterSurfacePhase` (`+0x00A8DDE0`) reads
+///    `buf[(curBuf+1)%2]` unlocked across all 8 render-side callers of
+///    `GetReadDisturberCount` (`Pairs` in `+0x2E79550`, shallow water updates,
+///    `CS_UpdateDynamicFoam`, and the surface pass in `+0x2623BD0`).
+/// 2. `ShallowWaterSim::UpdateRender` emits static disturbers (such as the
+///    hot-tub jets, `AddStaticDisturbers` at `+0x0AA2AE0`) on the render
+///    worker directly into the update write buffer `buf[curBuf]`. When phase
+///    17 oscillates across `SwapDisturbers`, one epoch gets two copies and the
+///    next gets zero, making jacuzzi foam vanish for frames at a time.
+/// 3. `UpdateStaticBounds` (`+0x08456B0`) zeroes `g_StaticWaterDisturbers.count`
+///    and rebuilds the spatial list without a lock while `AddStaticDisturbers`
+///    iterates it.
+///
+/// Wrapping all four single-caller sites under one lock and tracking the swap
+/// epoch guarantees every active swap epoch receives static disturbers exactly
+/// once (backfilling on `SwapDisturbers` if render runs late, skipping on
+/// `AddStaticDisturbers` if render runs twice in one epoch) and all water
+/// passes in a frame see one consistent disturber snapshot. Disable with
+/// `LARP_WATER_DISTURBER_SYNC=0`. Call before the title runs.
+static WATER_DISTURBER_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static WATER_DISTURBER_STATE: std::sync::Mutex<WaterDisturberSyncState> =
+    std::sync::Mutex::new(WaterDisturberSyncState::new());
+static WATER_SWAP_DISTURBERS_TARGET: AtomicUsize = AtomicUsize::new(0);
+static WATER_RENDER_PHASE_TARGET: AtomicUsize = AtomicUsize::new(0);
+static WATER_ADD_STATIC_TARGET: AtomicUsize = AtomicUsize::new(0);
+static WATER_UPDATE_STATIC_BOUNDS_TARGET: AtomicUsize = AtomicUsize::new(0);
+
+thread_local! {
+    static IN_WATER_DISTURBER_LOCK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[derive(Debug)]
+struct WaterDisturberSyncState {
+    swap_epoch: u64,
+    added_epoch: u64,
+    last_active_epoch: u64,
+    static_mgr_ptr: usize,
+    #[cfg(test)]
+    dedup_skips: u64,
+    #[cfg(test)]
+    swap_backfills: u64,
+}
+
+impl WaterDisturberSyncState {
+    const fn new() -> Self {
+        Self {
+            swap_epoch: 1,
+            added_epoch: 0,
+            last_active_epoch: 0,
+            static_mgr_ptr: 0,
+            #[cfg(test)]
+            dedup_skips: 0,
+            #[cfg(test)]
+            swap_backfills: 0,
+        }
+    }
+
+    /// Render thread wants to emit static disturbers for the current swap epoch.
+    /// Returns `true` iff this epoch has not emitted them yet.
+    fn on_render_add(&mut self, static_mgr: usize) -> bool {
+        self.static_mgr_ptr = static_mgr;
+        self.last_active_epoch = self.swap_epoch;
+        if self.added_epoch == self.swap_epoch {
+            #[cfg(test)]
+            {
+                self.dedup_skips += 1;
+            }
+            false
+        } else {
+            self.added_epoch = self.swap_epoch;
+            true
+        }
+    }
+
+    /// Update thread is about to swap disturber buffers. If render ran active
+    /// static disturbers recently (`epoch <= last_active_epoch + 1`) and has
+    /// not yet added them to this epoch, returns the `static_mgr` pointer to
+    /// backfill before the swap.
+    fn on_swap_begin(&mut self) -> Option<usize> {
+        let needs_backfill = self.static_mgr_ptr != 0
+            && self.added_epoch != self.swap_epoch
+            && self.swap_epoch <= self.last_active_epoch.saturating_add(1);
+        if needs_backfill {
+            self.added_epoch = self.swap_epoch;
+            #[cfg(test)]
+            {
+                self.swap_backfills += 1;
+            }
+            Some(self.static_mgr_ptr)
+        } else {
+            None
+        }
+    }
+
+    fn on_swap_end(&mut self) {
+        self.swap_epoch = self.swap_epoch.wrapping_add(1);
+    }
+}
+
+/// Acquires `WATER_DISTURBER_LOCK` unless the current thread already holds it
+/// (e.g. `water_add_static_disturbers` nested inside `water_render_phase`).
+struct WaterLockGuard<'a> {
+    _lock: Option<std::sync::MutexGuard<'a, ()>>,
+    entered: bool,
+}
+
+impl<'a> WaterLockGuard<'a> {
+    fn acquire() -> Self {
+        if IN_WATER_DISTURBER_LOCK.get() {
+            Self { _lock: None, entered: false }
+        } else {
+            let guard = WATER_DISTURBER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            IN_WATER_DISTURBER_LOCK.set(true);
+            Self { _lock: Some(guard), entered: true }
+        }
+    }
+}
+
+impl Drop for WaterLockGuard<'_> {
+    fn drop(&mut self) {
+        if self.entered {
+            IN_WATER_DISTURBER_LOCK.set(false);
+        }
+    }
+}
+
+extern "system" fn water_render_phase(flag: u32) {
+    let _guard = WaterLockGuard::acquire();
+    // SAFETY: retail `RenderWaterPhase(u32)` target stored before hook installation.
+    let original: extern "system" fn(u32) =
+        unsafe { std::mem::transmute(WATER_RENDER_PHASE_TARGET.load(Ordering::Acquire)) };
+    original(flag);
+}
+
+extern "system" fn water_add_static_disturbers(static_mgr: usize) {
+    if static_mgr == 0 {
+        return;
+    }
+    let _guard = WaterLockGuard::acquire();
+    let should_call = WATER_DISTURBER_STATE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .on_render_add(static_mgr);
+    if should_call {
+        // SAFETY: retail `AddStaticDisturbers(usize)` target stored before hook installation.
+        let original: extern "system" fn(usize) =
+            unsafe { std::mem::transmute(WATER_ADD_STATIC_TARGET.load(Ordering::Acquire)) };
+        original(static_mgr);
+    }
+}
+
+extern "system" fn water_swap_disturbers() {
+    let _guard = WaterLockGuard::acquire();
+    let backfill_mgr = WATER_DISTURBER_STATE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .on_swap_begin();
+    if let Some(static_mgr) = backfill_mgr {
+        // SAFETY: retail `AddStaticDisturbers(usize)` uses no thread-local
+        // state, pushes into mutex-protected disturber/splash queues, and
+        // `static_mgr` is the title's static BSS `g_StaticWaterDisturbers`.
+        let add_static: extern "system" fn(usize) =
+            unsafe { std::mem::transmute(WATER_ADD_STATIC_TARGET.load(Ordering::Acquire)) };
+        add_static(static_mgr);
+    }
+    // SAFETY: retail `SwapDisturbers()` target stored before hook installation.
+    let swap: extern "system" fn() =
+        unsafe { std::mem::transmute(WATER_SWAP_DISTURBERS_TARGET.load(Ordering::Acquire)) };
+    swap();
+    WATER_DISTURBER_STATE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .on_swap_end();
+}
+
+extern "system" fn water_update_static_bounds(static_mgr: usize, bounds: usize) -> usize {
+    let _guard = WaterLockGuard::acquire();
+    // SAFETY: retail `UpdateStaticBounds(usize, usize)` target stored before hook installation.
+    let original: extern "system" fn(usize, usize) -> usize =
+        unsafe { std::mem::transmute(WATER_UPDATE_STATIC_BOUNDS_TARGET.load(Ordering::Acquire)) };
+    original(static_mgr, bounds)
+}
+
+pub fn water_disturber_sync(blake3_hex: &str, base: usize) {
+    if blake3_hex != RETAIL_BUILD {
+        return;
+    }
+    if let Ok(val) = std::env::var("LARP_WATER_DISTURBER_SYNC") {
+        let trimmed = val.trim();
+        if trimmed == "0" || trimmed.eq_ignore_ascii_case("off") {
+            tracing::info!("hook: water disturber sync disabled by LARP_WATER_DISTURBER_SYNC");
+            return;
+        }
+    }
+    const SWAP_SITE: usize = 0x0395_BD34;
+    const SWAP_TARGET: usize = 0x006E_2200;
+    const SWAP_BYTES: [u8; 5] = [0xE8, 0xC7, 0x64, 0xD8, 0xFC];
+
+    const RENDER_SITE: usize = 0x00A8_DD7C;
+    const RENDER_TARGET: usize = 0x00A8_DDE0;
+    const RENDER_BYTES: [u8; 5] = [0xE8, 0x5F, 0x00, 0x00, 0x00];
+
+    const ADD_SITE: usize = 0x00AA_2A4D;
+    const ADD_TARGET: usize = 0x00AA_2AE0;
+    const ADD_BYTES: [u8; 5] = [0xE8, 0x8E, 0x00, 0x00, 0x00];
+
+    const BOUNDS_SITE: usize = 0x0084_53CF;
+    const BOUNDS_TARGET: usize = 0x0084_56B0;
+    const BOUNDS_BYTES: [u8; 5] = [0xE8, 0xDC, 0x02, 0x00, 0x00];
+
+    let sites: [(&str, usize, [u8; 5], usize); 4] = [
+        ("SwapDisturbers", SWAP_SITE, SWAP_BYTES, water_swap_disturbers as *const () as usize),
+        ("WaterSurfacePhase", RENDER_SITE, RENDER_BYTES, water_render_phase as *const () as usize),
+        ("AddStaticDisturbers", ADD_SITE, ADD_BYTES, water_add_static_disturbers as *const () as usize),
+        ("UpdateStaticBounds", BOUNDS_SITE, BOUNDS_BYTES, water_update_static_bounds as *const () as usize),
+    ];
+
+    // Verify all four call sites before patching any, so all four land or none do.
+    for &(name, rva, expected, _) in &sites {
+        // SAFETY: mapped retail image, verified by blake3 hash above, before title threads start.
+        let actual = unsafe { std::slice::from_raw_parts((base + rva) as *const u8, 5) };
+        if actual != expected {
+            tracing::warn!(
+                "hook: water disturber sync skipped: {name} at title+{rva:#x} is {actual:02x?}, expected {expected:02x?}"
+            );
+            return;
+        }
+    }
+
+    WATER_SWAP_DISTURBERS_TARGET.store(base + SWAP_TARGET, Ordering::Release);
+    WATER_RENDER_PHASE_TARGET.store(base + RENDER_TARGET, Ordering::Release);
+    WATER_ADD_STATIC_TARGET.store(base + ADD_TARGET, Ordering::Release);
+    WATER_UPDATE_STATIC_BOUNDS_TARGET.store(base + BOUNDS_TARGET, Ordering::Release);
+
+    let mut placed: Vec<(usize, [u8; 5])> = Vec::with_capacity(sites.len());
+    for &(name, rva, expected, hook) in &sites {
+        // SAFETY: verified stock 5-byte direct call in mapped retail image, no title threads running.
+        match unsafe { larp_loader::call_site(base + rva, &expected, hook) } {
+            Ok(()) => placed.push((rva, expected)),
+            Err(e) => {
+                tracing::warn!("hook: water disturber sync: {name} at title+{rva:#x} not placed: {e}; rolling back");
+                for (prev_rva, prev_expected) in placed {
+                    // SAFETY: restoring the exact stock 5 bytes we just overwrote before any title thread starts.
+                    let current = (base + prev_rva) as *const [u8; 5];
+                    let cur_bytes = unsafe { current.read_unaligned() };
+                    let _ = unsafe { larp_loader::patch(base + prev_rva, &cur_bytes, &prev_expected) };
+                }
+                return;
+            }
+        }
+    }
+    tracing::info!("hook: water disturber swap serialized with full water surface phase (4 call sites)");
+}
+
 #[cfg(test)]
 mod tests {
-    use super::map_upscaler_mode;
+    use super::{WaterDisturberSyncState, map_upscaler_mode};
+
+    #[test]
+    fn water_disturber_sync_emits_once_per_epoch_across_all_orderings() {
+        let mut s = WaterDisturberSyncState::new();
+        let mgr = 0x1_4A4B_C010usize;
+        let mut epoch_adds: Vec<u32> = Vec::new();
+        let mut cur_adds = 0u32;
+
+        let render = |s: &mut WaterDisturberSyncState, cur: &mut u32| {
+            if s.on_render_add(mgr) {
+                *cur += 1;
+            }
+        };
+        let swap = |s: &mut WaterDisturberSyncState, cur: &mut u32, log: &mut Vec<u32>| {
+            if let Some(p) = s.on_swap_begin() {
+                assert_eq!(p, mgr);
+                *cur += 1;
+            }
+            log.push(*cur);
+            *cur = 0;
+            s.on_swap_end();
+        };
+
+        // Swap before first render: no backfill because static_mgr is not yet observed.
+        swap(&mut s, &mut cur_adds, &mut epoch_adds);
+        assert_eq!(epoch_adds, vec![0]);
+
+        // Steady Render -> Swap (console order).
+        for _ in 0..3 {
+            render(&mut s, &mut cur_adds);
+            swap(&mut s, &mut cur_adds, &mut epoch_adds);
+        }
+        assert_eq!(&epoch_adds[1..], &[1, 1, 1]);
+
+        // Jitter flip to Swap -> Render (swap runs before render, backfills once).
+        swap(&mut s, &mut cur_adds, &mut epoch_adds);
+        render(&mut s, &mut cur_adds);
+        // Steady Swap -> Render.
+        for _ in 0..3 {
+            swap(&mut s, &mut cur_adds, &mut epoch_adds);
+            render(&mut s, &mut cur_adds);
+        }
+        assert_eq!(&epoch_adds[1..], &[1, 1, 1, 1, 1, 1, 1]);
+        assert_eq!(s.swap_backfills, 1);
+        assert_eq!(s.dedup_skips, 0);
+
+        // Jitter flip back to Render -> Swap (two renders in same epoch: 2nd skipped).
+        render(&mut s, &mut cur_adds);
+        swap(&mut s, &mut cur_adds, &mut epoch_adds);
+        assert_eq!(*epoch_adds.last().unwrap(), 1);
+        assert_eq!(s.dedup_skips, 1);
+
+        // Rapid alternating R, S, S, R, R, S, S, R.
+        for _ in 0..4 {
+            swap(&mut s, &mut cur_adds, &mut epoch_adds);
+            render(&mut s, &mut cur_adds);
+            render(&mut s, &mut cur_adds);
+            swap(&mut s, &mut cur_adds, &mut epoch_adds);
+        }
+        assert!(epoch_adds[1..].iter().all(|&c| c == 1), "every active epoch must get exactly 1 add: {epoch_adds:?}");
+
+        // Pause / water culled (render stops calling AddStaticDisturbers):
+        // after at most one trailing backfill, further swaps stop backfilling.
+        swap(&mut s, &mut cur_adds, &mut epoch_adds);
+        swap(&mut s, &mut cur_adds, &mut epoch_adds);
+        swap(&mut s, &mut cur_adds, &mut epoch_adds);
+        assert_eq!(&epoch_adds[epoch_adds.len() - 2..], &[0, 0]);
+
+        // Unpause: next render immediately resumes emitting.
+        render(&mut s, &mut cur_adds);
+        swap(&mut s, &mut cur_adds, &mut epoch_adds);
+        assert_eq!(*epoch_adds.last().unwrap(), 1);
+    }
 
     #[test]
     fn map_upscaler_mode_handles_series_s_fallback_and_pc_upscaler() {
