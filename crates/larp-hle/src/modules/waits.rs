@@ -33,6 +33,9 @@ extern "system" fn sleep_from(ms: u32, caller: usize) {
     let place = runtime::main_image()
         .and_then(|base| caller.checked_sub(base))
         .unwrap_or(0);
+    if paces_sound(ms) {
+        pacer();
+    }
     // SAFETY: plain wait.
     larp_gpu::framewaits::title_sleep(place, ms, || unsafe {
         windows_sys::Win32::System::Threading::Sleep(ms)
@@ -163,6 +166,144 @@ extern "system" fn WaitForSingleObjectEx(handle: HANDLE, timeout_ms: u32, alerta
     )
 }
 
+thread_local! {
+    /// This thread's sleeps of 2 ms or less so far, and its processor time
+    /// and the clock at the 100th.
+    static SHORT: std::cell::Cell<(u32, u64, Option<std::time::Instant>)> =
+        const { std::cell::Cell::new((0, 0, None)) };
+}
+
+/// The live threads [`pacer`] has put in the sound class.
+static PACERS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// The short sleep at which [`pacer`] starts measuring a thread's work.
+const PACER_START: u32 = 100;
+/// The short sleep at which [`pacer`] decides.
+const PACER_CHECK: u32 = 600;
+/// A pacer works under this share of the time, in percent.
+const PACER_BUSY_BELOW: u64 = 30;
+/// At most this many threads are put in the sound class.
+const PACER_PLACES: u32 = 3;
+
+/// What [`pacer`] does at a thread's `n`th sleep of 2 ms or less.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PacerStep {
+    /// Count it.
+    Count,
+    /// Count it and note the thread's processor time and the clock.
+    Start,
+    /// Count it and decide whether the thread is a pacer.
+    Check,
+    /// Decided already: nothing more.
+    Done,
+}
+
+fn pacer_step(n: u32) -> PacerStep {
+    match n {
+        PACER_START => PacerStep::Start,
+        PACER_CHECK => PacerStep::Check,
+        n if n > PACER_CHECK => PacerStep::Done,
+        _ => PacerStep::Count,
+    }
+}
+
+/// The share of `wall` a thread worked, in percent (both in the same unit).
+fn busy_percent(cpu: u64, wall: u64) -> u64 {
+    cpu.saturating_mul(100) / wall.max(1)
+}
+
+/// Takes one of the [`PACER_PLACES`] places in `places` and runs `put`; the
+/// place is given back when `put` fails, so a thread Windows refused does not
+/// use one up, and when the returned class is dropped (at the thread's exit,
+/// with [`keep_sound_class`](super::audio::keep_sound_class)), so the cap
+/// counts live threads, not every thread so far.
+fn take_place(
+    places: &'static std::sync::atomic::AtomicU32,
+    put: impl FnOnce() -> Option<super::audio::SoundClass>,
+) -> Option<super::audio::SoundClass> {
+    use std::sync::atomic::Ordering::Relaxed;
+    places
+        .fetch_update(Relaxed, Relaxed, |n| (n < PACER_PLACES).then_some(n + 1))
+        .ok()?;
+    let Some(class) = put() else {
+        places.fetch_sub(1, Relaxed);
+        return None;
+    };
+    Some(class.holding(places))
+}
+
+/// Whether a `Sleep(ms)` is one the sound pacers make ([`pacer`]): 1 or
+/// 2 ms. `Sleep(0)` only yields, so loops of it are not counted.
+fn paces_sound(ms: u32) -> bool {
+    (1..=2).contains(&ms)
+}
+
+/// The title paces its sound with threads that sleep 1 and 2 ms, over and
+/// over, and signal the mixer between: clocks, not workers. Left at normal
+/// priority beside a dozen of its own at the highest, on a PC whose cores are
+/// all busy their signal came 9 to 25 ms late about once a picture frame,
+/// and the sound broke up with it. A thread that has
+/// slept 1 or 2 ms 600 times and worked under 30 % of the time between its
+/// 100th and 600th such sleep is taken for one of them: up to three are put
+/// in Windows' class for sound threads (`LARP_SOUND_THREADS=0`: none).
+fn pacer() {
+    let (n, cpu, at) = SHORT.get();
+    let n = n.saturating_add(1);
+    match pacer_step(n) {
+        PacerStep::Done => return,
+        PacerStep::Start => {
+            SHORT.set((n, thread_cpu(), Some(std::time::Instant::now())));
+            return;
+        }
+        PacerStep::Count => {
+            SHORT.set((n, cpu, at));
+            return;
+        }
+        PacerStep::Check => SHORT.set((n, cpu, at)),
+    }
+    if !super::audio::sound_threads() {
+        return;
+    }
+    let Some(at) = at else { return };
+    let wall = (at.elapsed().as_nanos() / 100) as u64;
+    let busy = busy_percent(thread_cpu().saturating_sub(cpu), wall);
+    let class = busy < PACER_BUSY_BELOW
+        && take_place(&PACERS, super::audio::sound_class)
+            .map(super::audio::keep_sound_class)
+            .is_some();
+    // SAFETY: the current thread's id.
+    let thread = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
+    tracing::info!(
+        thread,
+        busy_percent = busy,
+        class,
+        "a thread of the title sleeps 1 and 2 ms over and over (sound class if `class`)"
+    );
+}
+
+/// The calling thread's processor time, in 100 ns.
+fn thread_cpu() -> u64 {
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadTimes};
+    let zero = FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
+    let (mut made, mut ended, mut kernel, mut user) = (zero, zero, zero, zero);
+    // SAFETY: the current thread's pseudo-handle and outputs of the right kind.
+    unsafe {
+        GetThreadTimes(
+            GetCurrentThread(),
+            &mut made,
+            &mut ended,
+            &mut kernel,
+            &mut user,
+        )
+    };
+    let ticks = |t: FILETIME| (u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime);
+    ticks(kernel) + ticks(user)
+}
+
 pub(crate) fn module() -> HleModule {
     let mut exports = vec![hle_export!(Sleep)];
     // Do not install wait hooks at all unless explicitly enabled. The default
@@ -181,6 +322,118 @@ pub(crate) fn module() -> HleModule {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn only_1_and_2_ms_sleeps_count_as_pacing() {
+        use super::paces_sound;
+        assert!(!paces_sound(0));
+        assert!(paces_sound(1));
+        assert!(paces_sound(2));
+        assert!(!paces_sound(3));
+        assert!(!paces_sound(u32::MAX));
+    }
+
+    #[test]
+    fn pacer_counts_starts_at_100_decides_at_600_then_stops() {
+        use super::{PacerStep, pacer_step};
+        assert_eq!(pacer_step(1), PacerStep::Count);
+        assert_eq!(pacer_step(99), PacerStep::Count);
+        assert_eq!(pacer_step(100), PacerStep::Start);
+        assert_eq!(pacer_step(101), PacerStep::Count);
+        assert_eq!(pacer_step(599), PacerStep::Count);
+        assert_eq!(pacer_step(600), PacerStep::Check);
+        assert_eq!(pacer_step(601), PacerStep::Done);
+        assert_eq!(pacer_step(u32::MAX), PacerStep::Done);
+    }
+
+    #[test]
+    fn pacer_busy_share_is_in_percent_and_never_divides_by_zero() {
+        use super::{PACER_BUSY_BELOW, busy_percent};
+        assert_eq!(busy_percent(29, 100), 29);
+        assert!(busy_percent(29, 100) < PACER_BUSY_BELOW);
+        assert!(busy_percent(30, 100) >= PACER_BUSY_BELOW);
+        assert_eq!(busy_percent(5, 0), 500);
+        // saturates rather than overflowing
+        assert_eq!(busy_percent(u64::MAX, 1), u64::MAX);
+    }
+
+    #[test]
+    fn pacer_places_stop_at_three_and_a_refused_thread_gives_its_place_back() {
+        use super::super::audio::SoundClass;
+        use super::{PACER_PLACES, take_place};
+        use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+        static PLACES: AtomicU32 = AtomicU32::new(0);
+        // Windows refuses the first two: no place is used up.
+        assert!(take_place(&PLACES, || None).is_none());
+        assert!(take_place(&PLACES, || None).is_none());
+        assert_eq!(PLACES.load(Relaxed), 0);
+        let held: Vec<_> = (0..PACER_PLACES)
+            .map(|_| take_place(&PLACES, || Some(SoundClass::fake(|_| {}))).unwrap())
+            .collect();
+        assert_eq!(PLACES.load(Relaxed), PACER_PLACES);
+        // Full: `put` is not even run.
+        assert!(take_place(&PLACES, || panic!("full")).is_none());
+        assert_eq!(PLACES.load(Relaxed), PACER_PLACES);
+        drop(held);
+        assert_eq!(PLACES.load(Relaxed), 0);
+    }
+
+    #[test]
+    fn pacer_places_and_sound_class_are_given_back_when_the_thread_exits() {
+        use super::super::audio::{SoundClass, keep_sound_class};
+        use super::{PACER_PLACES, take_place};
+        use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
+        use std::sync::mpsc;
+        static PLACES: AtomicU32 = AtomicU32::new(0);
+        static LEFT: AtomicU32 = AtomicU32::new(0);
+        fn take() -> bool {
+            take_place(&PLACES, || {
+                Some(SoundClass::fake(|_| {
+                    LEFT.fetch_add(1, SeqCst);
+                }))
+            })
+            .map(keep_sound_class)
+            .is_some()
+        }
+        // Far more short-lived threads than places, one after another: each
+        // gets a place and leaves it, and the class, when it exits.
+        for n in 1..=4 * PACER_PLACES {
+            assert!(std::thread::spawn(take).join().unwrap());
+            assert_eq!(PLACES.load(SeqCst), 0);
+            assert_eq!(LEFT.load(SeqCst), n);
+        }
+        let left = LEFT.load(SeqCst);
+        // The cap counts threads alive at once.
+        let hold = || {
+            let (go, wait) = mpsc::channel::<()>();
+            let thread = std::thread::spawn(move || {
+                let got = take();
+                wait.recv().unwrap();
+                got
+            });
+            (go, thread)
+        };
+        let holders: Vec<_> = (0..PACER_PLACES).map(|_| hold()).collect();
+        while PLACES.load(SeqCst) < PACER_PLACES {
+            std::thread::yield_now();
+        }
+        assert!(!std::thread::spawn(take).join().unwrap());
+        assert_eq!(LEFT.load(SeqCst), left);
+        let mut holders = holders.into_iter();
+        let (go, thread) = holders.next().unwrap();
+        go.send(()).unwrap();
+        assert!(thread.join().unwrap());
+        assert_eq!(PLACES.load(SeqCst), PACER_PLACES - 1);
+        assert_eq!(LEFT.load(SeqCst), left + 1);
+        // A thread that comes later gets the place given back.
+        assert!(std::thread::spawn(take).join().unwrap());
+        for (go, thread) in holders {
+            go.send(()).unwrap();
+            assert!(thread.join().unwrap());
+        }
+        assert_eq!(PLACES.load(SeqCst), 0);
+        assert_eq!(LEFT.load(SeqCst), left + 1 + 1 + (PACER_PLACES - 1));
+    }
     use super::*;
     use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0, WAIT_TIMEOUT};
     use windows_sys::Win32::System::Threading::{

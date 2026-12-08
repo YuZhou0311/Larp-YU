@@ -3529,16 +3529,17 @@ pub(crate) fn first_mip(view: &[u32]) -> u32 {
 }
 
 fn parse_texture_at_cache(raw: Option<&str>) -> bool {
-    raw.map(str::trim).is_some_and(|v| {
-        v.eq_ignore_ascii_case("1")
-            || v.eq_ignore_ascii_case("on")
-            || v.eq_ignore_ascii_case("true")
-            || v.eq_ignore_ascii_case("yes")
+    !raw.map(str::trim).is_some_and(|v| {
+        v.is_empty()
+            || v == "0"
+            || v.eq_ignore_ascii_case("off")
+            || v.eq_ignore_ascii_case("false")
+            || v.eq_ignore_ascii_case("no")
     })
 }
 
-/// Opt-in per-thread cache for [`texture_at`] (`LARP_TEXTURE_AT_CACHE`, default
-/// off / `0`; `1`/`on`/`true`/`yes` enables).
+/// Per-thread cache for [`texture_at`] (`LARP_TEXTURE_AT_CACHE`, default on;
+/// `0`/`off`/`false`/`no` disables).
 fn texture_at_cache_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
@@ -4138,19 +4139,18 @@ mod texture_at_cache_tests {
     }
 
     #[test]
-    fn texture_at_cache_defaults_off_and_honors_enable_values() {
-        assert!(!parse_texture_at_cache(None));
+    fn texture_at_cache_defaults_on_and_honors_disable_values() {
+        assert!(parse_texture_at_cache(None));
+        assert!(parse_texture_at_cache(Some("1")));
+        assert!(parse_texture_at_cache(Some("on")));
+        assert!(parse_texture_at_cache(Some("TRUE")));
+        assert!(parse_texture_at_cache(Some(" yes ")));
+
         assert!(!parse_texture_at_cache(Some("")));
         assert!(!parse_texture_at_cache(Some("0")));
         assert!(!parse_texture_at_cache(Some("off")));
         assert!(!parse_texture_at_cache(Some("FALSE")));
         assert!(!parse_texture_at_cache(Some(" no ")));
-        assert!(!parse_texture_at_cache(Some("invalid")));
-
-        assert!(parse_texture_at_cache(Some("1")));
-        assert!(parse_texture_at_cache(Some("on")));
-        assert!(parse_texture_at_cache(Some("TRUE")));
-        assert!(parse_texture_at_cache(Some(" yes ")));
     }
 
     #[test]
