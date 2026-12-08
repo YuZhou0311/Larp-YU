@@ -249,6 +249,7 @@ enum QueueOp {
         queue: ComHold,
         head: Option<(Vec<crate::list::Detached>, Vec<usize>)>,
         tail: Option<crate::list::Parts>,
+        fg_inputs: Option<crate::dlssfg::Inputs>,
     },
     Signal {
         queue: ComHold,
@@ -320,7 +321,11 @@ fn ensure_async_worker() {
     });
 }
 
-fn enqueue_async_op(op: QueueOp, is_present: bool, tracks_work: bool) -> u64 {
+fn enqueue_async_op(
+    op: QueueOp,
+    is_present: bool,
+    tracks_work: bool,
+) -> Option<crate::dlssfg::PaceTarget> {
     ensure_async_worker();
     if tracks_work {
         ASYNC_PENDING_WORK.fetch_add(1, Ordering::AcqRel);
@@ -331,12 +336,13 @@ fn enqueue_async_op(op: QueueOp, is_present: bool, tracks_work: bool) -> u64 {
             st = ASYNC_STATE_CHANGED.wait(st).unwrap_or_else(|e| e.into_inner());
         }
         st.pending_presents += 1;
-        // Every earlier Present has finished on `larp-queue`, so `last_gen_sent()`
-        // is Frame N-1's `gen_fence` value; waiting for it on the title's Present
-        // thread keeps 1 frame in flight while leaving `larp-queue` 100% awake.
-        crate::dlssfg::last_gen_sent()
+        // Every earlier Present has finished on `larp-queue`, so `last_pace_target()`
+        // holds Frame N-1's pacing fence (`copy_fence` on async FG or `gen_fence`
+        // on sync FG); waiting for it on the title's Present thread keeps 1 frame
+        // in flight while leaving `larp-queue` 100% awake.
+        crate::dlssfg::last_pace_target()
     } else {
-        0
+        None
     };
     st.next_seq += 1;
     let seq = st.next_seq;
@@ -344,13 +350,6 @@ fn enqueue_async_op(op: QueueOp, is_present: bool, tracks_work: bool) -> u64 {
     drop(st);
     ASYNC_WORK_READY.notify_one();
     pace_target
-}
-
-fn wait_no_pending_present() {
-    let mut st = lock(&ASYNC_STATE);
-    while st.pending_presents > 0 {
-        st = ASYNC_STATE_CHANGED.wait(st).unwrap_or_else(|e| e.into_inner());
-    }
 }
 
 /// Drains all operations queued on `larp-queue` up to this point when called
@@ -382,8 +381,8 @@ fn async_queue_worker() {
         };
         let mut is_present = false;
         match op {
-            QueueOp::SubmitCut { queue, head, tail } => {
-                submit_cut_detached(queue.as_this(), head, tail);
+            QueueOp::SubmitCut { queue, head, tail, fg_inputs } => {
+                submit_cut_detached(queue.as_this(), head, tail, fg_inputs);
             }
             QueueOp::Signal { queue, fence, value } => {
                 signal_inner(queue.as_this(), fence.as_this(), value);
@@ -413,7 +412,11 @@ fn submit_cut_detached(
     this: This,
     head: Option<(Vec<crate::list::Detached>, Vec<usize>)>,
     tail: Option<crate::list::Parts>,
+    fg_inputs: Option<crate::dlssfg::Inputs>,
 ) {
+    if let Some(inputs) = fg_inputs {
+        crate::dlssfg::publish_submitted(inputs);
+    }
     let Some(host) = crate::host::host() else {
         if let Some((taken, order)) = head {
             crate::list::recycle(taken, &order);
@@ -954,21 +957,19 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
         );
         if !this.is_null() {
             if use_async_submit() {
-                if crate::dlssfg::asked_count() > 0 {
-                    wait_no_pending_present();
-                }
                 let first_cut = lists
                     .iter()
                     .position(|&l| crate::list::cut_list(l))
                     .unwrap_or(lists.len());
                 let head = (first_cut > 0).then(|| crate::list::detach(&lists[..first_cut]));
-                crate::dlssfg::submitted(lists);
+                let fg_inputs = crate::dlssfg::take_pending_inputs(lists);
                 let tail = (first_cut < lists.len()).then(|| crate::list::detach_parts(&lists[first_cut..]));
                 enqueue_async_op(
                     QueueOp::SubmitCut {
                         queue: ComHold::retain(this),
                         head,
                         tail,
+                        fg_inputs,
                     },
                     false,
                     true,
@@ -1434,7 +1435,7 @@ extern "system" fn present(
         crate::dlssfg::wait_for_gen_pace(pace_target);
         return S_OK;
     }
-    let pace_target = crate::dlssfg::last_gen_sent();
+    let pace_target = crate::dlssfg::last_pace_target();
     present_copied(&copied);
     crate::dlssfg::wait_for_gen_pace(pace_target);
     S_OK

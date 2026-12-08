@@ -78,7 +78,7 @@
 
 use std::collections::VecDeque;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::{Acquire, Relaxed, Release}};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Once, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -778,7 +778,7 @@ struct InputCopies {
 }
 
 /// A frame's inputs, from its dispatch to its present.
-struct Inputs {
+pub(crate) struct Inputs {
     copies: Arc<InputCopies>,
     render: [u32; 2],
     /// The part of the motion vector texture the frame uses.
@@ -998,23 +998,44 @@ pub(crate) fn discard_recording(list: This) {
     PENDING_ANY.store(!pending.is_empty(), Relaxed);
 }
 
+/// Removes any pending inputs recorded into `lists` (in order) without
+/// publishing them into `SUBMITTED`, merging `reset` flags across multiple
+/// dispatches in the same submission. Used by the async submission queue so
+/// `title: submits` can hand inputs to `larp-queue` in strict FIFO order
+/// without blocking behind an in-flight `QueueOp::Present`.
+pub(crate) fn take_pending_inputs(lists: &[This]) -> Option<Inputs> {
+    if !PENDING_ANY.load(Relaxed) {
+        return None;
+    }
+    let mut pending = held(&PENDING);
+    let mut taken: Option<Inputs> = None;
+    for &list in lists {
+        if let Some(mut inputs) = take_pending(&mut pending, list as usize) {
+            inputs.reset |= taken.as_ref().is_some_and(|earlier| earlier.reset);
+            taken = Some(inputs);
+        }
+    }
+    PENDING_ANY.store(!pending.is_empty(), Relaxed);
+    taken
+}
+
+/// Publishes `inputs` into `SUBMITTED` (preserving any earlier unconsumed
+/// `reset` flag). Runs on `larp-queue` (or the sync submit thread) in strict
+/// submission-vs-present FIFO order.
+pub(crate) fn publish_submitted(mut inputs: Inputs) {
+    let mut submitted = held(&SUBMITTED);
+    // A dispatch no present took: its reset still counts.
+    inputs.reset |= submitted.as_ref().is_some_and(|earlier| earlier.reset);
+    *submitted = Some(inputs);
+}
+
 /// The title submits `lists`, in this order, on the thread that presents:
 /// on the card's queue now, or held by their queue and run by the next
 /// present at the latest (`crate::queue::release_held`).
 pub(crate) fn submitted(lists: &[This]) {
-    if !PENDING_ANY.load(Relaxed) {
-        return;
+    if let Some(inputs) = take_pending_inputs(lists) {
+        publish_submitted(inputs);
     }
-    let mut pending = held(&PENDING);
-    for &list in lists {
-        if let Some(mut inputs) = take_pending(&mut pending, list as usize) {
-            let mut submitted = held(&SUBMITTED);
-            // A dispatch no present took: its reset still counts.
-            inputs.reset |= submitted.as_ref().is_some_and(|earlier| earlier.reset);
-            *submitted = Some(inputs);
-        }
-    }
-    PENDING_ANY.store(!pending.is_empty(), Relaxed);
 }
 
 #[cfg(test)]
@@ -1298,35 +1319,47 @@ fn async_gen_mode() -> AsyncGenMode {
     *MODE.get_or_init(|| parse_async_gen(std::env::var("LARP_FG_ASYNC_GEN").ok().as_deref()))
 }
 
-/// Free-threaded D3D12 fence wrapper for lock-free title-thread pacing.
-struct SendFence(ID3D12Fence);
+/// Free-threaded D3D12 fence + value pair published for lock-free title-thread
+/// pacing. When async FG evaluation (`LARP_FG_ASYNC_GEN`) runs on its dedicated
+/// compute/direct queue, this targets `ag.copy_fence` (signalled right when
+/// `queues[GRAPHICS]` finishes copying Frame N-1) instead of `gen_fence`
+/// (signalled ~4.5 ms later after FG finishes), waking the title CPU thread
+/// ~4.5 ms earlier while keeping the exact same 1-frame-in-flight depth on
+/// `queues[GRAPHICS]`.
+#[derive(Clone)]
+pub(crate) struct PaceTarget {
+    fence: ID3D12Fence,
+    value: u64,
+}
 // SAFETY: `ID3D12Fence` methods (`GetCompletedValue`, `SetEventOnCompletion`)
 // are free-threaded per the D3D12 specification.
-unsafe impl Send for SendFence {}
+unsafe impl Send for PaceTarget {}
+unsafe impl Sync for PaceTarget {}
 
-/// Active FG generation fence and last submitted `gen_value`, published so the
-/// title's `Present` thread can pace itself cleanly without blocking `larp-queue`.
-static PACE_FENCE: Mutex<Option<SendFence>> = Mutex::new(None);
-static LAST_GEN_SENT: AtomicU64 = AtomicU64::new(0);
+/// Most recently submitted FG pacing target, published so the title's `Present`
+/// thread can pace itself cleanly without blocking `larp-queue`.
+static LAST_PACE_TARGET: Mutex<Option<PaceTarget>> = Mutex::new(None);
 
-/// Returns the most recently submitted FG `gen_fence` value (`0` when FG is off).
-pub(crate) fn last_gen_sent() -> u64 {
-    LAST_GEN_SENT.load(Acquire)
+/// Returns the most recently submitted FG pacing target (`None` when FG is off).
+pub(crate) fn last_pace_target() -> Option<PaceTarget> {
+    held(&LAST_PACE_TARGET).clone()
 }
 
 /// Low-latency 1-frame-in-flight pacing (`LARP_FG_LOW_LATENCY`, on by default):
 /// called on the title's `Present` thread right after enqueueing Frame N's
 /// `Present` onto `larp-queue`. Waits cleanly without holding any locks until
-/// `gen_fence >= target` (Frame N-1's generation), keeping `larp-queue` 100%
-/// awake to feed `queues[GRAPHICS]` while preventing the title from bursting
-/// 3+ frames ahead into overflow stalls.
-pub(crate) fn wait_for_gen_pace(target: u64) {
-    if target == 0 || !low_latency_pacing() || generated_each() == 0 {
+/// `target.fence >= target.value` (Frame N-1's `copy_fence` when async FG is
+/// active, or `gen_fence` on sync FG), keeping `larp-queue` 100% awake to feed
+/// `queues[GRAPHICS]` while preventing the title from bursting 3+ frames ahead
+/// into overflow stalls.
+pub(crate) fn wait_for_gen_pace(target: Option<PaceTarget>) {
+    if !low_latency_pacing() || generated_each() == 0 {
         return;
     }
-    let fence = held(&PACE_FENCE).as_ref().map(|f| f.0.clone());
-    if let Some(fence) = fence {
-        wait_gen_fence_event(&fence, target);
+    if let Some(PaceTarget { fence, value }) = target
+        && value != 0
+    {
+        wait_gen_fence_event(&fence, value);
     }
 }
 
@@ -1526,8 +1559,7 @@ impl Presenting {
                 }
             }
         };
-        *held(&PACE_FENCE) = Some(SendFence(gen_fence.clone()));
-        LAST_GEN_SENT.store(0, Release);
+        *held(&LAST_PACE_TARGET) = None;
         Some(Presenting {
             swap_chain: Some(swap_chain.clone()),
             window,
@@ -2552,8 +2584,7 @@ fn switch(
             p.wait();
             p.land();
         }
-        *held(&PACE_FENCE) = None;
-        LAST_GEN_SENT.store(0, Release);
+        *held(&LAST_PACE_TARGET) = None;
         forget_inputs();
         GENERATED_EACH.store(0, Relaxed);
         RUNNING.store(0, Relaxed);
@@ -2640,7 +2671,7 @@ pub(crate) fn present(
         p.last_gpu_ready = None;
         p.anew = true;
         p.earlier = None;
-        LAST_GEN_SENT.store(0, Release);
+        *held(&LAST_PACE_TARGET) = None;
         WAITING.notify_all();
         return false;
     }
@@ -2663,6 +2694,7 @@ pub(crate) fn present(
     let aside = |p: &mut Presenting, counter: &AtomicU64| {
         p.flush_all(host);
         p.wait();
+        *held(&LAST_PACE_TARGET) = None;
         counter.fetch_add(1, Relaxed);
         p.anew = true;
         p.earlier = None;
@@ -2937,12 +2969,17 @@ pub(crate) fn present(
             list.ResourceBarrier(&[transition(&pictures.kept, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, rest)]);
         }
     };
+    let mut async_copy_seq: Option<u64> = None;
     let ran = if use_async {
         if let Some(copy_seq) = p.run_copy_async(host, CARD_KEPT, |list, _| record_copy(list)) {
             p.retire_copy(Box::new(pictures.clone()));
-            p.run_gen_async(host, generator.card_name(), copy_seq, |list, zones| {
+            let ok = p.run_gen_async(host, generator.card_name(), copy_seq, |list, zones| {
                 record_eval(list, zones);
-            })
+            });
+            if ok {
+                async_copy_seq = Some(copy_seq);
+            }
+            ok
         } else {
             false
         }
@@ -3015,9 +3052,21 @@ pub(crate) fn present(
     // Hand the generated frame to `pacer`: as soon as `gen_fence` reaches
     // `gen_value`, `pacer` immediately shows `Generated(0)` on `present_queue`,
     // then spaces `Generated(1..each)` and `Kept` evenly across the measured
-    // GPU-to-GPU frame interval. Publish `gen_value` so the title's Present
-    // thread paces cleanly without blocking `larp-queue`.
-    LAST_GEN_SENT.store(gen_value, Release);
+    // GPU-to-GPU frame interval. Publish the graphics-completion fence
+    // (`ag.copy_fence` when async FG ran, else `gen_fence`) so the title's
+    // Present thread wakes as soon as `queues[GRAPHICS]` finishes Frame N-1
+    // instead of waiting an extra ~4.5 ms for async FG evaluation.
+    let pace_target = match (async_copy_seq, p.async_gen.as_ref()) {
+        (Some(copy_seq), Some(ag)) => Some(PaceTarget {
+            fence: ag.copy_fence.clone(),
+            value: copy_seq,
+        }),
+        _ => Some(PaceTarget {
+            fence: p.gen_fence.clone(),
+            value: gen_value,
+        }),
+    };
+    *held(&LAST_PACE_TARGET) = pace_target;
     p.frames.push_back(PendingFrame {
         pictures,
         window: p.window,
