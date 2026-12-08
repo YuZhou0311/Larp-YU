@@ -5,6 +5,7 @@
 //! - Normals + packed roughness (`RGBA16F`, `oct24` decoded + normalized, `1 - gloss`)
 //! - Optional hit distance (`R16F`, resampled from half-res reflection hit distance)
 
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -271,7 +272,97 @@ fn create_texture(device: &ID3D12Device, size: [u32; 2], format: DXGI_FORMAT) ->
             &mut texture,
         )?;
     }
-    texture.ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_FAIL))
+    let texture = texture.ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_FAIL))?;
+    crate::residency::set_resource(device, &texture, crate::residency::Priority::Critical);
+    Ok(texture)
+}
+
+/// Number of descriptors written per RR conversion dispatch (6 SRVs + 5 UAVs).
+const VIEWS_PER_DISPATCH: u32 = 11;
+/// Ring depth of persistent shader-visible descriptor slots for RR conversion
+/// (far exceeds maximum in-flight frames, eliminating per-frame kernel heap allocs).
+const VIEW_RING_FRAMES: u32 = 16;
+
+struct ViewRing {
+    heap: ID3D12DescriptorHeap,
+    cpu_start: usize,
+    gpu_start: u64,
+    step: usize,
+    next: AtomicU32,
+}
+
+// SAFETY: `ID3D12DescriptorHeap` is free-threaded and disjoint ring slots are
+// claimed atomically via `next`.
+unsafe impl Send for ViewRing {}
+unsafe impl Sync for ViewRing {}
+
+impl ViewRing {
+    fn new(device: &ID3D12Device) -> windows::core::Result<Self> {
+        let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+        // SAFETY: plain shader-visible CBV/SRV/UAV descriptor heap creation.
+        unsafe {
+            let heap: ID3D12DescriptorHeap = device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: kind,
+                NumDescriptors: VIEWS_PER_DISPATCH * VIEW_RING_FRAMES,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                ..Default::default()
+            })?;
+            let step = device.GetDescriptorHandleIncrementSize(kind) as usize;
+            let cpu_start = heap.GetCPUDescriptorHandleForHeapStart().ptr;
+            let gpu_start = heap.GetGPUDescriptorHandleForHeapStart().ptr;
+            Ok(Self { heap, cpu_start, gpu_start, step, next: AtomicU32::new(0) })
+        }
+    }
+
+    fn write(
+        &self,
+        device: &ID3D12Device,
+        inputs: &[Input<'_>; 4],
+        hit: Option<&ID3D12Resource>,
+        color: Option<&ID3D12Resource>,
+        outputs: &[ID3D12Resource; 5],
+    ) -> D3D12_GPU_DESCRIPTOR_HANDLE {
+        let slot = (self.next.fetch_add(1, Ordering::Relaxed) % VIEW_RING_FRAMES) as usize;
+        let base_idx = slot * VIEWS_PER_DISPATCH as usize;
+        let at = |i: usize| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: self.cpu_start + (base_idx + i) * self.step };
+        let srv = |format: DXGI_FORMAT| D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: format,
+            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() } },
+        };
+        // SAFETY: writes into a freshly claimed disjoint slot of the live ring heap.
+        unsafe {
+            for (i, input) in inputs.iter().enumerate() {
+                device.CreateShaderResourceView(input.texture, Some(&srv(view_format(input))), at(i));
+            }
+            let hit_format = hit.map_or(DXGI_FORMAT_R32_FLOAT, |h| h.GetDesc().Format);
+            device.CreateShaderResourceView(hit, Some(&srv(hit_format)), at(4));
+            let color_format = color.map_or(FORMAT, |c| c.GetDesc().Format);
+            device.CreateShaderResourceView(color, Some(&srv(color_format)), at(5));
+            for (i, output) in outputs.iter().enumerate() {
+                let format = match i {
+                    3 => HIT_FORMAT,
+                    4 => REACTIVE_FORMAT,
+                    _ => FORMAT,
+                };
+                let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                    Format: format,
+                    ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
+                    Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_UAV::default() },
+                };
+                device.CreateUnorderedAccessView(output, None, Some(&desc), at(6 + i));
+            }
+        }
+        D3D12_GPU_DESCRIPTOR_HANDLE { ptr: self.gpu_start + (base_idx * self.step) as u64 }
+    }
+}
+
+fn view_ring(device: &ID3D12Device) -> Result<&'static ViewRing, String> {
+    static RING: OnceLock<Result<ViewRing, String>> = OnceLock::new();
+    RING.get_or_init(|| ViewRing::new(device).map_err(|e| format!("failed creating RR guide descriptor ring: {e}")))
+        .as_ref()
+        .map_err(Clone::clone)
 }
 
 fn targets(device: &ID3D12Device, size: [u32; 2]) -> Result<[ID3D12Resource; 5], String> {
@@ -292,54 +383,6 @@ fn targets(device: &ID3D12Device, size: [u32; 2]) -> Result<[ID3D12Resource; 5],
     tracing::info!(?size, reactive_mask = reactive_enabled(), "Ray Reconstruction: created 3x RGBA16F + R16F + R8_UNORM guide textures");
     *guard = Some(Targets { size, textures: made.clone() });
     Ok(made)
-}
-
-fn make_views(
-    device: &ID3D12Device,
-    inputs: &[Input<'_>; 4],
-    hit: Option<&ID3D12Resource>,
-    color: Option<&ID3D12Resource>,
-    outputs: &[ID3D12Resource; 5],
-) -> windows::core::Result<ID3D12DescriptorHeap> {
-    let srv = |format: DXGI_FORMAT| D3D12_SHADER_RESOURCE_VIEW_DESC {
-        Format: format,
-        ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
-        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() } },
-    };
-    // SAFETY: creates a private shader-visible heap populated with live resources.
-    unsafe {
-        let heap: ID3D12DescriptorHeap = device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
-            Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-            NumDescriptors: 11,
-            Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
-            ..Default::default()
-        })?;
-        let step = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
-        let start = heap.GetCPUDescriptorHandleForHeapStart();
-        let at = |i: usize| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start.ptr + i * step };
-        for (i, input) in inputs.iter().enumerate() {
-            device.CreateShaderResourceView(input.texture, Some(&srv(view_format(input))), at(i));
-        }
-        let hit_format = hit.map_or(DXGI_FORMAT_R32_FLOAT, |h| h.GetDesc().Format);
-        device.CreateShaderResourceView(hit, Some(&srv(hit_format)), at(4));
-        let color_format = color.map_or(FORMAT, |c| c.GetDesc().Format);
-        device.CreateShaderResourceView(color, Some(&srv(color_format)), at(5));
-        for (i, output) in outputs.iter().enumerate() {
-            let format = match i {
-                3 => HIT_FORMAT,
-                4 => REACTIVE_FORMAT,
-                _ => FORMAT,
-            };
-            let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
-                Format: format,
-                ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
-                Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_UAV::default() },
-            };
-            device.CreateUnorderedAccessView(output, None, Some(&desc), at(6 + i));
-        }
-        Ok(heap)
-    }
 }
 
 fn constants(render: [u32; 2], view: Option<super::View>, hit: bool, reactive: bool) -> [u32; 16] {
@@ -376,23 +419,22 @@ pub(super) fn record(
     };
     let made = made(&host.device, kinds)?;
     let outputs = targets(&host.device, render)?;
-    let heap = make_views(&host.device, inputs, hit, color, &outputs)
-        .map_err(|e| format!("failed creating RR guide descriptor heap: {e}"))?;
+    let ring = view_ring(&host.device)?;
+    let gpu_table = ring.write(&host.device, inputs, hit, color, &outputs);
     let words = constants(render, view, hit.is_some(), color.is_some());
     for tex in &outputs {
         list.keep(tex);
     }
-    list.keep(&heap);
 
     let (to_uav, to_srv) = barriers_for(&outputs);
     record_textures(&list.list, &to_uav);
-    // SAFETY: open command list, private shader-visible heap & compiled root signature/PSO.
+    // SAFETY: open command list, persistent shader-visible ring heap & compiled root signature/PSO.
     unsafe {
-        list.list.SetDescriptorHeaps(&[Some(heap.clone())]);
+        list.list.SetDescriptorHeaps(&[Some(ring.heap.clone())]);
         list.list.SetComputeRootSignature(&made.root);
         list.list.SetPipelineState(&made.pso);
         list.list.SetComputeRoot32BitConstants(0, 16, words.as_ptr().cast(), 0);
-        list.list.SetComputeRootDescriptorTable(1, heap.GetGPUDescriptorHandleForHeapStart());
+        list.list.SetComputeRootDescriptorTable(1, gpu_table);
         list.list.Dispatch(render[0].div_ceil(GROUP), render[1].div_ceil(GROUP), 1);
     }
     record_textures(&list.list, &to_srv);

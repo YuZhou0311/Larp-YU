@@ -84,6 +84,8 @@ pub(crate) struct Staging<B = ID3D12Resource> {
     arenas: Vec<Option<Arena<B>>>,
     /// The arena pieces are cut from now.
     current: Option<usize>,
+    /// Piece alignment in bytes (16 for general buffers, 512 for placed texture footprints).
+    align: u64,
     /// The name its arenas are given on the host.
     name: &'static str,
     /// Told of every upload buffer made: whether an arena, and its bytes.
@@ -131,7 +133,12 @@ impl Staging {
     /// No arenas yet. `name`: what its arenas are called on the host;
     /// `made`: told of each upload buffer made (whether an arena, bytes).
     pub(crate) const fn new(name: &'static str, made: fn(bool, u64)) -> Staging {
-        Staging { arenas: Vec::new(), current: None, name, made }
+        Staging { arenas: Vec::new(), current: None, align: 16, name, made }
+    }
+
+    /// As [`Staging::new`], aligning each arena piece to `align` bytes (a power of two).
+    pub(crate) const fn new_aligned(name: &'static str, made: fn(bool, u64), align: u64) -> Staging {
+        Staging { arenas: Vec::new(), current: None, align, name, made }
     }
 
     /// Upload memory for `len` bytes: from an arena, or a buffer of its own
@@ -144,7 +151,7 @@ impl Staging {
         if len > ARENA_PIECE_MOST {
             return Err(want(true));
         }
-        let piece = len.max(1).next_multiple_of(16);
+        let piece = len.max(1).next_multiple_of(self.align);
         if !self.has_room(piece) {
             let finished = crate::host::finished();
             let free = self
@@ -185,7 +192,7 @@ impl Staging {
         } else {
             self.arenas[i] = arena;
         }
-        let piece = len.max(1).next_multiple_of(16);
+        let piece = len.max(1).next_multiple_of(self.align);
         if !self.has_room(piece) {
             self.current = Some(i);
         }
@@ -288,6 +295,16 @@ mod tests {
     }
 
     #[test]
+    fn alignment_is_preserved_in_staging_config() {
+        let default = Staging::new("default", |_, _| {});
+        assert_eq!(default.align, 16);
+        let aligned = Staging::new_aligned("textures", |_, _| {}, 512);
+        assert_eq!(aligned.align, 512);
+        assert_eq!(1u64.max(1).next_multiple_of(aligned.align), 512);
+        assert_eq!(513u64.max(1).next_multiple_of(aligned.align), 1024);
+    }
+
+    #[test]
     #[ignore = "requires D3D12 upload buffers"]
     fn trimming_a_spare_preserves_the_indices_of_queued_uploads() {
         let mut staging = Staging::new("test upload", |_, _| {});
@@ -361,6 +378,7 @@ mod tests {
             arenas: initial,
             current: Some(MAX_IDLE_ARENAS + 2),
             name: "test upload",
+            align: 1,
             made: |_, _| {},
         });
 
@@ -418,6 +436,7 @@ mod tests {
             ],
             current: Some(3),
             name: "test upload",
+            align: 1,
             made: |_, _| {},
         };
 
