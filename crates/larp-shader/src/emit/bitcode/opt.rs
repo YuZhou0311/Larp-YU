@@ -1269,46 +1269,12 @@ impl Module {
                         }
                     }
                     // Exp (2^x): sign bit is always 0 for non-NaN; |x| <= 2^e <= 64 -> 2^x <= 2^(2^e).
-                    // Also if x is strictly proven finite and <= 0 (e.g. -nonneg or const <= 0 * nonneg),
-                    // 2^x is in [0.0, 1.0].
                     ("dx.op.unary.f32", 21, [x]) => {
                         let px = info(*x);
-                        let nonpos_strict = match *x {
-                            V::Const(_) => self.float_k(*x).is_some_and(|k| k.is_finite() && k <= 0.0),
-                            V::Inst(j) => match &self.insts[j as usize].op {
-                                Op::Bin(Bin::Sub, a, b) => {
-                                    self.float_k(*a).is_some_and(|k| k == 0.0)
-                                        && {
-                                            let pb = info(*b);
-                                            pb.nonneg_zero && pb.bound.is_some()
-                                        }
-                                }
-                                Op::Bin(Bin::Mul, a, b) => {
-                                    let one_nonpos_other_nonneg = |k_v: V, x_v: V| {
-                                        self.float_k(k_v).is_some_and(|k| k.is_finite() && k <= 0.0)
-                                            && {
-                                                let p = info(x_v);
-                                                p.nonneg_zero && p.bound.is_some()
-                                            }
-                                    };
-                                    one_nonpos_other_nonneg(*a, *b) || one_nonpos_other_nonneg(*b, *a)
-                                }
-                                _ => false,
-                            },
-                            _ => false,
-                        };
-                        if nonpos_strict {
-                            FloatNonNeg {
-                                bound: Some(0.0),
-                                nonneg_zero: true,
-                                unit_interval: true,
-                            }
-                        } else {
-                            FloatNonNeg {
-                                bound: px.bound.and_then(|e| (e <= 6.0).then(|| 2f32.powf(e).ceil())),
-                                nonneg_zero: true,
-                                unit_interval: false,
-                            }
+                        FloatNonNeg {
+                            bound: px.bound.and_then(|e| (e <= 6.0).then(|| 2f32.powf(e).ceil())),
+                            nonneg_zero: true,
+                            unit_interval: false,
                         }
                     }
                     // Rsqrt: rsqrt(-0.0) == -Inf, so require x already nonneg_zero.
@@ -1478,256 +1444,6 @@ impl Module {
         None
     }
 
-    /// Sound lower bound `Some(lb)` (`lb > 0.0`, finite) for `v` under the
-    /// `compute_may_nonfinite` dataflow assumptions (`may_nf[j] == false` means
-    /// finite). Returns `None` if `v` may be `<= 0.0` or non-finite.
-    fn float_min_pos(&self, v: V, depth: u32, may_nf: &[bool]) -> Option<f32> {
-        let is_nf = |x: V| match x {
-            V::Inst(j) => may_nf[j as usize],
-            V::Const(c) => match self.consts[c as usize].1 {
-                Const::Float(bits) => !f32::from_bits(bits).is_finite(),
-                Const::Undef => true,
-                _ => false,
-            },
-            _ => false,
-        };
-        if is_nf(v) {
-            return None;
-        }
-        if let Some(k) = self.float_k(v) {
-            return (k.is_finite() && k > 0.0).then_some(k);
-        }
-        let V::Inst(i) = v else { return None };
-        if !matches!(self.types[self.insts[i as usize].ty.0 as usize], TypeDef::Float) {
-            return None;
-        }
-        let depth = depth.checked_sub(1)?;
-        let min_p = |x: V| self.float_min_pos(x, depth, may_nf);
-        let nonneg_fin = |x: V| !is_nf(x) && self.float_nonneg_info(x, 5).nonneg_zero;
-        match &self.insts[i as usize].op {
-            Op::Cast(Cast::Bitcast, x) => {
-                if let V::Inst(j) = *x
-                    && let Op::Cast(Cast::Bitcast, y) = self.insts[j as usize].op
-                {
-                    min_p(y)
-                } else {
-                    None
-                }
-            }
-            Op::Bin(Bin::Add, a, b) => {
-                if let Some(la) = min_p(*a)
-                    && nonneg_fin(*b)
-                {
-                    return Some(la);
-                }
-                if let Some(lb) = min_p(*b)
-                    && nonneg_fin(*a)
-                {
-                    return Some(lb);
-                }
-                None
-            }
-            Op::Bin(Bin::Sub, a, b) => {
-                if let Some(ka) = self.float_k(*a)
-                    && ka.is_finite()
-                    && ka > 1.0
-                    && !is_nf(*b)
-                    && self.float_nonneg_info(*b, 5).unit_interval
-                {
-                    return Some(ka - 1.0);
-                }
-                None
-            }
-            Op::Bin(Bin::Mul, a, b) => {
-                let prod = min_p(*a)? * min_p(*b)?;
-                (prod.is_finite() && prod > 0.0).then_some(prod)
-            }
-            Op::Select(_, t, f) => Some(min_p(*t)?.min(min_p(*f)?)),
-            Op::Call(f, args) => {
-                let code = args.first().and_then(|&a| self.int_k(a)).map(|k| k.1)?;
-                match (self.funcs[*f as usize].name.as_str(), code, &args[1..]) {
-                    // FMax(a, b): if one operand is a positive finite constant and the other is finite, result >= k.
-                    ("dx.op.binary.f32", 35, [a, b]) => {
-                        if let (Some(la), Some(lb)) = (min_p(*a), min_p(*b)) {
-                            return Some(la.max(lb));
-                        }
-                        if let Some(ka) = self.float_k(*a).filter(|k| k.is_finite() && *k > 0.0)
-                            && !is_nf(*b)
-                        {
-                            return Some(ka);
-                        }
-                        if let Some(kb) = self.float_k(*b).filter(|k| k.is_finite() && *k > 0.0)
-                            && !is_nf(*a)
-                        {
-                            return Some(kb);
-                        }
-                        None
-                    }
-                    ("dx.op.binary.f32", 36, [a, b]) => Some(min_p(*a)?.min(min_p(*b)?)),
-                    ("dx.op.unary.f32", 24, [x]) => Some(min_p(*x)?.sqrt()),
-                    ("dx.op.unary.f32", 21, [x]) => {
-                        let px = self.float_nonneg_info(*x, 4);
-                        if !is_nf(*x) && px.nonneg_zero && px.bound.is_some_and(|e| e <= 6.0) {
-                            Some(1.0)
-                        } else {
-                            None
-                        }
-                    }
-                    // FMad(a, b, c) = a * b + c
-                    ("dx.op.tertiary.f32", 46, [a, b, c]) => {
-                        let ab_nonneg = !is_nf(*a)
-                            && !is_nf(*b)
-                            && (*a == *b || (nonneg_fin(*a) && nonneg_fin(*b)));
-                        if let Some(lc) = min_p(*c)
-                            && ab_nonneg
-                        {
-                            return Some(lc);
-                        }
-                        if nonneg_fin(*c)
-                            && let (Some(la), Some(lb)) = (min_p(*a), min_p(*b))
-                            && la * lb > 0.0
-                        {
-                            return Some(la * lb);
-                        }
-                        None
-                    }
-                    _ => None,
-                }
-            }
-            _ => None,
-        }
-    }
-
-    /// Sound upper bound `Some(ub)` for `v` proving `v` can NEVER be `NaN` or `+Inf`
-    /// and `v <= ub` (`-Inf` IS permitted, since `exp2(-Inf) == +0.0` is finite).
-    fn float_max_upper(&self, v: V, depth: u32, may_nf: &[bool]) -> Option<f32> {
-        let is_nf = |x: V| match x {
-            V::Inst(j) => may_nf[j as usize],
-            V::Const(c) => match self.consts[c as usize].1 {
-                Const::Float(bits) => !f32::from_bits(bits).is_finite(),
-                Const::Undef => true,
-                _ => false,
-            },
-            _ => false,
-        };
-        if let Some(k) = self.float_k(v) {
-            return k.is_finite().then_some(k);
-        }
-        let V::Inst(i) = v else { return None };
-        if !matches!(self.types[self.insts[i as usize].ty.0 as usize], TypeDef::Float) {
-            return None;
-        }
-        let depth = depth.checked_sub(1)?;
-        let max_u = |x: V| self.float_max_upper(x, depth, may_nf);
-        let nonneg_fin = |x: V| !is_nf(x) && self.float_nonneg_info(x, 5).nonneg_zero;
-        match &self.insts[i as usize].op {
-            Op::Cast(Cast::Bitcast, x) => {
-                if let V::Inst(j) = *x
-                    && let Op::Cast(Cast::Bitcast, y) = self.insts[j as usize].op
-                {
-                    max_u(y)
-                } else {
-                    None
-                }
-            }
-            Op::Bin(Bin::Add, a, b) => {
-                let s = max_u(*a)? + max_u(*b)?;
-                s.is_finite().then_some(s)
-            }
-            Op::Bin(Bin::Sub, a, b) => {
-                if nonneg_fin(*b) {
-                    if let Some(ka) = self.float_k(*a).filter(|k| k.is_finite()) {
-                        return Some(ka);
-                    }
-                    if let Some(ua) = max_u(*a) {
-                        return Some(ua);
-                    }
-                }
-                None
-            }
-            Op::Bin(Bin::Mul, a, b) => {
-                let nonpos_prod = |x: V, y: V| -> Option<f32> {
-                    if self.float_k(x).is_some_and(|k| k.is_finite() && k <= 0.0) && nonneg_fin(y) {
-                        return Some(0.0);
-                    }
-                    if self.float_k(x).is_some_and(|k| k.is_finite() && k > 0.0)
-                        && max_u(y).is_some_and(|u| u <= 0.0)
-                    {
-                        return Some(0.0);
-                    }
-                    None
-                };
-                nonpos_prod(*a, *b).or_else(|| nonpos_prod(*b, *a))
-            }
-            Op::Select(c, t, f) => {
-                // `mul_legacy(p, log2(saturate(x)))` where `p >= 0` finite and `log2(sat) <= 0`
-                // (or `-Inf`): sanitized `0 * -Inf -> +0.0`, so result is ALWAYS in `[-Inf, 0.0]`.
-                if let Some((a, b, _)) = self.match_legacy_mul_select(*c, *t, *f) {
-                    let check_pair = |p: V, lg: V| -> bool {
-                        nonneg_fin(p) && max_u(lg).is_some_and(|u| u <= 0.0)
-                    };
-                    if check_pair(a, b) || check_pair(b, a) {
-                        return Some(0.0);
-                    }
-                }
-                Some(max_u(*t)?.max(max_u(*f)?))
-            }
-            Op::Call(f, args) => {
-                let code = args.first().and_then(|&a| self.int_k(a)).map(|k| k.1)?;
-                match (self.funcs[*f as usize].name.as_str(), code, &args[1..]) {
-                    ("dx.op.unary.f32", 7, [_]) => Some(1.0),
-                    // Log(x) for x in [0, 1] is in [-Inf, 0.0] (never NaN or +Inf).
-                    // More generally, for finite non-negative x <= ux (ux > 0), log2(x) <= log2(ux).
-                    ("dx.op.unary.f32", 23, [x]) => {
-                        if !is_nf(*x) {
-                            let px = self.float_nonneg_info(*x, 5);
-                            if px.unit_interval {
-                                return Some(0.0);
-                            }
-                            if px.nonneg_zero
-                                && let Some(ux) = max_u(*x)
-                                && ux > 0.0
-                            {
-                                return Some(ux.log2());
-                            }
-                        }
-                        None
-                    }
-                    // FMin(a, b): if one operand is a finite constant and the other is finite, result <= k.
-                    ("dx.op.binary.f32", 36, [a, b]) => {
-                        if let (Some(ua), Some(ub)) = (max_u(*a), max_u(*b)) {
-                            return Some(ua.min(ub));
-                        }
-                        if let Some(ka) = self.float_k(*a).filter(|k| k.is_finite())
-                            && !is_nf(*b)
-                        {
-                            return Some(ka);
-                        }
-                        if let Some(kb) = self.float_k(*b).filter(|k| k.is_finite())
-                            && !is_nf(*a)
-                        {
-                            return Some(kb);
-                        }
-                        None
-                    }
-                    ("dx.op.binary.f32", 35, [a, b]) => Some(max_u(*a)?.max(max_u(*b)?)),
-                    ("dx.op.tertiary.f32", 46, [a, b, c]) => {
-                        let ab_nonpos = (self.float_k(*a).is_some_and(|k| k.is_finite() && k <= 0.0)
-                            && nonneg_fin(*b))
-                            || (self.float_k(*b).is_some_and(|k| k.is_finite() && k <= 0.0)
-                                && nonneg_fin(*a));
-                        if ab_nonpos {
-                            return max_u(*c);
-                        }
-                        None
-                    }
-                    _ => None,
-                }
-            }
-            _ => None,
-        }
-    }
-
     /// Forward dataflow analysis: returns `may_nf[i] == true` if float
     /// instruction `i` may produce `±Inf` or `NaN` from finite inputs (seeded by
     /// `fdiv`/`rcp`, `rsqrt`, `sqrt`, `log`, `exp`, `tan`, and non-finite float
@@ -1758,13 +1474,11 @@ impl Module {
                     }
                     let nf = match &inst.op {
                         // In DXIL bitcode Bin::UDiv on Float encodes fdiv (`v_rcp_f32` / division).
-                        // Dividing a finite value by a denominator proven >= 1e-10 (or a normal
-                        // constant with |k| >= 1e-10) cannot produce ±Inf/NaN.
+                        // Dividing a finite value by a well-scaled normal constant cannot produce ±Inf/NaN.
                         Op::Bin(Bin::UDiv, a, b) => {
                             if !val_nf(*a, &may_nf)
-                                && ((self.is_nonzero_normal_f32_const(*b)
-                                    && self.float_k(*b).is_some_and(|k| k.abs() >= 1e-10))
-                                    || self.float_min_pos(*b, 5, &may_nf).is_some_and(|lb| lb >= 1e-10))
+                                && self.is_nonzero_normal_f32_const(*b)
+                                && self.float_k(*b).is_some_and(|k| k.abs() >= 1e-10)
                             {
                                 false
                             } else {
@@ -1775,10 +1489,10 @@ impl Module {
                             val_nf(*a, &may_nf) || val_nf(*b, &may_nf)
                         }
                         Op::Select(c, t, f) => {
-                            // A kept `v_mul_legacy_f32` select on `x * ±rsqrt(y)` (e.g. `normalize(v)`)
-                            // sanitizes `0 * ±Inf -> +0.0`; when the other factor is finite its result
+                            // A kept `v_mul_legacy_f32` select on `x * rsqrt(y)` (e.g. `normalize(v)`)
+                            // sanitizes `0 * +Inf -> +0.0`; when the other factor is finite its result
                             // is finite and should not taint every downstream lighting/loop multiply.
-                            let is_rsqrt_direct = |v: V| -> bool {
+                            let is_rsqrt = |v: V| -> bool {
                                 matches!(
                                     v,
                                     V::Inst(j) if matches!(
@@ -1788,17 +1502,6 @@ impl Module {
                                                 && args.first().and_then(|&x| self.int_k(x)).map(|k| k.1) == Some(25)
                                     )
                                 )
-                            };
-                            let is_rsqrt = |v: V| -> bool {
-                                is_rsqrt_direct(v)
-                                    || matches!(
-                                        v,
-                                        V::Inst(j) if matches!(
-                                            &self.insts[j as usize].op,
-                                            Op::Bin(Bin::Sub, z, inner)
-                                                if self.float_k(*z) == Some(0.0) && is_rsqrt_direct(*inner)
-                                        )
-                                    )
                             };
                             if let Some((a, b, _)) = self.match_legacy_mul_select(*c, *t, *f)
                                 && ((is_rsqrt(a) && !val_nf(b, &may_nf))
@@ -1825,8 +1528,7 @@ impl Module {
                             match (self.funcs[*f as usize].name.as_str(), code, &args[1..]) {
                                 // Saturate always clamps ±Inf/NaN to [0.0, 1.0].
                                 ("dx.op.unary.f32", Some(7), [_]) => false,
-                                // Sqrt of a finite non-negative value (e.g. FMax(x, 0), FAbs, Saturate,
-                                // sum of squares) is always finite.
+                                // Sqrt of a finite non-negative value (e.g. FMax(x, 0), FAbs, Saturate) is always finite.
                                 ("dx.op.unary.f32", Some(24), [x]) => {
                                     let nonneg_fmax = matches!(
                                         *x,
@@ -1839,34 +1541,25 @@ impl Module {
                                         )
                                     );
                                     if !val_nf(*x, &may_nf)
-                                        && (nonneg_fmax
-                                            || self.float_nonneg_info(*x, 6).nonneg_zero
-                                            || self.float_min_pos(*x, 5, &may_nf).is_some())
+                                        && (nonneg_fmax || self.float_nonneg_info(*x, 4).nonneg_zero)
                                     {
                                         false
                                     } else {
                                         true
                                     }
                                 }
-                                // Exp (2^x): finite if |x| <= 64 OR if x is provably non-NaN and <= 64
-                                // (including -Inf, since 2^-Inf == +0.0, covering all pow(sat, p) and
-                                // Beer-Lambert exp2(-k * d)).
+                                // Exp (2^x) of a finite value with |x| <= 64 cannot overflow f32.
                                 ("dx.op.unary.f32", Some(21), [x]) => {
-                                    if (!val_nf(*x, &may_nf)
-                                        && self.float_nonneg_info(*x, 4).bound.is_some_and(|e| e <= 6.0))
-                                        || self.float_max_upper(*x, 6, &may_nf).is_some_and(|u| u <= 64.0)
+                                    if !val_nf(*x, &may_nf)
+                                        && self.float_nonneg_info(*x, 4).bound.is_some_and(|e| e <= 6.0)
                                     {
                                         false
                                     } else {
                                         true
                                     }
                                 }
-                                // Log / Rsqrt of a finite value proven >= 1e-30 cannot produce ±Inf/NaN.
-                                ("dx.op.unary.f32", Some(23 | 25), [x]) => {
-                                    !self.float_min_pos(*x, 5, &may_nf).is_some_and(|lb| lb >= 1e-30)
-                                }
-                                // Tan can create ±Inf or NaN from finite inputs.
-                                ("dx.op.unary.f32", Some(17), _) => true,
+                                // Log, Rsqrt, Tan can create ±Inf or NaN from finite inputs.
+                                ("dx.op.unary.f32", Some(17 | 23 | 25), _) => true,
                                 ("dx.op.unary.f32", _, [x]) => val_nf(*x, &may_nf),
                                 // FMax / FMin: bounded clamp (e.g. FMin(FMax(x, lo), hi)) is always finite.
                                 ("dx.op.binary.f32", Some(35 | 36), [a, b]) => {
@@ -2480,55 +2173,6 @@ impl Module {
                         .is_some()
                     {
                         return Some(self.bool(false));
-                    }
-                }
-                // Strictly-proven finite f32 bit tests (never trusts unchecked memory/texture loads):
-                // `(abs_bits(v)) > 0x7f800000` (is_nan), `>= 0x7f800000` (!isfinite),
-                // `== 0x7f800000` (isinf), `< 0x7f800000` (isfinite), `<= 0x7f800000` (!is_nan).
-                if matches!(p, pred::IUGT | pred::IUGE | pred::EQ | pred::IULT | pred::IULE)
-                    && self.int_k(b) == Some((32, 0x7F80_0000))
-                    && let V::Inst(ai) = a
-                {
-                    let tested_f32 = match self.insts[ai as usize].op {
-                        Op::Bin(Bin::And, x, y) => {
-                            let raw_bits = if self.int_k(y) == Some((32, 0x7FFF_FFFF)) {
-                                Some(x)
-                            } else if self.int_k(x) == Some((32, 0x7FFF_FFFF)) {
-                                Some(y)
-                            } else {
-                                None
-                            };
-                            raw_bits.and_then(|rb| match rb {
-                                V::Inst(bi) => match self.insts[bi as usize].op {
-                                    Op::Cast(Cast::Bitcast, fv)
-                                        if self.types[self.type_of(fv).0 as usize] == TypeDef::Float =>
-                                    {
-                                        Some(fv)
-                                    }
-                                    _ => None,
-                                },
-                                _ => None,
-                            })
-                        }
-                        Op::Cast(Cast::Bitcast, fv) => match fv {
-                            V::Inst(fi) => match &self.insts[fi as usize].op {
-                                Op::Call(fn_id, args)
-                                    if self.funcs[*fn_id as usize].name == "dx.op.unary.f32"
-                                        && args.first().and_then(|&k| self.int_k(k)).map(|k| k.1) == Some(6) =>
-                                {
-                                    args.get(1).copied()
-                                }
-                                _ => None,
-                            },
-                            _ => None,
-                        },
-                        _ => None,
-                    };
-                    if let Some(fv) = tested_f32
-                        && self.float_nonneg_info(fv, 5).bound.is_some()
-                    {
-                        let res = matches!(p, pred::IULT | pred::IULE);
-                        return Some(self.bool(res));
                     }
                 }
                 self.fold_int_cmp(i, p, a, b, changed)
@@ -7394,135 +7038,6 @@ mod legacy_mul_fold_tests {
         assert_eq!(run(2), 1, "FDiv chain keeps zero-guard in Safe mode");
         assert_eq!(run(3), 1, "Log chain keeps zero-guard in Safe mode");
         assert_eq!(run(4), 0, "Saturate clears non-finite taint in Safe mode");
-    }
-
-    #[test]
-    fn wave_c3_safe_taint_and_strict_nan_fold_are_sound() {
-        let prev = crate::emit::TEST_LEGACY_MUL.replace(Some(crate::emit::LegacyMul::Safe));
-        struct Restore(Option<crate::emit::LegacyMul>);
-        impl Drop for Restore {
-            fn drop(&mut self) {
-                crate::emit::TEST_LEGACY_MUL.set(self.0);
-            }
-        }
-        let _restore = Restore(prev);
-
-        let run = |kind: u8| -> usize {
-            let mut s = Shader::new(false);
-            let b = s.entry;
-            let f32t = s.t.f32;
-            let i32t = s.t.i32;
-            let (xi, yi) = load_two_u32s(&mut s, b);
-            let xf = s.m.cast(b, Cast::Bitcast, xi, f32t);
-            let yf = s.m.cast(b, Cast::Bitcast, yi, f32t);
-            let out = match kind {
-                // 0: pow(saturate(x), abs(y)) = exp2(mul_legacy(abs(y), log2(sat(x)))) -> finite [0, 1],
-                // so downstream mul_legacy(pow, xf) folds (only inner pow mul_legacy stays = 1 select).
-                0 => {
-                    let sat = s.op(b, "unary.f32", Attr::ReadNone, f32t, 7, &[xf]);
-                    let lg = s.op(b, "unary.f32", Attr::ReadNone, f32t, 23, &[sat]);
-                    let p = s.op(b, "unary.f32", Attr::ReadNone, f32t, 6, &[yf]);
-                    let prod = emit_legacy_mul(&mut s, b, p, lg);
-                    let pw = s.op(b, "unary.f32", Attr::ReadNone, f32t, 21, &[prod]);
-                    emit_legacy_mul(&mut s, b, pw, xf)
-                }
-                // 1: fdiv(xf, FMax(yf, 1e-4)) -> denominator >= 1e-4, finite -> folds to 0 selects.
-                1 => {
-                    let eps = s.m.f32(1e-4f32.to_bits());
-                    let den = s.op(b, "binary.f32", Attr::ReadNone, f32t, 35, &[yf, eps]);
-                    let q = s.m.bin(b, Bin::UDiv, xf, den);
-                    emit_legacy_mul(&mut s, b, q, yf)
-                }
-                // 2: rsqrt(1e-4 + x*x) -> arg >= 1e-4, finite -> folds to 0 selects.
-                2 => {
-                    let eps = s.m.f32(1e-4f32.to_bits());
-                    let x2 = s.m.bin(b, Bin::Mul, xf, xf);
-                    let sum = s.m.bin(b, Bin::Add, eps, x2);
-                    let rsq = s.op(b, "unary.f32", Attr::ReadNone, f32t, 25, &[sum]);
-                    emit_legacy_mul(&mut s, b, rsq, yf)
-                }
-                // 3: Beer-Lambert exp2(-1.442695 * abs(xf)) -> finite [0, 1] -> folds to 0 selects.
-                3 => {
-                    let k = s.m.f32((-1.442695f32).to_bits());
-                    let ax = s.op(b, "unary.f32", Attr::ReadNone, f32t, 6, &[xf]);
-                    let neg = s.m.bin(b, Bin::Mul, k, ax);
-                    let ex = s.op(b, "unary.f32", Attr::ReadNone, f32t, 21, &[neg]);
-                    emit_legacy_mul(&mut s, b, ex, yf)
-                }
-                // 4: Negative control — exp2(xf) with unbounded xf MUST keep guard (1 select).
-                4 => {
-                    let ex = s.op(b, "unary.f32", Attr::ReadNone, f32t, 21, &[xf]);
-                    emit_legacy_mul(&mut s, b, ex, yf)
-                }
-                // 5: Strictly finite is_nan(uitofp(xi)) folds to false (0 selects).
-                5 => {
-                    let uf = s.m.cast(b, Cast::UiToFp, xi, f32t);
-                    let bits = s.m.cast(b, Cast::Bitcast, uf, i32t);
-                    let m = s.m.i32(0x7FFF_FFFF);
-                    let inf = s.m.i32(0x7F80_0000);
-                    let ab = s.m.bin(b, Bin::And, bits, m);
-                    let is_nan = s.m.cmp(b, pred::IUGT, ab, inf);
-                    s.m.select(b, is_nan, xf, yf)
-                }
-                // 6: Negative control — is_nan(raw_load) MUST NOT fold (1 select preserved!).
-                _ => {
-                    let m = s.m.i32(0x7FFF_FFFF);
-                    let inf = s.m.i32(0x7F80_0000);
-                    let ab = s.m.bin(b, Bin::And, xi, m);
-                    let is_nan = s.m.cmp(b, pred::IUGT, ab, inf);
-                    s.m.select(b, is_nan, xf, yf)
-                }
-            };
-            sink_f32(&mut s, b, out);
-            s.m.terminate(b, Term::Ret);
-            s.m.optimise(FOLD | DEAD);
-            count_selects(&s.m)
-        };
-        assert_eq!(run(0), 1, "pow(sat, abs(y)) clears taint for downstream multiply");
-        assert_eq!(run(1), 0, "fdiv by FMax(y, 1e-4) is finite");
-        assert_eq!(run(2), 0, "rsqrt(1e-4 + x*x) is finite");
-        assert_eq!(run(3), 0, "exp2(-k * abs(x)) is finite");
-        assert_eq!(run(4), 1, "unbounded exp2(x) keeps guard");
-        assert_eq!(run(5), 0, "is_nan(uitofp(x)) folds to false");
-        assert_eq!(run(6), 1, "is_nan on unchecked raw load stays intact");
-
-        // Exhaustive bit-exact verification of all 13 v_cmp_class constant-mask fast paths
-        // across all 65,536 IEEE-754 f16 bit patterns.
-        let ref_class_f16 = |bits: u16| -> u32 {
-            let e = (bits >> 10) & 0x1F;
-            let m = bits & 0x03FF;
-            let neg = (bits >> 15) != 0;
-            if e == 0x1F && m != 0 {
-                if (bits & 0x0200) != 0 { 1 } else { 0 }
-            } else {
-                let pos = if e == 0x1F { 9 } else if e == 0 { if m == 0 { 6 } else { 7 } } else { 8 };
-                if neg { 11 - pos } else { pos }
-            }
-        };
-        let fast_masks: &[u32] = &[0x000, 0x3FF, 0x204, 0x003, 0x207, 0x1F8, 0x3FC, 0x060, 0x39F, 0x004, 0x200, 0x040, 0x020];
-        for &m in fast_masks {
-            for b in 0u32..=0xFFFF {
-                let expected = ((m >> ref_class_f16(b as u16)) & 1) != 0;
-                let a = b & 0x7FFF;
-                let actual = match m {
-                    0x000 => false,
-                    0x3FF => true,
-                    0x204 => a == 0x7C00,
-                    0x003 => a > 0x7C00,
-                    0x207 => a >= 0x7C00,
-                    0x1F8 => a < 0x7C00,
-                    0x3FC => a <= 0x7C00,
-                    0x060 => a == 0,
-                    0x39F => a != 0,
-                    0x004 => b == 0xFC00,
-                    0x200 => b == 0x7C00,
-                    0x040 => b == 0,
-                    0x020 => b == 0x8000,
-                    _ => unreachable!(),
-                };
-                assert_eq!(actual, expected, "f16 class mismatch for mask=0x{m:03x} bits=0x{b:04x}");
-            }
-        }
     }
 
     #[test]

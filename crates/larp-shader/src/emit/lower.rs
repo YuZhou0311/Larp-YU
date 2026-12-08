@@ -13606,146 +13606,49 @@ impl<'a> Lower<'a> {
                 };
                 let mask = self.src(inst, 1)?;
                 let k = |l: &mut Self, v: u32| l.s.m.i32(v);
-                let fast = if let Some((_, raw_mask)) = self.s.m.int_k(mask) {
-                    let m10 = (raw_mask as u32) & 0x3FF;
-                    let (abs_mask, exp_inf, sign_bit) = if f16 {
-                        (0x7FFFu32, 0x7C00u32, 0x8000u32)
-                    } else {
-                        (0x7FFF_FFFFu32, 0x7F80_0000u32, 0x8000_0000u32)
-                    };
-                    let masked_exact = |l: &mut Self| -> V {
-                        if f16 {
-                            let m16 = l.s.m.i32(0xFFFF);
-                            l.s.m.bin(c, Bin::And, x, m16)
-                        } else {
-                            x
-                        }
-                    };
-                    let abs_bits = |l: &mut Self| -> V {
-                        let m = l.s.m.i32(abs_mask);
-                        l.s.m.bin(c, Bin::And, x, m)
-                    };
-                    match m10 {
-                        0x000 => Some(self.s.m.bool(false)),
-                        0x3FF => Some(self.s.m.bool(true)),
-                        // ±Inf (bits 2 and 9, mask 516)
-                        0x204 => {
-                            let a = abs_bits(self);
-                            let inf = k(self, exp_inf);
-                            Some(self.s.m.cmp(c, pred::EQ, a, inf))
-                        }
-                        // sNaN | qNaN (bits 0 and 1, mask 3)
-                        0x003 => {
-                            let a = abs_bits(self);
-                            let inf = k(self, exp_inf);
-                            Some(self.s.m.cmp(c, pred::IUGT, a, inf))
-                        }
-                        // NaN | ±Inf (!isfinite, mask 519)
-                        0x207 => {
-                            let a = abs_bits(self);
-                            let inf = k(self, exp_inf);
-                            Some(self.s.m.cmp(c, pred::IUGE, a, inf))
-                        }
-                        // Finite (bits 3..=8, mask 504)
-                        0x1F8 => {
-                            let a = abs_bits(self);
-                            let inf = k(self, exp_inf);
-                            Some(self.s.m.cmp(c, pred::IULT, a, inf))
-                        }
-                        // !NaN (bits 2..=9, mask 1020)
-                        0x3FC => {
-                            let a = abs_bits(self);
-                            let inf = k(self, exp_inf);
-                            Some(self.s.m.cmp(c, pred::IULE, a, inf))
-                        }
-                        // ±0 (bits 5 and 6, mask 96)
-                        0x060 => {
-                            let a = abs_bits(self);
-                            let z = k(self, 0);
-                            Some(self.s.m.cmp(c, pred::EQ, a, z))
-                        }
-                        // != ±0 (mask 927)
-                        0x39F => {
-                            let a = abs_bits(self);
-                            let z = k(self, 0);
-                            Some(self.s.m.cmp(c, pred::NE, a, z))
-                        }
-                        // -Inf (bit 2, mask 4)
-                        0x004 => {
-                            let v = masked_exact(self);
-                            let ninf = k(self, sign_bit | exp_inf);
-                            Some(self.s.m.cmp(c, pred::EQ, v, ninf))
-                        }
-                        // +Inf (bit 9, mask 512)
-                        0x200 => {
-                            let v = masked_exact(self);
-                            let pinf = k(self, exp_inf);
-                            Some(self.s.m.cmp(c, pred::EQ, v, pinf))
-                        }
-                        // +0 (bit 6, mask 64)
-                        0x040 => {
-                            let v = masked_exact(self);
-                            let z = k(self, 0);
-                            Some(self.s.m.cmp(c, pred::EQ, v, z))
-                        }
-                        // -0 (bit 5, mask 32)
-                        0x020 => {
-                            let v = masked_exact(self);
-                            let nz = k(self, sign_bit);
-                            Some(self.s.m.cmp(c, pred::EQ, v, nz))
-                        }
-                        _ => None,
-                    }
+                let (exp_sh, sign_sh, exp_mask, mant_mask, quiet_bit) = if f16 {
+                    (10, 15, 0x1F, 0x03FF, 0x0200)
                 } else {
-                    None
+                    (23, 31, 0xFF, 0x7F_FFFF, 0x40_0000)
                 };
-                if let Some(r) = fast {
-                    r
-                } else {
-                    let (exp_sh, sign_sh, exp_mask, mant_mask, quiet_bit) = if f16 {
-                        (10, 15, 0x1F, 0x03FF, 0x0200)
-                    } else {
-                        (23, 31, 0xFF, 0x7F_FFFF, 0x40_0000)
-                    };
-                    let (k_exp, k_sign, k_emax, mant, quiet) = (
-                        k(self, exp_sh),
-                        k(self, sign_sh),
-                        k(self, exp_mask),
-                        k(self, mant_mask),
-                        k(self, quiet_bit),
-                    );
-                    let e = self.s.m.bin(c, Bin::LShr, x, k_exp);
-                    let e = self.s.m.bin(c, Bin::And, e, k_emax);
-                    let m = self.s.m.bin(c, Bin::And, x, mant);
-                    let neg = self.s.m.bin(c, Bin::LShr, x, k_sign);
-                    let zero = k(self, 0);
-                    let (e0, emax) = (
-                        self.s.m.cmp(c, pred::EQ, e, zero),
-                        self.s.m.cmp(c, pred::EQ, e, k_emax),
-                    );
-                    let m0 = self.s.m.cmp(c, pred::EQ, m, zero);
-                    let q = self.s.m.bin(c, Bin::And, x, quiet);
-                    let q = self.s.m.cmp(c, pred::NE, q, zero);
-                    // Positive classes 6-9; negative ones are 11 minus those.
-                    let (normal, inf, zero_c, denorm) =
-                        (k(self, 8), k(self, 9), k(self, 6), k(self, 7));
-                    let t = self.s.m.select(c, m0, zero_c, denorm);
-                    let t = self.s.m.select(c, e0, t, normal);
-                    let t = self.s.m.select(c, emax, inf, t);
-                    let eleven = k(self, 11);
-                    let mirrored = self.s.m.bin(c, Bin::Sub, eleven, t);
-                    let is_neg = self.s.m.cmp(c, pred::NE, neg, zero);
-                    let t = self.s.m.select(c, is_neg, mirrored, t);
-                    let (one, snan) = (k(self, 1), k(self, 0));
-                    let nan_class = self.s.m.select(c, q, one, snan);
-                    let yes = self.s.m.bool(true);
-                    let nan = self.s.m.bin(c, Bin::Xor, m0, yes);
-                    let nan = self.s.m.bin(c, Bin::And, nan, emax);
-                    let t = self.s.m.select(c, nan, nan_class, t);
-                    let bit = self.s.m.bin(c, Bin::LShr, mask, t);
-                    let bit = self.s.m.bin(c, Bin::And, bit, one);
-                    self.s.m.cmp(c, pred::NE, bit, zero)
-                }
+                let (k_exp, k_sign, k_emax, mant, quiet) = (
+                    k(self, exp_sh),
+                    k(self, sign_sh),
+                    k(self, exp_mask),
+                    k(self, mant_mask),
+                    k(self, quiet_bit),
+                );
+                let e = self.s.m.bin(c, Bin::LShr, x, k_exp);
+                let e = self.s.m.bin(c, Bin::And, e, k_emax);
+                let m = self.s.m.bin(c, Bin::And, x, mant);
+                let neg = self.s.m.bin(c, Bin::LShr, x, k_sign);
+                let zero = k(self, 0);
+                let (e0, emax) = (
+                    self.s.m.cmp(c, pred::EQ, e, zero),
+                    self.s.m.cmp(c, pred::EQ, e, k_emax),
+                );
+                let m0 = self.s.m.cmp(c, pred::EQ, m, zero);
+                let q = self.s.m.bin(c, Bin::And, x, quiet);
+                let q = self.s.m.cmp(c, pred::NE, q, zero);
+                // Positive classes 6-9; negative ones are 11 minus those.
+                let (normal, inf, zero_c, denorm) =
+                    (k(self, 8), k(self, 9), k(self, 6), k(self, 7));
+                let t = self.s.m.select(c, m0, zero_c, denorm);
+                let t = self.s.m.select(c, e0, t, normal);
+                let t = self.s.m.select(c, emax, inf, t);
+                let eleven = k(self, 11);
+                let mirrored = self.s.m.bin(c, Bin::Sub, eleven, t);
+                let is_neg = self.s.m.cmp(c, pred::NE, neg, zero);
+                let t = self.s.m.select(c, is_neg, mirrored, t);
+                let (one, snan) = (k(self, 1), k(self, 0));
+                let nan_class = self.s.m.select(c, q, one, snan);
+                let yes = self.s.m.bool(true);
+                let nan = self.s.m.bin(c, Bin::Xor, m0, yes);
+                let nan = self.s.m.bin(c, Bin::And, nan, emax);
+                let t = self.s.m.select(c, nan, nan_class, t);
+                let bit = self.s.m.bin(c, Bin::LShr, mask, t);
+                let bit = self.s.m.bin(c, Bin::And, bit, one);
+                self.s.m.cmp(c, pred::NE, bit, zero)
             }
             "f32" | "f16" => {
                 // Always false or true, NaNs included: constants, as for the
