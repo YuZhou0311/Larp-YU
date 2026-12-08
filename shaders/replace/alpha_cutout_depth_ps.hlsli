@@ -31,8 +31,18 @@ uint load_raw_dword(uint table_base, uint table_byte_off, uint elem_byte_off)
 {
     uint word = t_tables.Load(((table_base + table_byte_off) >> 5u) << 2u);
     bool in_heap = (word >> 31u) != 0u;
-    uint slot = in_heap ? HEAP_VIEW_SLOT : min(word, NULL_SLOT);
-    uint shift = in_heap ? (word << 4u) : t_shifts.Load(min(word, MAX_BIAS_IDX) << 2u);
+    uint slot;
+    uint shift;
+    if (in_heap)
+    {
+        slot  = HEAP_VIEW_SLOT;
+        shift = word << 4u;
+    }
+    else
+    {
+        slot  = min(word, NULL_SLOT);
+        shift = t_shifts.Load(min(slot, MAX_BIAS_IDX) << 2u);
+    }
     uint addr = elem_byte_off + shift;
     if (addr < shift) addr = elem_byte_off;
     ByteAddressBuffer buf = ResourceDescriptorHeap[slot];
@@ -57,21 +67,26 @@ void main(PSInput input)
     uint tableB  = ud[2].y;
     uint raw_idx = ud[3].z;
 
-    // A +0x740 (1856 B): bindless texture slot at byte offset raw_idx
-    uint tex_word = load_raw_dword(tableA, 1856u, raw_idx);
-    uint tex_slot = min(tex_word & 0x07ffffffu, TITLE_LIMIT);
-
     // B +0x20 (32 B): alpha scale at byte 0; A +0x400 (1024 B): alpha threshold at byte 16
     float alpha_scale = asfloat(load_raw_dword(tableB, 32u, 0u));
     float threshold   = asfloat(load_raw_dword(tableA, 1024u, 16u));
+
+    precise float prod   = mul_legacy(input.color.w, alpha_scale);
+    precise float scaled = prod * 2.0f;
+    // mul_legacy(0, tex_a) == 0 for any tex_a, so quads with scaled == 0 and threshold > 0
+    // can discard before fetching the bindless texture slot or sampling the alpha texture.
+    if (scaled == 0.0f && threshold > 0.0f)
+        discard;
+
+    // A +0x740 (1856 B): bindless texture slot at byte offset raw_idx
+    uint tex_word = load_raw_dword(tableA, 1856u, raw_idx);
+    uint tex_slot = min(tex_word & 0x07ffffffu, TITLE_LIMIT);
 
     Texture2D<float4> tex = ResourceDescriptorHeap[tex_slot];
     SamplerState smp = SamplerDescriptorHeap[67];
     float tex_a = tex.Sample(smp, input.uv).w;
 
-    precise float prod   = mul_legacy(input.color.w, alpha_scale);
-    precise float scaled = prod * 2.0f;
-    float alpha          = mul_legacy(scaled, tex_a);
+    float alpha = mul_legacy(scaled, tex_a);
     if (threshold > alpha)
         discard;
 }

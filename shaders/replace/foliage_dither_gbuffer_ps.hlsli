@@ -37,8 +37,16 @@ RawView open_raw(uint table_base, uint table_byte_off)
     uint word = t_tables.Load(((table_base + table_byte_off) >> 5u) << 2u);
     bool in_heap = (word >> 31u) != 0u;
     RawView v;
-    v.slot  = in_heap ? HEAP_VIEW_SLOT : min(word, NULL_SLOT);
-    v.shift = in_heap ? (word << 4u) : t_shifts.Load(min(word, MAX_BIAS_IDX) << 2u);
+    if (in_heap)
+    {
+        v.slot  = HEAP_VIEW_SLOT;
+        v.shift = word << 4u;
+    }
+    else
+    {
+        v.slot  = min(word, NULL_SLOT);
+        v.shift = t_shifts.Load(min(v.slot, MAX_BIAS_IDX) << 2u);
+    }
     return v;
 }
 
@@ -119,23 +127,12 @@ PSOutput main(PSInput input)
     if (dither > fade_h * fade_h)
         discard;
 
-    // Bindless texture slot triple (albedo, spec/AO, normal)
-    RawView v_aac0 = open_raw(tableA, 2752u);
-    ByteAddressBuffer b_aac0 = ResourceDescriptorHeap[v_aac0.slot];
-    uint3 tex_words = raw_load3(b_aac0, v_aac0.shift, idxOff);
-
-    Texture2D<float4> tex_albedo = ResourceDescriptorHeap[min(tex_words.x & 0x07ffffffu, TITLE_LIMIT)];
-    Texture2D<float4> tex_spec   = ResourceDescriptorHeap[min(tex_words.y & 0x07ffffffu, TITLE_LIMIT)];
-    Texture2D<float4> tex_normal = ResourceDescriptorHeap[min(tex_words.z & 0x07ffffffu, TITLE_LIMIT)];
-    SamplerState smp82 = SamplerDescriptorHeap[82];
-    SamplerState smp67 = SamplerDescriptorHeap[67];
-
     // Table C +0 CBV: normal scale (+32.w), blend/tint/alpha (+176), dist fade flag (+192.z), grazing (+256.x)
     RawView v_c0 = open_cbv(tableC, 0u);
     ByteAddressBuffer b_c0 = ResourceDescriptorHeap[v_c0.slot];
     uint dist_fade_flag = b_c0.Load(min(v_c0.shift + 200u, MAX_BYTE));
 
-    // Kill #2 (distance fade) before texture sampling
+    // Kill #2 (distance fade) before bindless slot fetch & texture sampling
     if (dist_fade_flag != 0u)
     {
         float2 dist_params = asfloat(raw_load2(b_a6e0, v_a6e0.shift, 1512u));
@@ -144,14 +141,18 @@ PSOutput main(PSInput input)
             discard;
     }
 
+    // Bindless albedo slot first; spec/AO and normal are deferred past Kill #3 so
+    // fully-discarded alpha quads skip 2 of the 3 texture fetches.
+    RawView v_aac0 = open_raw(tableA, 2752u);
+    ByteAddressBuffer b_aac0 = ResourceDescriptorHeap[v_aac0.slot];
+    uint tex_albedo_word = raw_load1(b_aac0, v_aac0.shift, idxOff);
+    Texture2D<float4> tex_albedo = ResourceDescriptorHeap[min(tex_albedo_word & 0x07ffffffu, TITLE_LIMIT)];
+    SamplerState smp82 = SamplerDescriptorHeap[82];
+
     float2 uv = input.tc5;
     float lod = tex_albedo.CalculateLevelOfDetail(smp82, uv);
     bool lod_le_zero = (0.0f >= lod);
-
-    // Sample all 3 material maps in parallel
     float4 albedo = tex_albedo.Sample(smp82, uv);
-    float3 spec   = tex_spec.Sample(smp67, uv).xyz;
-    float2 nm_raw = tex_normal.Sample(smp67, uv).xy;
 
     // Kill #3 (alpha dither for LOD <= 0, alpha cutout for LOD > 0)
     uint4 c_b0 = b_c0.Load4(min(v_c0.shift + 176u, MAX_BYTE));
@@ -171,6 +172,15 @@ PSOutput main(PSInput input)
         if (alpha_thresh > alpha)
             discard;
     }
+
+    // Surviving quads only: fetch spec/AO and normal maps (SM 6.6 demote-to-helper
+    // preserves exact 2x2 quad derivatives for partially-alive quads).
+    uint2 tex_sn_words = raw_load2(b_aac0, v_aac0.shift, idxOff + 4u);
+    Texture2D<float4> tex_spec   = ResourceDescriptorHeap[min(tex_sn_words.x & 0x07ffffffu, TITLE_LIMIT)];
+    Texture2D<float4> tex_normal = ResourceDescriptorHeap[min(tex_sn_words.y & 0x07ffffffu, TITLE_LIMIT)];
+    SamplerState smp67 = SamplerDescriptorHeap[67];
+    float3 spec   = tex_spec.Sample(smp67, uv).xyz;
+    float2 nm_raw = tex_normal.Sample(smp67, uv).xy;
 
     // Decode octahedral blend normal from tc0.z
     float oct_u = mad(f16tof32(input.tc0.z & 0xffffu), 2.0f, -1.0f);

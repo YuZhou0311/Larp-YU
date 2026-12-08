@@ -129,20 +129,23 @@ PSOutput main(PSInput input)
     uint idxOff = ud[3].z;
 
     // A +0xac0 (2752 B): bindless texture index array + global 3D voxel bitfield pool
+    // Fetch only albedo slot first; ORM & normal slots/samples are deferred past Kill #2.
     RawView v_aac0 = open_raw(tableA, 2752u);
     ByteAddressBuffer b_aac0 = ResourceDescriptorHeap[v_aac0.slot];
-    uint3 tex_words = raw_load3(b_aac0, v_aac0.shift, idxOff);
+    uint tex_alb_word = raw_load1(b_aac0, v_aac0.shift, idxOff);
 
     float2 uv = input.tc0.xy;
-    Texture2D<float4> tex_albedo = ResourceDescriptorHeap[min(tex_words.x & 0x07ffffffu, TITLE_LIMIT)];
+    Texture2D<float4> tex_albedo = ResourceDescriptorHeap[min(tex_alb_word & 0x07ffffffu, TITLE_LIMIT)];
     SamplerState smp82 = SamplerDescriptorHeap[82];
     float4 albedo = tex_albedo.Sample(smp82, uv);
 
-    // Table C +0 (CBV): grazing-angle alpha thresholds (+0x9c, +0xa0, +0xa4)
+    // Table C +0 (CBV): distance-fade flag (+0x98) + grazing-angle alpha thresholds (+0x9c, +0xa0, +0xa4)
     RawView v_c0 = open_cbv(tableC, 0u);
     ByteAddressBuffer b_c0 = ResourceDescriptorHeap[v_c0.slot];
-    float2 c_a0a4 = asfloat(b_c0.Load2(min(v_c0.shift + 160u, MAX_BYTE))); // s10=+0xa0, s11=+0xa4
-    float  c_9c   = asfloat(b_c0.Load(min(v_c0.shift + 156u, MAX_BYTE)));  // s0/s2=+0x9c
+    uint4  c_98_a4 = b_c0.Load4(min(v_c0.shift + 152u, MAX_BYTE));
+    uint   c_98    = c_98_a4.x;
+    float  c_9c    = asfloat(c_98_a4.y);
+    float2 c_a0a4  = asfloat(c_98_a4.zw);
 
     // Kill #1: grazing-angle Fresnel alpha cutout (deduplicated from two identical uniform branches;
     // preserves exact lane0/lane1/lane2 quad differences, cross-product order, and double rsqrt).
@@ -182,6 +185,8 @@ PSOutput main(PSInput input)
             discard;
     }
 
+    float3 c_84 = asfloat(b_c0.Load3(min(v_c0.shift + 132u, MAX_BYTE))); // +0x84, +0x88, +0x8c
+
     // Object -> volume list lookup: B +0x60[+0x14] -> A +0xb20[obj*48+36] & 0xffff -> A +0x320[id*76]
     RawView v_b60 = open_raw(tableB, 96u);
     ByteAddressBuffer b_b60 = ResourceDescriptorHeap[v_b60.slot];
@@ -196,248 +201,315 @@ PSOutput main(PSInput input)
     ByteAddressBuffer b_a320 = ResourceDescriptorHeap[v_a320.slot];
     uint vol_list_flags = raw_load1(b_a320, v_a320.shift, vol_list_off + 72u);
 
-    RawView v_a120 = open_raw(tableA, 288u);
-    ByteAddressBuffer b_a120 = ResourceDescriptorHeap[v_a120.slot];
-    uint voxel_ao_cfg = raw_load1(b_a120, v_a120.shift, 40u);
+    // Hoisted Distance Fade + IGN + Kill #2 bounds BEFORE 3D Voxel-Bitfield AO and normal/ORM
+    // sampling. Because `voxel_ao` is used solely for Kill #2 and lies in [0, 1], pixels with
+    // `ign > max(t0, t1)` or `ign <= min(t0, t1)` skip the entire 3D voxel search & 3x3x3 filter,
+    // and discarded quads skip tex_normal, tex_orm, TBN, Specular AA, Fresnel^10, and motion vectors.
+    RawView v_a6e0 = open_raw(tableA, 1760u);
+    ByteAddressBuffer b_a6e0 = ResourceDescriptorHeap[v_a6e0.slot];
 
-    // 3D Voxel-Bitfield AO evaluation (skip when albedo.w == 0 or col3 == 0 since voxel_ao cannot
-    // affect Kill #2 in either case: mul_legacy(0, x) == 0).
-    float voxel_ao = 1.0f;
-    if (((voxel_ao_cfg & 1u) != 0u) && ((vol_list_flags & 16u) == 0u) && (albedo.w != 0.0f) && (input.col3 != 0.0f))
+    int   seed_i    = int(10.0f * uv.y);
+    bool  dist_fade = ((vol_list_flags & 2u) == 0u) && (c_98 != 0u);
+    float df_t      = 1.0f;
+    float df_t3     = 1.0f;
+    if (dist_fade)
     {
-        RawView v_beye = open_cbv(tableB, OFF_B_EYE_ORIGIN);
-        ByteAddressBuffer b_beye = ResourceDescriptorHeap[v_beye.slot];
-        float3 eye_origin = asfloat(b_beye.Load3(min(v_beye.shift + 192u, MAX_BYTE)));
-        float3 rel_pos = input.tc4 - eye_origin;
+        float2 df   = asfloat(raw_load2(b_a6e0, v_a6e0.shift, 1512u));
+        df_t        = saturate(mul_legacy(df.y, input.pos.w - df.x));
+        float df_t2 = df_t * df_t;
+        df_t3       = df_t2 * df_t;
+        seed_i      = int(mul_legacy(df_t3, float(seed_i)));
+    }
 
-        uint vol_count = raw_load1(b_a320, v_a320.shift, vol_list_off);
-        if (vol_count > 0u)
+    uint  frame_idx = raw_load1(b_a6e0, v_a6e0.shift, 1520u);
+    uint  ign_idx   = (frame_idx + (((uint)seed_i << 4u) | 9u)) & 63u;
+    float f_seed    = float(ign_idx);
+    float ign_x     = mad(asfloat(0x40b2d2d8u), f_seed, input.pos.x);
+    float ign_y     = mad(asfloat(0x40b2d2d8u), f_seed, input.pos.y);
+    float ign       = frac(asfloat(0x4253ee82u) * frac(mad(asfloat(0x3d897143u), ign_x, asfloat(0x3bbf4590u) * ign_y)));
+
+    RawView v_a640 = open_raw(tableA, 1600u);
+    ByteAddressBuffer b_a640 = ResourceDescriptorHeap[v_a640.slot];
+    float ao_str = asfloat(raw_load1(b_a640, v_a640.shift, 608u)); // +0x260
+    float a_mul  = asfloat(raw_load1(b_a640, v_a640.shift, 620u)); // +0x26c
+
+    RawView v_b20 = open_raw(tableB, 32u);
+    ByteAddressBuffer b_b20 = ResourceDescriptorHeap[v_b20.slot];
+    uint inv_flag = raw_load1(b_b20, v_b20.shift, 32u);
+
+    float alpha_r   = c_84.z * albedo.w;
+    float alpha_sat = saturate(mul_legacy(alpha_r, a_mul));
+
+    float ao_prod_1 = dist_fade ? mul_legacy(df_t, input.col3) : input.col3;
+    float inv_ao_1  = 1.0f - ao_prod_1;
+    float ao_fac_1  = (inv_flag != 0u) ? mul_legacy(ao_str, inv_ao_1) : mad(-ao_str, inv_ao_1, 1.0f);
+    float thresh_1  = mul_legacy(alpha_sat, ao_fac_1);
+
+    float ao_fac_0  = (inv_flag != 0u) ? mul_legacy(ao_str, 1.0f) : mad(-ao_str, 1.0f, 1.0f);
+    float thresh_0  = mul_legacy(alpha_sat, ao_fac_0);
+
+    bool skip_voxel_ao = ((vol_list_flags & 16u) != 0u) || (albedo.w == 0.0f) || (input.col3 == 0.0f) || (alpha_sat == 0.0f);
+    if (!skip_voxel_ao && (input.col3 > 0.0f) && isfinite(input.col3) && isfinite(ao_str))
+    {
+        float t_lo = min(thresh_0, thresh_1);
+        float t_hi = max(thresh_0, thresh_1);
+        if (ign > t_hi || ign <= t_lo)
+            skip_voxel_ao = true;
+    }
+
+    float ao_thresh = thresh_1;
+    if (!skip_voxel_ao)
+    {
+        RawView v_a120 = open_raw(tableA, 288u);
+        ByteAddressBuffer b_a120 = ResourceDescriptorHeap[v_a120.slot];
+        uint voxel_ao_cfg = raw_load1(b_a120, v_a120.shift, 40u);
+
+        if ((voxel_ao_cfg & 1u) != 0u)
         {
-            RawView v_a8e0 = open_raw(tableA, 2272u);
-            ByteAddressBuffer b_a8e0 = ResourceDescriptorHeap[v_a8e0.slot];
-            float max_dist = max(asfloat(raw_load1(b_a120, v_a120.shift, 32u)), 0.0f);
+            float voxel_ao = 1.0f;
+            RawView v_beye = open_cbv(tableB, OFF_B_EYE_ORIGIN);
+            ByteAddressBuffer b_beye = ResourceDescriptorHeap[v_beye.slot];
+            float3 eye_origin = asfloat(b_beye.Load3(min(v_beye.shift + 192u, MAX_BYTE)));
+            float3 rel_pos = input.tc4 - eye_origin;
 
-            bool   found = false;
-            float  hit_sdf = 0.0f;
-            float3 hit_gpos = 0.0f;
-            uint3  hit_dims = 0u;
-            uint   hit_bit_base = 0u;
-
-            for (uint vi = 0u; vi < vol_count; ++vi)
+            uint vol_count = raw_load1(b_a320, v_a320.shift, vol_list_off);
+            if (vol_count > 0u)
             {
-                uint vol_id = raw_load1(b_a320, v_a320.shift, vol_list_off + 4u + (vi << 2u));
-                uint vbase  = vol_id * 84u;
+                RawView v_a8e0 = open_raw(tableA, 2272u);
+                ByteAddressBuffer b_a8e0 = ResourceDescriptorHeap[v_a8e0.slot];
+                float max_dist = max(asfloat(raw_load1(b_a120, v_a120.shift, 32u)), 0.0f);
 
-                // Coalesced loads of 84-byte volume descriptor (4x Load4 + 1x Load3 + 1x Load)
-                uint   bit_base = raw_load1(b_a8e0, v_a8e0.shift, vbase);
-                float4 r0 = asfloat(raw_load4(b_a8e0, v_a8e0.shift, vbase + 4u));  // col0.xyz, orig.x
-                float4 r1 = asfloat(raw_load4(b_a8e0, v_a8e0.shift, vbase + 20u)); // col1.xyz, orig.y
-                float4 r2 = asfloat(raw_load4(b_a8e0, v_a8e0.shift, vbase + 36u)); // col2.xyz, orig.z
-                uint4  r3 = raw_load4(b_a8e0, v_a8e0.shift, vbase + 52u);          // packed_dims, aabb_min.xyz
-                float3 aabb_max = asfloat(raw_load3(b_a8e0, v_a8e0.shift, vbase + 68u));
+                bool   found = false;
+                float  hit_sdf = 0.0f;
+                float3 hit_gpos = 0.0f;
+                uint3  hit_dims = 0u;
+                uint   hit_bit_base = 0u;
 
-                uint3  dims     = uint3(r3.x & 1023u, (r3.x >> 10u) & 1023u, (r3.x >> 20u) & 1023u);
-                float3 fdims    = float3(dims);
-                float3 aabb_min = asfloat(r3.yzw);
-                float3 span     = aabb_max - aabb_min;
-                float3 cell     = float3(
-                    mul_legacy(span.x, rcp(fdims.x)),
-                    mul_legacy(span.y, rcp(fdims.y)),
-                    mul_legacy(span.z, rcp(fdims.z)));
-
-                float3 dp = rel_pos - float3(r0.w, r1.w, r2.w);
-                float3 local_p = float3(
-                    mad(r2.x, dp.z, mad(r1.x, dp.y, r0.x * dp.x)),
-                    mad(r2.y, dp.z, mad(r1.y, dp.y, r0.y * dp.x)),
-                    mad(r2.z, dp.z, mad(r1.z, dp.y, r0.z * dp.x)));
-
-                float3 delta = local_p - aabb_min;
-                float3 gpos  = float3(
-                    mul_legacy(delta.x, rcp(cell.x)),
-                    mul_legacy(delta.y, rcp(cell.y)),
-                    mul_legacy(delta.z, rcp(cell.z)));
-
-                bool inside = all(gpos >= 0.0f) && all(gpos < fdims);
-                float sdf;
-                if (inside)
+                for (uint vi = 0u; vi < vol_count; ++vi)
                 {
-                    float3 edge_d = float3(
-                        mul_legacy(cell.x, min(fdims.x - gpos.x, gpos.x)),
-                        mul_legacy(cell.y, min(fdims.y - gpos.y, gpos.y)),
-                        mul_legacy(cell.z, min(fdims.z - gpos.z, gpos.z)));
-                    sdf = -min(edge_d.x, min(edge_d.y, edge_d.z));
-                }
-                else
-                {
-                    float3 clamped = clamp(gpos, 0.0f, fdims);
-                    float3 diff    = gpos - clamped;
-                    float3 out_d   = float3(
-                        mul_legacy(cell.x, diff.x),
-                        mul_legacy(cell.y, diff.y),
-                        mul_legacy(cell.z, diff.z));
-                    sdf = sqrt(mad(out_d.z, out_d.z, mad(out_d.y, out_d.y, out_d.x * out_d.x)));
-                }
+                    uint vol_id = raw_load1(b_a320, v_a320.shift, vol_list_off + 4u + (vi << 2u));
+                    uint vbase  = vol_id * 84u;
 
-                if (bit_base != 0xffffffffu && sdf <= max_dist)
-                {
-                    found = true;
-                    hit_sdf = sdf;
-                    hit_gpos = gpos;
-                    hit_dims = dims;
-                    hit_bit_base = bit_base;
-                    break;
-                }
-            }
+                    // Coalesced loads of 84-byte volume descriptor (4x Load4 + 1x Load3 + 1x Load)
+                    uint   bit_base = raw_load1(b_a8e0, v_a8e0.shift, vbase);
+                    float4 r0 = asfloat(raw_load4(b_a8e0, v_a8e0.shift, vbase + 4u));  // col0.xyz, orig.x
+                    float4 r1 = asfloat(raw_load4(b_a8e0, v_a8e0.shift, vbase + 20u)); // col1.xyz, orig.y
+                    float4 r2 = asfloat(raw_load4(b_a8e0, v_a8e0.shift, vbase + 36u)); // col2.xyz, orig.z
+                    uint4  r3 = raw_load4(b_a8e0, v_a8e0.shift, vbase + 52u);          // packed_dims, aabb_min.xyz
+                    float3 aabb_max = asfloat(raw_load3(b_a8e0, v_a8e0.shift, vbase + 68u));
 
-            // 3x3x3 Voxel Bitfield Filter: executes when inside/on matched volume (hit_sdf <= 0).
-            if (found && hit_sdf <= 0.0f)
-            {
-                float gamma = asfloat(raw_load1(b_a120, v_a120.shift, 12u));
-                int3  cpos  = int3(floor(hit_gpos));
-                uint  dimX  = hit_dims.x;
-                uint  dimY  = hit_dims.y;
-                uint  dimZ  = hit_dims.z;
+                    uint3  dims     = uint3(r3.x & 1023u, (r3.x >> 10u) & 1023u, (r3.x >> 20u) & 1023u);
+                    float3 fdims    = float3(dims);
+                    float3 aabb_min = asfloat(r3.yzw);
+                    float3 span     = aabb_max - aabb_min;
+                    float3 cell     = float3(
+                        mul_legacy(span.x, rcp(fdims.x)),
+                        mul_legacy(span.y, rcp(fdims.y)),
+                        mul_legacy(span.z, rcp(fdims.z)));
 
-                // Phase 1: Cache all 27 occupancy bits into scalar `occ_mask` (bit = ix*9 + iy*3 + iz).
-                // Iterating (iz, iy) rows reuses `word_c` across 3 adjacent X voxels 93.75% of the time.
-                uint occ_mask = 0u;
-                [loop]
-                for (uint iz = 0u; iz < 3u; ++iz)
-                {
-                    int vz = cpos.z + (int)iz - 1;
-                    if ((uint)vz >= dimZ)
-                        continue;
-                    uint z_row = (uint)vz * dimY;
+                    float3 dp = rel_pos - float3(r0.w, r1.w, r2.w);
+                    float3 local_p = float3(
+                        mad(r2.x, dp.z, mad(r1.x, dp.y, r0.x * dp.x)),
+                        mad(r2.y, dp.z, mad(r1.y, dp.y, r0.y * dp.x)),
+                        mad(r2.z, dp.z, mad(r1.z, dp.y, r0.z * dp.x)));
 
-                    [loop]
-                    for (uint iy = 0u; iy < 3u; ++iy)
+                    float3 delta = local_p - aabb_min;
+                    float3 gpos  = float3(
+                        mul_legacy(delta.x, rcp(cell.x)),
+                        mul_legacy(delta.y, rcp(cell.y)),
+                        mul_legacy(delta.z, rcp(cell.z)));
+
+                    bool inside = all(gpos >= 0.0f) && all(gpos < fdims);
+                    float sdf;
+                    if (inside)
                     {
-                        int vy = cpos.y + (int)iy - 1;
-                        if ((uint)vy >= dimY)
+                        float3 edge_d = float3(
+                            mul_legacy(cell.x, min(fdims.x - gpos.x, gpos.x)),
+                            mul_legacy(cell.y, min(fdims.y - gpos.y, gpos.y)),
+                            mul_legacy(cell.z, min(fdims.z - gpos.z, gpos.z)));
+                        sdf = -min(edge_d.x, min(edge_d.y, edge_d.z));
+                    }
+                    else
+                    {
+                        float3 clamped = clamp(gpos, 0.0f, fdims);
+                        float3 diff    = gpos - clamped;
+                        float3 out_d   = float3(
+                            mul_legacy(cell.x, diff.x),
+                            mul_legacy(cell.y, diff.y),
+                            mul_legacy(cell.z, diff.z));
+                        sdf = sqrt(mad(out_d.z, out_d.z, mad(out_d.y, out_d.y, out_d.x * out_d.x)));
+                    }
+
+                    if (bit_base != 0xffffffffu && sdf <= max_dist)
+                    {
+                        found = true;
+                        hit_sdf = sdf;
+                        hit_gpos = gpos;
+                        hit_dims = dims;
+                        hit_bit_base = bit_base;
+                        break;
+                    }
+                }
+
+                // 3x3x3 Voxel Bitfield Filter: executes when inside/on matched volume (hit_sdf <= 0).
+                if (found && hit_sdf <= 0.0f)
+                {
+                    float gamma = asfloat(raw_load1(b_a120, v_a120.shift, 12u));
+                    int3  cpos  = int3(floor(hit_gpos));
+                    uint  dimX  = hit_dims.x;
+                    uint  dimY  = hit_dims.y;
+                    uint  dimZ  = hit_dims.z;
+
+                    // Phase 1: Cache all 27 occupancy bits into scalar `occ_mask` (bit = ix*9 + iy*3 + iz).
+                    uint occ_mask = 0u;
+                    [loop]
+                    for (uint iz = 0u; iz < 3u; ++iz)
+                    {
+                        int vz = cpos.z + (int)iz - 1;
+                        if ((uint)vz >= dimZ)
                             continue;
+                        uint z_row = (uint)vz * dimY;
 
-                        uint row_bit_base = (z_row + (uint)vy) * dimX;
-                        uint yz_bit = iy * 3u + iz;
-
-                        if ((uint)cpos.x < dimX)
+                        [loop]
+                        for (uint iy = 0u; iy < 3u; ++iy)
                         {
-                            uint bit_c    = row_bit_base + (uint)cpos.x;
-                            uint lane_bit = bit_c & 31u;
-                            uint word_off = ((bit_c >> 3u) & 0x1ffffffcu) + hit_bit_base;
-                            uint word_c   = raw_load1(b_aac0, v_aac0.shift, word_off);
+                            int vy = cpos.y + (int)iy - 1;
+                            if ((uint)vy >= dimY)
+                                continue;
 
-                            // ix = 1 (dx = 0)
-                            occ_mask |= ((word_c >> lane_bit) & 1u) << (9u + yz_bit);
+                            uint row_bit_base = (z_row + (uint)vy) * dimX;
+                            uint yz_bit = iy * 3u + iz;
 
-                            // ix = 0 (dx = -1)
-                            if (cpos.x > 0)
+                            if ((uint)cpos.x < dimX)
                             {
-                                uint b_prev;
-                                if (lane_bit != 0u)
+                                uint bit_c    = row_bit_base + (uint)cpos.x;
+                                uint lane_bit = bit_c & 31u;
+                                uint word_off = ((bit_c >> 3u) & 0x1ffffffcu) + hit_bit_base;
+                                uint word_c   = raw_load1(b_aac0, v_aac0.shift, word_off);
+
+                                // ix = 1 (dx = 0)
+                                occ_mask |= ((word_c >> lane_bit) & 1u) << (9u + yz_bit);
+
+                                // ix = 0 (dx = -1)
+                                if (cpos.x > 0)
                                 {
-                                    b_prev = (word_c >> (lane_bit - 1u)) & 1u;
+                                    uint b_prev;
+                                    if (lane_bit != 0u)
+                                    {
+                                        b_prev = (word_c >> (lane_bit - 1u)) & 1u;
+                                    }
+                                    else
+                                    {
+                                        uint prev_bit = bit_c - 1u;
+                                        uint prev_off = ((prev_bit >> 3u) & 0x1ffffffcu) + hit_bit_base;
+                                        b_prev = raw_load1(b_aac0, v_aac0.shift, prev_off) >> 31u;
+                                    }
+                                    occ_mask |= b_prev << yz_bit;
                                 }
-                                else
+
+                                // ix = 2 (dx = +1)
+                                if ((uint)(cpos.x + 1) < dimX)
                                 {
-                                    uint prev_bit = bit_c - 1u;
-                                    uint prev_off = ((prev_bit >> 3u) & 0x1ffffffcu) + hit_bit_base;
-                                    b_prev = raw_load1(b_aac0, v_aac0.shift, prev_off) >> 31u;
+                                    uint b_next;
+                                    if (lane_bit != 31u)
+                                    {
+                                        b_next = (word_c >> (lane_bit + 1u)) & 1u;
+                                    }
+                                    else
+                                    {
+                                        uint next_bit = bit_c + 1u;
+                                        uint next_off = ((next_bit >> 3u) & 0x1ffffffcu) + hit_bit_base;
+                                        b_next = raw_load1(b_aac0, v_aac0.shift, next_off) & 1u;
+                                    }
+                                    occ_mask |= b_next << (18u + yz_bit);
                                 }
+                            }
+                            else if (cpos.x == (int)dimX && dimX > 0u)
+                            {
+                                uint prev_bit = row_bit_base + (dimX - 1u);
+                                uint prev_off = ((prev_bit >> 3u) & 0x1ffffffcu) + hit_bit_base;
+                                uint b_prev   = (raw_load1(b_aac0, v_aac0.shift, prev_off) >> (prev_bit & 31u)) & 1u;
                                 occ_mask |= b_prev << yz_bit;
                             }
-
-                            // ix = 2 (dx = +1)
-                            if ((uint)(cpos.x + 1) < dimX)
+                            else if (cpos.x == -1 && dimX > 0u)
                             {
-                                uint b_next;
-                                if (lane_bit != 31u)
-                                {
-                                    b_next = (word_c >> (lane_bit + 1u)) & 1u;
-                                }
-                                else
-                                {
-                                    uint next_bit = bit_c + 1u;
-                                    uint next_off = ((next_bit >> 3u) & 0x1ffffffcu) + hit_bit_base;
-                                    b_next = raw_load1(b_aac0, v_aac0.shift, next_off) & 1u;
-                                }
+                                uint next_bit = row_bit_base;
+                                uint next_off = ((next_bit >> 3u) & 0x1ffffffcu) + hit_bit_base;
+                                uint b_next   = (raw_load1(b_aac0, v_aac0.shift, next_off) >> (next_bit & 31u)) & 1u;
                                 occ_mask |= b_next << (18u + yz_bit);
                             }
                         }
-                        else if (cpos.x == (int)dimX && dimX > 0u)
-                        {
-                            // Upper X-face boundary (gpos.x == dimX, sdf == 0): only ix = 0 (vx = dimX - 1) is valid.
-                            uint prev_bit = row_bit_base + (dimX - 1u);
-                            uint prev_off = ((prev_bit >> 3u) & 0x1ffffffcu) + hit_bit_base;
-                            uint b_prev   = (raw_load1(b_aac0, v_aac0.shift, prev_off) >> (prev_bit & 31u)) & 1u;
-                            occ_mask |= b_prev << yz_bit;
-                        }
-                        else if (cpos.x == -1 && dimX > 0u)
-                        {
-                            // Degenerate lower X-face boundary (sdf == 0 with cpos.x == -1): only ix = 2 (vx = 0) is valid.
-                            uint next_bit = row_bit_base;
-                            uint next_off = ((next_bit >> 3u) & 0x1ffffffcu) + hit_bit_base;
-                            uint b_next   = (raw_load1(b_aac0, v_aac0.shift, next_off) >> (next_bit & 31u)) & 1u;
-                            occ_mask |= b_next << (18u + yz_bit);
-                        }
                     }
-                }
 
-                // Phase 2: Fast-path empty/full 3x3x3 neighborhoods; otherwise accumulate occ and
-                // total_w in exact console (dx, dy, dz) loop order skipping zero-weight corners.
-                if (occ_mask == 0u)
-                {
-                    voxel_ao = 1.0f;
-                }
-                else if (occ_mask == 0x07ffffffu)
-                {
-                    voxel_ao = 0.0f;
-                }
-                else
-                {
-                    float3 off = 0.5f - hit_gpos;
-                    float occ = 0.0f;
-                    float total_w = 0.0f;
-                    uint  mask_bit = 1u;
-
-                    [loop]
-                    for (int dx = -1; dx <= 1; ++dx)
+                    // Phase 2: Fast-path empty/full 3x3x3 neighborhoods; otherwise accumulate occ and
+                    // total_w in exact console (dx, dy, dz) loop order skipping zero-weight corners.
+                    if (occ_mask == 0u)
                     {
-                        float fx  = float(cpos.x + dx) + off.x;
-                        float fx2 = fx * fx;
+                        voxel_ao = 1.0f;
+                    }
+                    else if (occ_mask == 0x07ffffffu)
+                    {
+                        voxel_ao = 0.0f;
+                    }
+                    else
+                    {
+                        float3 off = 0.5f - hit_gpos;
+                        float occ = 0.0f;
+                        float total_w = 0.0f;
+                        uint  mask_bit = 1u;
 
                         [loop]
-                        for (int dy = -1; dy <= 1; ++dy)
+                        for (int dx = -1; dx <= 1; ++dx)
                         {
-                            float fy   = float(cpos.y + dy) + off.y;
-                            float fxy2 = mad(fy, fy, fx2);
+                            float fx  = float(cpos.x + dx) + off.x;
+                            float fx2 = fx * fx;
 
                             [loop]
-                            for (int dz = -1; dz <= 1; ++dz)
+                            for (int dy = -1; dy <= 1; ++dy)
                             {
-                                float fz = float(cpos.z + dz) + off.z;
-                                float d2 = mad(fz, fz, fxy2);
-                                if (d2 < 2.25f || gamma <= 0.0f)
+                                float fy   = float(cpos.y + dy) + off.y;
+                                float fxy2 = mad(fy, fy, fx2);
+
+                                [loop]
+                                for (int dz = -1; dz <= 1; ++dz)
                                 {
-                                    float t = saturate(asfloat(0xbf2aaaabu) * (sqrt(d2) + asfloat(0xbfc00000u)));
-                                    float w = exp2(mul_legacy(gamma, log2(t)));
-                                    if ((occ_mask & mask_bit) != 0u)
-                                        occ += w;
-                                    total_w += w;
+                                    float fz = float(cpos.z + dz) + off.z;
+                                    float d2 = mad(fz, fz, fxy2);
+                                    if (d2 < 2.25f || gamma <= 0.0f)
+                                    {
+                                        float t = saturate(asfloat(0xbf2aaaabu) * (sqrt(d2) + asfloat(0xbfc00000u)));
+                                        float w = exp2(mul_legacy(gamma, log2(t)));
+                                        if ((occ_mask & mask_bit) != 0u)
+                                            occ += w;
+                                        total_w += w;
+                                    }
+                                    mask_bit <<= 1u;
                                 }
-                                mask_bit <<= 1u;
                             }
                         }
-                    }
 
-                    voxel_ao = mad(-occ, rcp(total_w), 1.0f);
+                        voxel_ao = mad(-occ, rcp(total_w), 1.0f);
+                    }
                 }
             }
+
+            float ao_prod = mul_legacy(voxel_ao, input.col3);
+            if (dist_fade)
+                ao_prod = mul_legacy(df_t, ao_prod);
+            float inv_ao = 1.0f - ao_prod;
+            float ao_fac = (inv_flag != 0u) ? mul_legacy(ao_str, inv_ao) : mad(-ao_str, inv_ao, 1.0f);
+            ao_thresh = mul_legacy(alpha_sat, ao_fac);
         }
     }
 
-    // Normal & ORM sampling (SamplerDescriptorHeap[75] = 0x4b0/16, [67] = 0x430/16)
-    Texture2D<float4> tex_orm    = ResourceDescriptorHeap[min(tex_words.y & 0x07ffffffu, TITLE_LIMIT)];
-    Texture2D<float4> tex_normal = ResourceDescriptorHeap[min(tex_words.z & 0x07ffffffu, TITLE_LIMIT)];
+    if (ign > ao_thresh)
+        discard;
+
+    // Surviving quads only: Normal & ORM sampling (SamplerDescriptorHeap[75] = 0x4b0/16, [67] = 0x430/16).
+    // SM 6.6 demote-to-helper preserves exact 2x2 quad derivatives & QuadReadLaneAt values.
+    uint2 tex_yn_words = raw_load2(b_aac0, v_aac0.shift, idxOff + 4u);
+    Texture2D<float4> tex_orm    = ResourceDescriptorHeap[min(tex_yn_words.x & 0x07ffffffu, TITLE_LIMIT)];
+    Texture2D<float4> tex_normal = ResourceDescriptorHeap[min(tex_yn_words.y & 0x07ffffffu, TITLE_LIMIT)];
     SamplerState smp75 = SamplerDescriptorHeap[75];
     SamplerState smp67 = SamplerDescriptorHeap[67];
 
@@ -445,7 +517,6 @@ PSOutput main(PSInput input)
     float4 orm     = tex_orm.Sample(smp67, uv); // uses .x, .y, .w (dmask:0xb)
 
     float2 c_20 = asfloat(b_c0.Load2(min(v_c0.shift + 32u, MAX_BYTE)));  // s16=+0x20, s17=+0x24
-    float3 c_84 = asfloat(b_c0.Load3(min(v_c0.shift + 132u, MAX_BYTE))); // s0=+0x84, s1=+0x88, s2=+0x8c
 
     float nx = mad(norm_rg.x, 2.0f, -1.0f);
     float ny = mad(norm_rg.y, 2.0f, -1.0f);
@@ -474,8 +545,6 @@ PSOutput main(PSInput input)
     float sum_x = mad(dnz_x, dnz_x, mad(dnx_x, dnx_x, dny_x * dny_x));
     float var_n = sum_y + sum_x;
 
-    RawView v_a6e0 = open_raw(tableA, 1760u);
-    ByteAddressBuffer b_a6e0 = ResourceDescriptorHeap[v_a6e0.slot];
     float spec_aa_scale = asfloat(raw_load1(b_a6e0, v_a6e0.shift, 1568u)) + 1.0f;
     float spec_aa = sqrt(min(asfloat(0x3e3851ecu), (0.15915494f * var_n) * spec_aa_scale));
 
@@ -500,48 +569,11 @@ PSOutput main(PSInput input)
     float  inv_w = rcp(input.tc6.w);
     float  mv_x  = mad(mv_j.x, 0.5f, mad(input.tc6.x, inv_w, -input.pos.x));
     float  mv_y  = mad(mv_j.y, 0.5f, mad(input.tc6.y, inv_w, -input.pos.y));
-
-    // Distance fade & Voxel AO IGN dither Kill #2
-    int   seed_i  = int(10.0f * uv.y);
-    float ao_prod = mul_legacy(voxel_ao, input.col3);
-    float alpha_r = c_84.z * albedo.w;
-
-    if ((vol_list_flags & 2u) == 0u)
+    if (dist_fade)
     {
-        uint c_98 = b_c0.Load(min(v_c0.shift + 152u, MAX_BYTE));
-        if (c_98 != 0u)
-        {
-            float2 df    = asfloat(raw_load2(b_a6e0, v_a6e0.shift, 1512u));
-            float  df_t  = saturate(mul_legacy(df.y, input.pos.w - df.x));
-            float  df_t2 = df_t * df_t;
-            ao_prod      = mul_legacy(df_t, ao_prod);
-            float  df_t3 = df_t2 * df_t;
-            seed_i       = int(mul_legacy(df_t3, float(seed_i)));
-            mv_x         = mul_legacy(df_t3, mv_x);
-            mv_y         = mul_legacy(df_t3, mv_y);
-        }
+        mv_x = mul_legacy(df_t3, mv_x);
+        mv_y = mul_legacy(df_t3, mv_y);
     }
-
-    uint  frame_idx = raw_load1(b_a6e0, v_a6e0.shift, 1520u);
-    uint  ign_idx   = (frame_idx + (((uint)seed_i << 4u) | 9u)) & 63u;
-    float f_seed    = float(ign_idx);
-    float ign_x     = mad(asfloat(0x40b2d2d8u), f_seed, input.pos.x);
-    float ign_y     = mad(asfloat(0x40b2d2d8u), f_seed, input.pos.y);
-    float ign       = frac(asfloat(0x4253ee82u) * frac(mad(asfloat(0x3d897143u), ign_x, asfloat(0x3bbf4590u) * ign_y)));
-
-    RawView v_a640 = open_raw(tableA, 1600u);
-    ByteAddressBuffer b_a640 = ResourceDescriptorHeap[v_a640.slot];
-    float ao_str = asfloat(raw_load1(b_a640, v_a640.shift, 608u)); // +0x260
-    float a_mul  = asfloat(raw_load1(b_a640, v_a640.shift, 620u)); // +0x26c
-
-    RawView v_b20 = open_raw(tableB, 32u);
-    ByteAddressBuffer b_b20 = ResourceDescriptorHeap[v_b20.slot];
-    uint inv_flag = raw_load1(b_b20, v_b20.shift, 32u);
-
-    float inv_ao = 1.0f - ao_prod;
-    float ao_fac = (inv_flag != 0u) ? mul_legacy(ao_str, inv_ao) : mad(-ao_str, inv_ao, 1.0f);
-    if (ign > mul_legacy(saturate(mul_legacy(alpha_r, a_mul)), ao_fac))
-        discard;
 
     // Albedo luminance-scaled tinting (computed only for surviving pixels)
     float luma   = mad(asfloat(0x3d93a92au), albedo.b, mad(asfloat(0x3e59999au), albedo.r, asfloat(0x3f372474u) * albedo.g));
