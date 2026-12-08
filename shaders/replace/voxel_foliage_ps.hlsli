@@ -49,8 +49,16 @@ RawView open_raw(uint table_base, uint table_byte_off)
     uint word = t_tables.Load(((table_base + table_byte_off) >> 5u) << 2u);
     bool in_heap = (word >> 31u) != 0u;
     RawView v;
-    v.slot  = in_heap ? HEAP_VIEW_SLOT : min(word, NULL_SLOT);
-    v.shift = in_heap ? (word << 4u) : t_shifts.Load(min(word, MAX_BIAS_IDX) << 2u);
+    if (in_heap)
+    {
+        v.slot  = HEAP_VIEW_SLOT;
+        v.shift = word << 4u;
+    }
+    else
+    {
+        v.slot  = min(word, NULL_SLOT);
+        v.shift = t_shifts.Load(min(v.slot, MAX_BIAS_IDX) << 2u);
+    }
     return v;
 }
 
@@ -192,9 +200,10 @@ PSOutput main(PSInput input)
     ByteAddressBuffer b_a120 = ResourceDescriptorHeap[v_a120.slot];
     uint voxel_ao_cfg = raw_load1(b_a120, v_a120.shift, 40u);
 
-    // 3D Voxel-Bitfield AO evaluation
+    // 3D Voxel-Bitfield AO evaluation (skip when albedo.w == 0 or col3 == 0 since voxel_ao cannot
+    // affect Kill #2 in either case: mul_legacy(0, x) == 0).
     float voxel_ao = 1.0f;
-    if (((voxel_ao_cfg & 1u) != 0u) && ((vol_list_flags & 16u) == 0u))
+    if (((voxel_ao_cfg & 1u) != 0u) && ((vol_list_flags & 16u) == 0u) && (albedo.w != 0.0f) && (input.col3 != 0.0f))
     {
         RawView v_beye = open_cbv(tableB, OFF_B_EYE_ORIGIN);
         ByteAddressBuffer b_beye = ResourceDescriptorHeap[v_beye.slot];
@@ -318,43 +327,40 @@ PSOutput main(PSInput input)
                             uint word_c   = raw_load1(b_aac0, v_aac0.shift, word_off);
 
                             // ix = 1 (dx = 0)
-                            if ((word_c & (1u << lane_bit)) != 0u)
-                                occ_mask |= (1u << (9u + yz_bit));
+                            occ_mask |= ((word_c >> lane_bit) & 1u) << (9u + yz_bit);
 
                             // ix = 0 (dx = -1)
                             if (cpos.x > 0)
                             {
-                                bool hit_prev;
+                                uint b_prev;
                                 if (lane_bit != 0u)
                                 {
-                                    hit_prev = (word_c & (1u << (lane_bit - 1u))) != 0u;
+                                    b_prev = (word_c >> (lane_bit - 1u)) & 1u;
                                 }
                                 else
                                 {
                                     uint prev_bit = bit_c - 1u;
                                     uint prev_off = ((prev_bit >> 3u) & 0x1ffffffcu) + hit_bit_base;
-                                    hit_prev = (raw_load1(b_aac0, v_aac0.shift, prev_off) & 0x80000000u) != 0u;
+                                    b_prev = raw_load1(b_aac0, v_aac0.shift, prev_off) >> 31u;
                                 }
-                                if (hit_prev)
-                                    occ_mask |= (1u << yz_bit);
+                                occ_mask |= b_prev << yz_bit;
                             }
 
                             // ix = 2 (dx = +1)
                             if ((uint)(cpos.x + 1) < dimX)
                             {
-                                bool hit_next;
+                                uint b_next;
                                 if (lane_bit != 31u)
                                 {
-                                    hit_next = (word_c & (1u << (lane_bit + 1u))) != 0u;
+                                    b_next = (word_c >> (lane_bit + 1u)) & 1u;
                                 }
                                 else
                                 {
                                     uint next_bit = bit_c + 1u;
                                     uint next_off = ((next_bit >> 3u) & 0x1ffffffcu) + hit_bit_base;
-                                    hit_next = (raw_load1(b_aac0, v_aac0.shift, next_off) & 1u) != 0u;
+                                    b_next = raw_load1(b_aac0, v_aac0.shift, next_off) & 1u;
                                 }
-                                if (hit_next)
-                                    occ_mask |= (1u << (18u + yz_bit));
+                                occ_mask |= b_next << (18u + yz_bit);
                             }
                         }
                         else if (cpos.x == (int)dimX && dimX > 0u)
@@ -362,54 +368,69 @@ PSOutput main(PSInput input)
                             // Upper X-face boundary (gpos.x == dimX, sdf == 0): only ix = 0 (vx = dimX - 1) is valid.
                             uint prev_bit = row_bit_base + (dimX - 1u);
                             uint prev_off = ((prev_bit >> 3u) & 0x1ffffffcu) + hit_bit_base;
-                            if ((raw_load1(b_aac0, v_aac0.shift, prev_off) & (1u << (prev_bit & 31u))) != 0u)
-                                occ_mask |= (1u << yz_bit);
+                            uint b_prev   = (raw_load1(b_aac0, v_aac0.shift, prev_off) >> (prev_bit & 31u)) & 1u;
+                            occ_mask |= b_prev << yz_bit;
                         }
                         else if (cpos.x == -1 && dimX > 0u)
                         {
                             // Degenerate lower X-face boundary (sdf == 0 with cpos.x == -1): only ix = 2 (vx = 0) is valid.
                             uint next_bit = row_bit_base;
                             uint next_off = ((next_bit >> 3u) & 0x1ffffffcu) + hit_bit_base;
-                            if ((raw_load1(b_aac0, v_aac0.shift, next_off) & (1u << (next_bit & 31u))) != 0u)
-                                occ_mask |= (1u << (18u + yz_bit));
+                            uint b_next   = (raw_load1(b_aac0, v_aac0.shift, next_off) >> (next_bit & 31u)) & 1u;
+                            occ_mask |= b_next << (18u + yz_bit);
                         }
                     }
                 }
 
-                // Phase 2: Accumulate occ and total_w in exact console (dx, dy, dz) loop order (0-ULP).
-                float3 off = 0.5f - hit_gpos;
-                float occ = 0.0f;
-                float total_w = 0.0f;
-                uint  mask_bit = 1u;
-
-                [loop]
-                for (int dx = -1; dx <= 1; ++dx)
+                // Phase 2: Fast-path empty/full 3x3x3 neighborhoods; otherwise accumulate occ and
+                // total_w in exact console (dx, dy, dz) loop order skipping zero-weight corners.
+                if (occ_mask == 0u)
                 {
-                    float fx  = float(cpos.x + dx) + off.x;
-                    float fx2 = fx * fx;
+                    voxel_ao = 1.0f;
+                }
+                else if (occ_mask == 0x07ffffffu)
+                {
+                    voxel_ao = 0.0f;
+                }
+                else
+                {
+                    float3 off = 0.5f - hit_gpos;
+                    float occ = 0.0f;
+                    float total_w = 0.0f;
+                    uint  mask_bit = 1u;
 
                     [loop]
-                    for (int dy = -1; dy <= 1; ++dy)
+                    for (int dx = -1; dx <= 1; ++dx)
                     {
-                        float fy   = float(cpos.y + dy) + off.y;
-                        float fxy2 = mad(fy, fy, fx2);
+                        float fx  = float(cpos.x + dx) + off.x;
+                        float fx2 = fx * fx;
 
                         [loop]
-                        for (int dz = -1; dz <= 1; ++dz)
+                        for (int dy = -1; dy <= 1; ++dy)
                         {
-                            float fz = float(cpos.z + dz) + off.z;
-                            float d2 = mad(fz, fz, fxy2);
-                            float t  = saturate(asfloat(0xbf2aaaabu) * (sqrt(d2) + asfloat(0xbfc00000u)));
-                            float w  = exp2(mul_legacy(gamma, log2(t)));
-                            if ((occ_mask & mask_bit) != 0u)
-                                occ += w;
-                            total_w += w;
-                            mask_bit <<= 1u;
+                            float fy   = float(cpos.y + dy) + off.y;
+                            float fxy2 = mad(fy, fy, fx2);
+
+                            [loop]
+                            for (int dz = -1; dz <= 1; ++dz)
+                            {
+                                float fz = float(cpos.z + dz) + off.z;
+                                float d2 = mad(fz, fz, fxy2);
+                                if (d2 < 2.25f || gamma <= 0.0f)
+                                {
+                                    float t = saturate(asfloat(0xbf2aaaabu) * (sqrt(d2) + asfloat(0xbfc00000u)));
+                                    float w = exp2(mul_legacy(gamma, log2(t)));
+                                    if ((occ_mask & mask_bit) != 0u)
+                                        occ += w;
+                                    total_w += w;
+                                }
+                                mask_bit <<= 1u;
+                            }
                         }
                     }
-                }
 
-                voxel_ao = mad(-occ, rcp(total_w), 1.0f);
+                    voxel_ao = mad(-occ, rcp(total_w), 1.0f);
+                }
             }
         }
     }
