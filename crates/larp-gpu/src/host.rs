@@ -1189,6 +1189,7 @@ fn sweep() {
     }
     crate::pipeline::save_lists_soon();
     crate::shadow::let_go_idle();
+    crate::allocators::trim_idle(now);
     static LAST_ENDED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     static LAST_ENDED_SWEEP_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let stale_before = crate::poolheap::take_stale_before();
@@ -2416,8 +2417,14 @@ fn vkd3d_reports_faults() -> Option<String> {
 /// behaves as before: nothing executes).
 static HOST: OnceLock<Option<Host>> = OnceLock::new();
 
-fn initialized<T>(cell: &OnceLock<Option<T>>) -> Option<&T> {
+pub(crate) fn initialized<T>(cell: &OnceLock<Option<T>>) -> Option<&T> {
     cell.get().and_then(Option::as_ref)
+}
+
+/// The global host `OnceLock`, for callers that inspect host state without
+/// lazily creating the D3D12 device.
+pub(crate) fn host_cell() -> &'static OnceLock<Option<Host>> {
+    &HOST
 }
 
 /// The host, if another caller has already created it. Telemetry must not

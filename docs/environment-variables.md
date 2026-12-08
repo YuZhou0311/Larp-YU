@@ -90,6 +90,11 @@ The bundled `series-s.cmd` / `series-x.cmd` launchers clear inherited `LARP_*` v
 | `LARP_PERF_OVERLAY` | `mini` or `small` (small panel); `1`, `medium` or any other value (medium panel); `0`, `off` or blank (no panel) | off | Shows the performance panel (frame rate/time and the layer's counters) from the start; `F9` toggles it in game. Case and surrounding spaces are ignored. Set, it fixes the `F10` menu's start panel row. |
 | `LARP_STRETCH` | `0`, `1` | `0` (off) | `1` stretches the picture to the window instead of keeping its aspect with black letter/pillar-box bars on non-16:9 windows. |
 
+### Audio
+| Variable | Values | Default | Description |
+|---|---|---|---|
+| `LARP_DSP_REVERB` | `0`, `1` | `1` | Set `0` to bypass the CPU convolution reverb. Convolution streams pass their dry input through with the DSP command's gain ramp; useful for comparing audio stutter, but changes the sound. |
+
 ### Mods, AMD Workarounds, Performance & Diagnostics
 | Variable | Values | Default | Description |
 |---|---|---|---|
@@ -132,6 +137,7 @@ The bundled `series-s.cmd` / `series-x.cmd` launchers clear inherited `LARP_*` v
 | `LARP_SHADER_REPLACE` | `<folder>`, `0` | `bin\shader-replace` | Folder of replacement shaders; `0` runs every shader as translated (no folder needed). For bisecting `0x887A0005`. |
 | `LARP_NVIDIA_SHADOW_REPLACE` | `auto`, `1`/`o3`, `od`, `0` | `auto` | Controls `191ecaed66eea3b1` (`CS_ShadowRenderTiledCascades`) on Windows NVIDIA. `auto` uses `-O3` on Ada/Ampere/Turing (`#1201`) and selects the `nvidia-od` `-Od` sidecar on Blackwell `616.00..620.99` to avoid `ptxas` OOM (`#249`/`#1215`); `1`/`o3` forces `-O3`, `od` forces `-Od`, `0` skips the replacement. |
 | `LARP_VOXEL_FOLIAGE_REPLACE` | `auto`, `1`/`on`, `0`/`off`/`skip` | `auto` | Controls the `64ea0f3428db6a24` and `6539386abadf88c7` voxel-foliage pixel shader replacements. `auto` enables them only on discrete NVIDIA GPUs and falls back to the translated shaders on non-NVIDIA adapters; `1`/`on` forces them on (for AMD/Intel validation); `0`/`off`/`skip` disables them and uses the translation. |
+| `LARP_B8F3F797_REPLACE` | `auto`, `1`/`on`/`force`, `0`/`off`/`skip` | `auto` | Temporary runtime gate for the `b8f3f7979d6bbc50` compute replacement. `auto` applies it only on discrete NVIDIA Wave32 hosts (`is_discrete_nvidia && host_uses_wave32`) and falls back to the translator on AMD Wave64 / Intel / other wave-size GPUs; `1`/`on`/`force` opts in on any host, `0`/`off`/`skip` disables the replacement. |
 | `LARP_OWNERLESS_VIEWS` | `<n>`, `0` | `1048576` | How many view-table entries with no resource to free them are kept. A placed view that no longer fits a shape record becomes one, and nothing else frees it: about 15,000 a second once the shapes are full, 16.7 GB after 70 minutes, and the frame time doubles. `0` keeps them all, as before. The oldest past the cap are dropped. A slot still naming a dropped entry reads as no view until the title writes that slot again. |
 | `LARP_KEPT_MIPS_MB` | `<MiB>` | one twenty-fourth of the card's target, bounded between 128 and 512 MiB | Overrides the ceiling for unused mip textures. `0` disables the cache. The card's budget can still cause earlier eviction. A smaller cache may reread textures when an area is revisited. |
 | `LARP_FAST_HEAP_TABLES` | `0`/`off` to disable (takes effect on restart) | on | Fast-path `(list.id(), heaps)` cache check in `draw::State::heap_buffers` and `view_shifts`. |

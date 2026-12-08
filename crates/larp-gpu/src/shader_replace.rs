@@ -5,7 +5,9 @@
 //! set, else the first that exists of `shader-replace` in the executable's
 //! folder (a distribution's layout), then the build tree's
 //! `target\shader-replace`, where the build compiles the replacements
-//! ([`candidates`] lists them).
+//! ([`candidates`] lists them). The folder taken is logged, with any other set
+//! that exists beside it, so a package's older shaders shadowing a local build
+//! are visible instead of inferred (#2918).
 //! `larp run` and `translate` stop at their start, with the folders
 //! they looked for, when none is found or it cannot be read ([`open`]):
 //! the programs the layer runs are those with their replacements.
@@ -286,13 +288,25 @@ fn folder() -> Result<PathBuf, String> {
         .map_err(|e| format!("no replacement shaders: the executable's folder is not known ({e})"))?;
     let at = exe.parent().unwrap_or(Path::new("."));
     let looked = candidates(at);
-    first_folder(&looked).ok_or_else(|| {
+    let taken = first_folder(&looked).ok_or_else(|| {
         let looked: Vec<String> = looked.iter().map(|d| d.display().to_string()).collect();
         format!(
             "no replacement shaders: none of these folders exists: {} (LARP_SHADER_REPLACE=<folder> names another)",
             looked.join(", ")
         )
-    })
+    })?;
+    // #2918: a set that lost, or that the search path never reached, was invisible.
+    tracing::info!(folder = %taken.display(), "shader replacements: the folder taken");
+    let cwd = std::env::current_dir().ok();
+    let others = other_sets(&taken, &looked, cwd.as_deref());
+    if !others.is_empty() {
+        let others: Vec<String> = others.iter().map(|d| d.display().to_string()).collect();
+        tracing::info!(
+            folders = %others.join(", "),
+            "shader replacements: these other sets exist and are not the one taken"
+        );
+    }
+    Ok(taken)
 }
 
 /// Where the replacements' folder is looked for, in order, from the
@@ -316,6 +330,31 @@ fn candidates(at: &Path) -> Vec<PathBuf> {
 /// The first of `looked` that is a folder.
 fn first_folder(looked: &[PathBuf]) -> Option<PathBuf> {
     looked.iter().find(|d| d.is_dir()).cloned()
+}
+
+/// The sets that exist and are not `taken`: the candidates after it, and the
+/// checkout's own build output when the working directory `cwd` is a
+/// repository root -- a set a package's layout never searches, which is the
+/// one #2918's report was shadowed by. Named in the log only: the folder
+/// taken stays [`first_folder`]'s, so a distribution's install is never
+/// overridden by whichever checkout the shell happens to be in.
+fn other_sets(taken: &Path, looked: &[PathBuf], cwd: Option<&Path>) -> Vec<PathBuf> {
+    let mut others: Vec<PathBuf> =
+        looked.iter().filter(|dir| dir.as_path() != taken && dir.is_dir()).cloned().collect();
+    let built = cwd
+        .and_then(checkout_build_output)
+        .filter(|built| built != taken && !others.contains(built));
+    if let Some(built) = built {
+        others.push(built);
+    }
+    others
+}
+
+/// A checkout's own `target\shader-replace`, when `cwd` is the repository root
+/// (`Cargo.toml` beside it). `build.rs` writes that folder.
+fn checkout_build_output(cwd: &Path) -> Option<PathBuf> {
+    let built = cwd.join("target").join("shader-replace");
+    (cwd.join("Cargo.toml").is_file() && built.is_dir()).then_some(built)
 }
 
 fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
@@ -905,17 +944,61 @@ fn voxel_foliage_policy(
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum B8f3f797ReplacePolicy {
+    Use,
+    SkipUnverifiedHost,
+    SkipByOverride,
+}
+
+/// Selects whether the `b8f3f7979d6bbc50` compute replacement is applied.
+fn b8f3f797_replace_policy(
+    hash: &str,
+    stage: &str,
+    env_override: Option<&str>,
+    is_discrete_nvidia: bool,
+    host_uses_wave32: bool,
+) -> B8f3f797ReplacePolicy {
+    if stage != "compute" || hash != "b8f3f7979d6bbc50" {
+        return B8f3f797ReplacePolicy::Use;
+    }
+    match env_override.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("1" | "on" | "force" | "true") => return B8f3f797ReplacePolicy::Use,
+        Some("0" | "off" | "skip" | "false") => return B8f3f797ReplacePolicy::SkipByOverride,
+        _ => {}
+    }
+    if is_discrete_nvidia && host_uses_wave32 {
+        B8f3f797ReplacePolicy::Use
+    } else {
+        B8f3f797ReplacePolicy::SkipUnverifiedHost
+    }
+}
+
+/// Reads NVIDIA driver/Blackwell metadata only if the host D3D12 device is
+/// already initialized. Offline `larp translate` runs without a host device and
+/// must not lazily initialize D3D12 here, because host creation mutates the
+/// process-wide `HOST_MAX_WAVE` mid-run (#3238).
+fn initialized_nvidia_shadow_info<T>(
+    cell: &std::sync::OnceLock<Option<T>>,
+    inspect: impl FnOnce(&T) -> (Option<u32>, bool),
+) -> (Option<u32>, bool) {
+    match crate::host::initialized(cell) {
+        Some(host) => inspect(host),
+        None => (None, false),
+    }
+}
+
 /// Selects the replacement file for `(hash, stage)` applying heap, NVIDIA
-/// Blackwell `-Od`, and voxel-foliage policies (without logging).
+/// Blackwell `-Od`, voxel-foliage, and `b8f3f797` policies (without logging).
 fn select_file(hash: &str, stage: &str) -> Option<&'static File> {
     let base = entry(hash, stage)?;
     let o3_variant = pick_heap_variant(base);
     let od_variant = base.od.as_deref().and_then(pick_heap_variant);
     if stage == "compute" && hash == "191ecaed66eea3b1" {
         let env = std::env::var("LARP_NVIDIA_SHADOW_REPLACE").ok();
-        let host_info = crate::host::host();
-        let ver = host_info.and_then(|h| h.nvidia_driver_version());
-        let blackwell = host_info.is_some_and(|h| h.is_nvidia_blackwell());
+        let (ver, blackwell) = initialized_nvidia_shadow_info(crate::host::host_cell(), |h| {
+            (h.nvidia_driver_version(), h.is_nvidia_blackwell())
+        });
         match nvidia_shadow_policy(hash, stage, env.as_deref(), ver, blackwell, od_variant.is_some()) {
             NvidiaShadowPolicy::SkipByOverride | NvidiaShadowPolicy::SkipMissingOd => None,
             NvidiaShadowPolicy::UseOd => od_variant,
@@ -923,10 +1006,18 @@ fn select_file(hash: &str, stage: &str) -> Option<&'static File> {
         }
     } else if stage == "pixel" && VOXEL_FOLIAGE_PIXEL_HASHES.contains(&hash) {
         let voxel_env = std::env::var("LARP_VOXEL_FOLIAGE_REPLACE").ok();
-        let is_nvidia = crate::host::host().is_some_and(|h| h.is_discrete_nvidia());
+        let is_nvidia = crate::host::initialized(crate::host::host_cell()).is_some_and(|h| h.is_discrete_nvidia());
         match voxel_foliage_policy(hash, stage, voxel_env.as_deref(), is_nvidia) {
             VoxelFoliagePolicy::Use => o3_variant,
             VoxelFoliagePolicy::SkipByOverride | VoxelFoliagePolicy::SkipNonNvidia => None,
+        }
+    } else if stage == "compute" && hash == "b8f3f7979d6bbc50" {
+        let env_b8 = std::env::var("LARP_B8F3F797_REPLACE").ok();
+        let discrete_nv = crate::host::initialized(crate::host::host_cell()).is_some_and(|h| h.is_discrete_nvidia());
+        let wave32 = larp_shader::emit::host_uses_wave32();
+        match b8f3f797_replace_policy(hash, stage, env_b8.as_deref(), discrete_nv, wave32) {
+            B8f3f797ReplacePolicy::Use => o3_variant,
+            B8f3f797ReplacePolicy::SkipByOverride | B8f3f797ReplacePolicy::SkipUnverifiedHost => None,
         }
     } else {
         o3_variant
@@ -947,9 +1038,9 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
     let od_variant = base.od.as_deref().and_then(pick_heap_variant);
     let env = std::env::var("LARP_NVIDIA_SHADOW_REPLACE").ok();
     let file = if stage == "compute" && hash == "191ecaed66eea3b1" {
-        let host_info = crate::host::host();
-        let ver = host_info.and_then(|h| h.nvidia_driver_version());
-        let blackwell = host_info.is_some_and(|h| h.is_nvidia_blackwell());
+        let (ver, blackwell) = initialized_nvidia_shadow_info(crate::host::host_cell(), |h| {
+            (h.nvidia_driver_version(), h.is_nvidia_blackwell())
+        });
         match nvidia_shadow_policy(hash, stage, env.as_deref(), ver, blackwell, od_variant.is_some()) {
             NvidiaShadowPolicy::SkipByOverride => {
                 tracing::warn!(hash, "shader replacement skipped by LARP_NVIDIA_SHADOW_REPLACE override");
@@ -993,7 +1084,7 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
         }
     } else if stage == "pixel" && VOXEL_FOLIAGE_PIXEL_HASHES.contains(&hash) {
         let voxel_env = std::env::var("LARP_VOXEL_FOLIAGE_REPLACE").ok();
-        let is_nvidia = crate::host::host().is_some_and(|h| h.is_discrete_nvidia());
+        let is_nvidia = crate::host::initialized(crate::host::host_cell()).is_some_and(|h| h.is_discrete_nvidia());
         match voxel_foliage_policy(hash, stage, voxel_env.as_deref(), is_nvidia) {
             VoxelFoliagePolicy::Use => o3_variant?,
             VoxelFoliagePolicy::SkipByOverride => {
@@ -1009,6 +1100,26 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
                     hash,
                     stage,
                     "shader replacement skipped on non-NVIDIA adapter (set LARP_VOXEL_FOLIAGE_REPLACE=1 to force)"
+                );
+                return None;
+            }
+        }
+    } else if stage == "compute" && hash == "b8f3f7979d6bbc50" {
+        let env_b8 = std::env::var("LARP_B8F3F797_REPLACE").ok();
+        let discrete_nv = crate::host::initialized(crate::host::host_cell()).is_some_and(|h| h.is_discrete_nvidia());
+        let wave32 = larp_shader::emit::host_uses_wave32();
+        match b8f3f797_replace_policy(hash, stage, env_b8.as_deref(), discrete_nv, wave32) {
+            B8f3f797ReplacePolicy::Use => o3_variant?,
+            B8f3f797ReplacePolicy::SkipByOverride => {
+                tracing::info!(hash, "shader replacement skipped (LARP_B8F3F797_REPLACE=0)");
+                return None;
+            }
+            B8f3f797ReplacePolicy::SkipUnverifiedHost => {
+                tracing::info!(
+                    hash,
+                    discrete_nv,
+                    wave32,
+                    "shader replacement skipped on unverified host wave/vendor (set LARP_B8F3F797_REPLACE=1 to opt in for validation)"
                 );
                 return None;
             }
@@ -1293,6 +1404,51 @@ mod tests {
     }
 
     #[test]
+    fn the_sets_that_lose_or_are_never_searched_are_named_and_the_taken_one_is_not() {
+        let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("larp-shader-replace-others-{}-{unique}", std::process::id()));
+        let repo = root.join("repo");
+        let package_bin = root.join("Larp").join("bin");
+        let packaged = package_bin.join("shader-replace");
+        let sibling = root.join("Larp").join("shader-replace");
+        let built = repo.join("target").join("shader-replace");
+        std::fs::create_dir_all(&packaged).unwrap();
+        std::fs::create_dir_all(&sibling).unwrap();
+        std::fs::create_dir_all(&built).unwrap();
+        std::fs::write(repo.join("Cargo.toml"), "[workspace]\n").unwrap();
+        let looked = vec![packaged.clone(), sibling.clone()];
+        // Started from the checkout: its build output is named although the
+        // search path never reached it, and the candidates after `taken` too.
+        let from_checkout = super::other_sets(&packaged, &looked, Some(&repo));
+        // Started from a package: nothing of the checkout is named.
+        let from_package = super::other_sets(&packaged, &looked, Some(&package_bin));
+        // A build output that is already a candidate is not named twice.
+        let candidate_copy = super::other_sets(&packaged, &looked, Some(&repo));
+        let deduplicated = super::other_sets(&built, &[packaged.clone(), built.clone()], Some(&repo));
+        // Every set is the taken one: nothing to say.
+        let alone = super::other_sets(&packaged, std::slice::from_ref(&packaged), None);
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(from_checkout, vec![sibling.clone(), built.clone()]);
+        assert_eq!(from_package, vec![sibling.clone()]);
+        assert_eq!(candidate_copy, from_checkout);
+        assert_eq!(deduplicated, vec![packaged]);
+        assert!(alone.is_empty());
+    }
+
+    #[test]
+    fn no_set_that_exists_is_reported_as_none() {
+        let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("larp-shader-replace-none-{}-{unique}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let looked = vec![root.join("bin").join("shader-replace"), root.join("target").join("shader-replace")];
+        let taken = super::first_folder(&looked);
+        let others = super::other_sets(&root, &looked, Some(&root));
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(taken, None);
+        assert!(others.is_empty());
+    }
+
+    #[test]
     fn replacement_hash_uses_inline_u64_and_preserves_filename_format() {
         assert_eq!(
             std::mem::size_of::<super::ReplacementHash>(),
@@ -1413,6 +1569,58 @@ mod tests {
         // Unrelated pixel shaders are unaffected even when override is 0 and adapter is non-NVIDIA.
         assert_eq!(voxel_foliage_policy("07c93bfb77fecebb", "pixel", None, false), VoxelFoliagePolicy::Use);
         assert_eq!(voxel_foliage_policy("07c93bfb77fecebb", "pixel", Some("0"), true), VoxelFoliagePolicy::Use);
+    }
+
+    #[test]
+    fn b8f3f797_replace_policy_gates_to_verified_wave32_nvidia_by_default() {
+        use super::{B8f3f797ReplacePolicy, b8f3f797_replace_policy};
+        const H: &str = "b8f3f7979d6bbc50";
+        assert_eq!(b8f3f797_replace_policy(H, "compute", None, true, true), B8f3f797ReplacePolicy::Use);
+        assert_eq!(b8f3f797_replace_policy(H, "compute", None, false, false), B8f3f797ReplacePolicy::SkipUnverifiedHost);
+        assert_eq!(b8f3f797_replace_policy(H, "compute", None, false, true), B8f3f797ReplacePolicy::SkipUnverifiedHost);
+        assert_eq!(b8f3f797_replace_policy(H, "compute", None, true, false), B8f3f797ReplacePolicy::SkipUnverifiedHost);
+        for on in ["1", "on", "ON", "force", " true ", " 1 "] {
+            assert_eq!(b8f3f797_replace_policy(H, "compute", Some(on), false, false), B8f3f797ReplacePolicy::Use);
+            assert_eq!(b8f3f797_replace_policy(H, "compute", Some(on), false, true), B8f3f797ReplacePolicy::Use);
+        }
+        for off in ["0", "off", "OFF", "skip", " false ", " 0 "] {
+            assert_eq!(b8f3f797_replace_policy(H, "compute", Some(off), true, true), B8f3f797ReplacePolicy::SkipByOverride);
+        }
+        assert_eq!(b8f3f797_replace_policy("07c93bfb77fecebb", "compute", None, false, false), B8f3f797ReplacePolicy::Use);
+        assert_eq!(b8f3f797_replace_policy(H, "pixel", None, false, false), B8f3f797ReplacePolicy::Use);
+    }
+
+    #[test]
+    fn nvidia_shadow_info_skips_uninitialized_host_without_creating_device() {
+        use std::sync::OnceLock;
+        const H: &str = "191ecaed66eea3b1";
+
+        let uninitialized: OnceLock<Option<(Option<u32>, bool)>> = OnceLock::new();
+        let mut called = false;
+        let (ver, blackwell) = super::initialized_nvidia_shadow_info(&uninitialized, |&(v, b)| {
+            called = true;
+            (v, b)
+        });
+        assert!(!called);
+        assert!(uninitialized.get().is_none());
+        assert_eq!((ver, blackwell), (None, false));
+        assert_eq!(
+            nvidia_shadow_policy(H, "compute", None, ver, blackwell, true),
+            NvidiaShadowPolicy::UseO3
+        );
+        assert_eq!(
+            nvidia_shadow_policy(H, "compute", Some("od"), ver, blackwell, true),
+            NvidiaShadowPolicy::UseOd
+        );
+
+        let initialized: OnceLock<Option<(Option<u32>, bool)>> = OnceLock::new();
+        let _ = initialized.set(Some((Some(61714), true)));
+        let (ver, blackwell) = super::initialized_nvidia_shadow_info(&initialized, |&(v, b)| (v, b));
+        assert_eq!((ver, blackwell), (Some(61714), true));
+        assert_eq!(
+            nvidia_shadow_policy(H, "compute", None, ver, blackwell, true),
+            NvidiaShadowPolicy::UseOd
+        );
     }
 }
 

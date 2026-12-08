@@ -794,11 +794,16 @@ pub fn read_into(handle: u64, offset: u64, len: u64) -> *mut u8 {
 /// ([`read_into`]): the change is complete when they have all landed, at
 /// once if there is none.
 pub fn issued(handle: u64) {
-    // When a change has no pending storage reads (e.g. a mip-level drop that
-    // only copies kept levels on the GPU), pre-create its host texture here
-    // off the submit thread before `advance` queues `Op::Copy`, so
-    // `Host::mips_send` does not stall on D3D12MA / CreateHeap.
+    // When a validated change has no pending storage reads (e.g. a mip-level
+    // drop that only copies kept levels on the GPU), speculatively pre-create
+    // its host texture off the submit thread before `advance` queues `Op::Copy`,
+    // so `Host::mips_send` does not stall on D3D12MA / CreateHeap.
+    // `try_precreate` does not cache transient allocation failures, so the
+    // submit/drain path can still retry authoritatively if VRAM is tight.
     let precreate = with_mips(|m| {
+        if mip_record(m, handle).is_err() {
+            return None;
+        }
         let Ok(r) = record_in(&mut m.slots, handle) else { return None };
         let c = r.changes.iter().rev().find(|c| !c.issued)?;
         if c.open == 0 && !c.found {
@@ -808,7 +813,7 @@ pub fn issued(handle: u64) {
         }
     });
     if let Some(hosted) = precreate {
-        let _ = hosted.texture(crate::texevents::Maker::Thread);
+        hosted.try_precreate();
     }
     with_mips(|m| {
         if let Err(kind) = mip_record(m, handle).map(|_| ()) {
@@ -1096,12 +1101,13 @@ pub fn landed(into: Destination, ok: bool) {
             return;
         }
         Work::Change { id, shape, hosted, new, cpu, image, origin } => {
-            // Pre-create the host texture here on the IO completion thread
-            // (outside `MIPS` and `Host::submit`) so `Host::mips_send` never
-            // stalls the submit thread on D3D12MA / CreateHeap for streamed
-            // mip upgrades.
+            // Speculatively pre-create the host texture here on the IO
+            // completion thread (outside `MIPS` and `Host::submit`) so
+            // `Host::mips_send` never stalls the submit thread on D3D12MA /
+            // CreateHeap for streamed mip upgrades. Transient failures are
+            // not cached (`try_precreate`).
             if hosted.made().is_none() {
-                let _ = hosted.texture(crate::texevents::Maker::Thread);
+                hosted.try_precreate();
             }
             let image = shifted_image(image);
             let d = detile(&shape, &hosted, new, b.offset, bytes, cpu, image.as_ref(), DETILED_BYTES, kept_check());
@@ -1917,10 +1923,73 @@ pub(crate) fn kept_bytes() -> u64 {
     with_mips(|m| m.store.kept_bytes)
 }
 
-/// The store's look at the card's memory once a submission
-/// (`Host::mips_send`).
+/// The latest title frame checked by a submission, plus one. Zero means
+/// no submission has checked the store yet.
+static SUBMISSION_TRIMMED: AtomicU64 = AtomicU64::new(0);
+
+/// Check the store at the first submission of each title frame. New kept
+/// textures enforce the same limit in `Store::release`. The caller holds
+/// the host submission lock, so repeated submissions take the fast path.
 pub(crate) fn submission() {
-    with_mips(|m| m.store.trim());
+    if SUBMISSION_TRIMMED.load(Relaxed) <= crate::frame::current() {
+        trim_store_for_submission(&MIPS, &SUBMISSION_TRIMMED, crate::frame::current, Store::trim);
+    }
+}
+
+fn trim_store_for_submission(
+    mips: &Mutex<Option<Mips>>,
+    trimmed: &AtomicU64,
+    frame: impl FnOnce() -> u64,
+    trim: impl FnOnce(&mut Store),
+) {
+    let mut mips = mips.lock().unwrap_or_else(|e| e.into_inner());
+    // The frame may have advanced while we waited for the store.
+    let checked = frame() + 1;
+    if trimmed.load(Relaxed) < checked {
+        trim(&mut mips.get_or_insert_with(Mips::default).store);
+        trimmed.store(checked, Relaxed);
+    }
+}
+
+#[test]
+fn mip_submissions_in_the_same_title_frame_skip_rechecking_the_store() {
+    let mips = Mutex::new(None);
+    let trimmed = AtomicU64::new(0);
+    let mut checks = 0;
+    for frame in [0, 0, 0, 1, 1, 3, 2, 3] {
+        trim_store_for_submission(&mips, &trimmed, || frame, |_| checks += 1);
+    }
+    assert_eq!(checks, 3);
+}
+
+#[test]
+fn concurrent_mip_submissions_recheck_under_the_store_lock() {
+    let mips = Mutex::new(None);
+    let trimmed = AtomicU64::new(0);
+    let frame = AtomicU64::new(0);
+    let checks = AtomicU64::new(0);
+    let ready = std::sync::Barrier::new(3);
+    let wait = std::sync::Barrier::new(3);
+
+    std::thread::scope(|scope| {
+        for _ in 0..2 {
+            scope.spawn(|| {
+                // Both callers miss the fast path in frame zero.
+                assert!(trimmed.load(Relaxed) <= frame.load(Relaxed));
+                ready.wait();
+                wait.wait();
+                trim_store_for_submission(&mips, &trimmed, || frame.load(Relaxed), |_| {
+                    checks.fetch_add(1, Relaxed);
+                });
+            });
+        }
+        ready.wait();
+        frame.store(1, Relaxed);
+        wait.wait();
+    });
+
+    assert_eq!(checks.load(Relaxed), 1);
+    assert_eq!(trimmed.load(Relaxed), 2);
 }
 
 /// Diagnostics builds with `LARP_KEPT_CHECK=1` (read once): a change

@@ -883,7 +883,7 @@ impl State {
         self.root_uav_slots.clear();
         // The lists name the slots given back: built again at their next
         // bind (the tables stay described).
-        self.table_slots.iter_mut().flatten().for_each(|s| s.built.reuse());
+        release_table_slots(&mut self.table_slots, SLOT_HISTORY_KEEP_BYTES);
         for (_, mut b) in self.persistent.drain() {
             b.reuse();
             if self.built_pool.len() < BUILT_POOL_MOST {
@@ -1065,11 +1065,20 @@ struct SlotTable {
     /// Pointer-swapped with `built` (8 B swap instead of moving `Built`).
     #[allow(clippy::vec_box)]
     history: Vec<Box<Built>>,
+    /// Cached retained bytes of `history` after the last `release()`, so
+    /// untouched slots are summed without chasing `Box<Built>` pointers.
+    history_bytes: usize,
     next_evict: u8,
+    /// Set whenever this slot is bound or mutated; cleared by `release()` so
+    /// `State::tables_done` skips untouched root slots.
+    touched: bool,
 }
 
 /// Max capacity kept per vector inside a [`Built`] across list resets.
 const BUILT_KEEP_BYTES: usize = 4 << 10;
+/// Max aggregate bytes retained across all [`SlotTable::history`] entries of
+/// one [`State`] after list end or reset.
+const SLOT_HISTORY_KEEP_BYTES: usize = 256 << 10;
 /// Max recycled [`Built`] boxes kept per idle [`State`].
 const BUILT_POOL_MOST: usize = 8;
 
@@ -1113,19 +1122,49 @@ impl Built {
 }
 
 impl SlotTable {
+    fn release(&mut self) {
+        if !self.touched {
+            return;
+        }
+        self.touched = false;
+        self.built.reuse();
+        let mut bytes = 0usize;
+        for h in &mut self.history {
+            h.reuse();
+            bytes = bytes.saturating_add(std::mem::size_of::<Built>()).saturating_add(h.retained_bytes());
+        }
+        self.history_bytes = bytes;
+    }
+
+    fn evict_history_to_fit(&mut self, excess: &mut usize) {
+        while *excess > 0 {
+            let Some(popped) = self.history.pop() else {
+                break;
+            };
+            let b = std::mem::size_of::<Built>().saturating_add(popped.retained_bytes());
+            *excess = excess.saturating_sub(b);
+            self.history_bytes = self.history_bytes.saturating_sub(b);
+        }
+        if self.history.is_empty() {
+            self.history.shrink_to_fit();
+            self.next_evict = 0;
+        }
+    }
+
     fn forget(&mut self) {
         self.table = 0;
         self.described = Described::None;
-        self.built.reuse();
+        self.touched = true;
+        self.release();
         self.built.layout = 0;
         for h in &mut self.history {
-            h.reuse();
             h.layout = 0;
         }
         self.next_evict = 0;
     }
 
     fn select_layout(&mut self, layout: u64) {
+        self.touched = true;
         if self.built.layout == layout {
             self.built.prior = self.built.made;
             self.built.made = false;
@@ -1150,6 +1189,41 @@ impl SlotTable {
         self.built.prior = false;
         self.built.made = false;
     }
+}
+
+fn trim_history_budget(table_slots: &mut [Vec<SlotTable>; 2], total_history: usize, budget: usize) {
+    if total_history <= budget {
+        return;
+    }
+    let mut excess = total_history - budget;
+    for s in table_slots.iter_mut().flatten() {
+        if excess == 0 {
+            break;
+        }
+        if s.history_bytes > 0 {
+            s.evict_history_to_fit(&mut excess);
+        }
+    }
+}
+
+fn release_table_slots(table_slots: &mut [Vec<SlotTable>; 2], budget: usize) {
+    let mut total_history = 0usize;
+    for s in table_slots.iter_mut().flatten() {
+        if s.touched {
+            s.release();
+        }
+        total_history = total_history.saturating_add(s.history_bytes);
+    }
+    trim_history_budget(table_slots, total_history, budget);
+}
+
+fn forget_table_slots(table_slots: &mut [Vec<SlotTable>; 2], budget: usize) {
+    let mut total_history = 0usize;
+    for s in table_slots.iter_mut().flatten() {
+        s.forget();
+        total_history = total_history.saturating_add(s.history_bytes);
+    }
+    trim_history_budget(table_slots, total_history, budget);
 }
 
 /// What an entry's word in a list is, for a walk again of the list
@@ -1905,14 +1979,26 @@ impl Picks {
 /// `ranges` in order, those that meet joined.
 fn joined(mut ranges: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
     ranges.sort_unstable();
-    let mut out: Vec<(u64, u64)> = Vec::with_capacity(ranges.len());
-    for (start, end) in ranges {
-        match out.last_mut() {
-            Some(last) if start <= last.1 => last.1 = last.1.max(end),
-            _ => out.push((start, end)),
+    ranges.dedup_by(|next, kept| {
+        if next.0 > kept.1 {
+            return false;
         }
-    }
-    out
+        kept.1 = kept.1.max(next.1);
+        true
+    });
+    ranges
+}
+
+#[test]
+fn joined_reuses_the_input_and_preserves_gaps() {
+    let input = vec![(20, 25), (3, 4), (8, 12), (2, 8), (20, 25), (22, 27)];
+    let storage = input.as_ptr();
+    let merged = joined(input);
+    assert_eq!(merged, [(2, 12), (20, 27)]);
+    assert_eq!(merged.as_ptr(), storage);
+    assert!(!meets(&merged, (12, 20)));
+    assert!(meets(&merged, (11, 13)));
+    assert!(joined(Vec::new()).is_empty());
 }
 
 /// Whether one of the ranges of [`joined`] meets `[start, end)`.
@@ -2442,7 +2528,7 @@ impl State {
         seen.clear();
         root_uav_slots.reuse();
         // (Kept with bounded vectors' room: a list reset forgets them.)
-        table_slots.iter_mut().flatten().for_each(SlotTable::forget);
+        forget_table_slots(table_slots, SLOT_HISTORY_KEEP_BYTES);
         for (_, mut b) in persistent.drain() {
             b.reuse();
             if built_pool.len() < BUILT_POOL_MOST {
@@ -2828,6 +2914,7 @@ impl State {
             at.select_layout(layout);
             (at.table, at.described) = (handle, Described::Transient(layout));
         } else if at.table != handle || at.described == Described::None {
+            at.touched = true;
             (at.table, at.described, at.built.made) = (handle, crate::tablefill::unfilled(handle), false);
         }
         set(self.roots(compute), slot, Root::Table(handle));
@@ -6406,7 +6493,11 @@ impl State {
     /// persistent table's), made empty where there is none yet.
     fn built_mut(&mut self, compute: bool, at: At) -> &mut Box<Built> {
         match at {
-            At::Slot(slot) => &mut self.table_slots[usize::from(compute)][usize::from(slot)].built,
+            At::Slot(slot) => {
+                let s = &mut self.table_slots[usize::from(compute)][usize::from(slot)];
+                s.touched = true;
+                &mut s.built
+            }
             At::Persistent(i) => {
                 let pool = &mut self.built_pool;
                 self.persistent.entry(i).or_insert_with(|| pool.pop().unwrap_or_default())
