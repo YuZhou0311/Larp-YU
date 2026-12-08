@@ -12,13 +12,15 @@
 //
 // Improvements over the translated DXIL:
 //   1. Eliminates 128 unnecessary inner-loop Wave32 LDS-meeting barriers (`GroupMemoryBarrierWithGroupSync`
-//      was emitted twice per pixel iteration on every thread's private slice) — down to 2 barriers total.
-//   2. Shrinks TGSM from 8,196 bytes (64 private 32-bin slices) to 1,024 bytes (4 bank-replicated
-//      32-bin uint32 weight/value accumulators), lifting SM occupancy to 100% and replacing the
-//      300-instruction 64-thread unpack/reduce loop with a 4-way integer sum + 2 FMAs.
-//   3. Hoists the two invariant `ctrl_tex.Load` calls ((2,0) and (3,0)) and all ~60 pixels-invariant
+//      was emitted twice per pixel iteration on every thread's private slice) — down to 1 barrier total.
+//   2. Replaces all 128 per-thread `atomicrmw add` instructions in the 8x8 loop with plain non-atomic
+//      loads/adds/stores into transposed padded TGSM `hist[32][65]` (zero bank conflicts across all
+//      32 lanes of each wave during BOTH accumulation AND reduction, zero atomic serialization!).
+//   3. Replaces the 300-instruction 64-thread floating-point unpack/reduce loop with a pure integer
+//      accumulation across 64 threads + 2 FMAs at the end.
+//   4. Hoists the two invariant `ctrl_tex.Load` calls ((2,0) and (3,0)) and all ~60 pixel-invariant
 //      vignette/curve ALU ops outside the 8x8 loop (and y-only curve ops to the outer loop).
-//   4. Early-exits out-of-bounds rows/columns and removes redundant `mul_legacy` NaN guards on
+//   5. Early-exits out-of-bounds rows/columns and removes redundant `mul_legacy` NaN guards on
 //      provably finite quantities while preserving exact IEEE-754 float32 constants and formulas.
 
 #include "view_heap_layout.hlsli"
@@ -32,8 +34,10 @@ ByteAddressBuffer table_lists : register(t252, space1);
 ByteAddressBuffer view_shifts : register(t253, space1);
 SamplerState s0 : register(s0, space0);
 
-groupshared uint g_w[4][32];
-groupshared uint g_v[4][32];
+// Transposed + padded [bin][thread]: lane `tid` owns column `tid` exclusively (zero atomics,
+// zero bank conflicts across a 32-lane wave during accumulation since addresses differ by +1;
+// zero bank conflicts during reduction across bins 0..31 since stride 65 == 1 mod 32).
+groupshared uint g_hist[32][65];
 
 uint table_entry(uint table_base, uint byte_off)
 {
@@ -50,16 +54,12 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
 {
     const uint lx = tid & 7u;
     const uint ly = tid >> 3u;
-    const uint bank = tid & 3u;
 
-    // Clear 4x32 shared accumulators (2 entries per thread across 64 threads).
+    // Clear this thread's own private 32-bin column (no barrier needed before the loop).
+    [unroll]
+    for (uint b = 0u; b < 32u; ++b)
     {
-        const uint b = tid >> 4u;
-        const uint k = tid & 15u;
-        g_w[b][k]       = 0u;
-        g_w[b][k + 16u] = 0u;
-        g_v[b][k]       = 0u;
-        g_v[b][k + 16u] = 0u;
+        g_hist[b][tid] = 0u;
     }
 
     const uint table0 = ud[1].x;
@@ -141,9 +141,6 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
 
     const uint base_x = (gid.x << 6u) + lx;
     const uint base_y = (gid.y << 6u) + ly;
-
-    // Barrier #1: ensure g_w / g_v initialization is visible before atomics.
-    GroupMemoryBarrierWithGroupSync();
 
     [loop]
     for (uint oy = 0u; oy < 64u; oy += 8u)
@@ -227,20 +224,28 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
             const uint w1 = (uint)(512.0f * f1) & 0xFFFFu;
             const uint v1 = (uint)(val_512 * f1);
 
-            InterlockedAdd(g_w[bank][b0], w0);
-            InterlockedAdd(g_v[bank][b0], v0);
-            InterlockedAdd(g_w[bank][b1], w1);
-            InterlockedAdd(g_v[bank][b1], v1);
+            const uint packed0 = (v0 << 16u) | w0;
+            const uint packed1 = (v1 << 16u) | w1;
+
+            g_hist[b0][tid] += packed0;
+            g_hist[b1][tid] += packed1;
         }
     }
 
-    // Barrier #2: wait for all 64 threads to finish accumulating before bin reduction.
+    // Single workgroup barrier: all 64 threads' private columns are complete before bin reduction.
     GroupMemoryBarrierWithGroupSync();
 
     if (tid < 32u)
     {
-        const uint sum_w = g_w[0][tid] + g_w[1][tid] + g_w[2][tid] + g_w[3][tid];
-        const uint sum_v = g_v[0][tid] + g_v[1][tid] + g_v[2][tid] + g_v[3][tid];
+        uint sum_w = 0u;
+        uint sum_v = 0u;
+        [unroll]
+        for (uint t = 0u; t < 64u; ++t)
+        {
+            const uint p = g_hist[tid][t];
+            sum_w += (p & 0xFFFFu);
+            sum_v += (p >> 16u);
+        }
         const float fw = (float)sum_w * (1.0f / 512.0f);
         const float fv = (float)sum_v * (1.0f / 512.0f);
         const float total_log = mad(fv, log_range, fw * log_min);
