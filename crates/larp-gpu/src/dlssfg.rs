@@ -85,16 +85,26 @@ use std::time::{Duration, Instant};
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_COMMAND_LIST_TYPE, D3D12_COMMAND_LIST_TYPE_COMPUTE, D3D12_COMMAND_LIST_TYPE_DIRECT,
     D3D12_COMMAND_QUEUE_DESC, D3D12_COMMAND_QUEUE_FLAG_NONE, D3D12_COMMAND_QUEUE_PRIORITY_NORMAL,
-    D3D12_FENCE_FLAG_NONE, D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT,
-    D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
-    D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-    D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST,
-    D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-    D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_PRESENT,
-    D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATES,
-    ID3D12CommandAllocator, ID3D12CommandQueue, ID3D12Fence, ID3D12GraphicsCommandList, ID3D12Resource,
+    D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_DESCRIPTOR_HEAP_DESC, D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+    D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+    D3D12_FENCE_FLAG_NONE, D3D12_GPU_DESCRIPTOR_HANDLE, D3D12_HEAP_FLAG_NONE,
+    D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_BARRIER,
+    D3D12_RESOURCE_BARRIER_TYPE_UAV, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+    D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_NONE,
+    D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE,
+    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+    D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET,
+    D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATES, D3D12_TEX2D_UAV,
+    D3D12_UAV_DIMENSION_TEXTURE2D, D3D12_UNORDERED_ACCESS_VIEW_DESC,
+    D3D12_UNORDERED_ACCESS_VIEW_DESC_0, ID3D12CommandAllocator, ID3D12CommandQueue,
+    ID3D12DescriptorHeap, ID3D12Fence, ID3D12GraphicsCommandList, ID3D12Resource,
 };
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_SAMPLE_DESC};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB,
+    DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, DXGI_FORMAT_R16G16B16A16_FLOAT,
+    DXGI_SAMPLE_DESC,
+};
 use windows::Win32::Graphics::Dxgi::IDXGISwapChain3;
 use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 use windows::core::Interface;
@@ -1438,6 +1448,41 @@ fn wait_gen_fence_event(fence: &ID3D12Fence, target: u64) {
     });
 }
 
+/// Ring depth for per-frame UAV bar-clear descriptor slots (far exceeds max in-flight FG frames).
+const BAR_CLEAR_RING: u32 = 8;
+
+/// Descriptor heaps for clearing letterbox bars via `ClearUnorderedAccessViewFloat`
+/// directly on an async `COMPUTE` command list without falling back to `queues[GRAPHICS]`.
+#[derive(Clone)]
+struct UavBarClear {
+    cpu_heap: ID3D12DescriptorHeap,
+    gpu_heap: ID3D12DescriptorHeap,
+    stride: usize,
+}
+
+impl UavBarClear {
+    fn new(host: &Host) -> Option<Self> {
+        let count = BAR_CLEAR_RING * MOST_GENERATED;
+        let cpu_desc = D3D12_DESCRIPTOR_HEAP_DESC {
+            Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            NumDescriptors: count,
+            Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+            NodeMask: 0,
+        };
+        let gpu_desc = D3D12_DESCRIPTOR_HEAP_DESC {
+            Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+            ..cpu_desc
+        };
+        // SAFETY: valid device and CBV_SRV_UAV heap descriptors.
+        unsafe {
+            let cpu_heap = host.device.CreateDescriptorHeap::<ID3D12DescriptorHeap>(&cpu_desc).ok()?;
+            let gpu_heap = host.device.CreateDescriptorHeap::<ID3D12DescriptorHeap>(&gpu_desc).ok()?;
+            let stride = host.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
+            Some(Self { cpu_heap, gpu_heap, stride })
+        }
+    }
+}
+
 struct AsyncGenQueue {
     queue: ID3D12CommandQueue,
     list_type: D3D12_COMMAND_LIST_TYPE,
@@ -1446,6 +1491,7 @@ struct AsyncGenQueue {
     copy_lists: Vec<OwnList>,
     copy_retiring: Vec<(u64, Box<dyn std::any::Any + Send>)>,
     async_lists: Vec<OwnList>,
+    uav_clear: Option<UavBarClear>,
 }
 
 /// Everything the presenting side has, under one lock: the thread that
@@ -1533,6 +1579,9 @@ impl Presenting {
                         .CreateCommandQueue::<ID3D12CommandQueue>(&desc)
                         .and_then(|queue| {
                             let copy_fence = host.device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE)?;
+                            let uav_clear = (list_type == D3D12_COMMAND_LIST_TYPE_COMPUTE)
+                                .then(|| UavBarClear::new(host))
+                                .flatten();
                             Ok(AsyncGenQueue {
                                 queue,
                                 list_type,
@@ -1541,6 +1590,7 @@ impl Presenting {
                                 copy_lists: Vec::new(),
                                 copy_retiring: Vec::new(),
                                 async_lists: Vec::new(),
+                                uav_clear,
                             })
                         })
                 };
@@ -2773,10 +2823,12 @@ pub(crate) fn present(
     // plane of the present ([`crate::hudless`]).
     let hudless = if over.is_empty() { hudless } else { None };
     let rest = p.picture_rest();
-    let use_async = p
-        .async_gen
-        .as_ref()
-        .is_some_and(|ag| ag.list_type == D3D12_COMMAND_LIST_TYPE_DIRECT || bars.is_empty());
+    let bar_clear = p.async_gen.as_ref().and_then(|ag| ag.uav_clear.clone());
+    let bar_clear_slot = (p.gen_sent % u64::from(BAR_CLEAR_RING)) as usize;
+    let use_async = p.async_gen.as_ref().is_some_and(|ag| {
+        ag.list_type == D3D12_COMMAND_LIST_TYPE_DIRECT || bars.is_empty() || bar_clear.is_some()
+    });
+    let async_uav_bars = use_async && !bars.is_empty() && bar_clear.is_some();
     let record_copy = |list: &ID3D12GraphicsCommandList| {
         // SAFETY: an open DIRECT list of ours; the title's textures bracketed
         // to COPY_SOURCE; `pictures.kept` in `rest` and `pictures.over` in `OVER_REST`.
@@ -2927,13 +2979,19 @@ pub(crate) fn present(
                         // subtitles or HUD elements inside the bars (`kept != bare`) are
                         // preserved cleanly on top instead of overwritten with black.
                         if paint_bars {
-                            repaint_bars(
-                                host,
-                                list,
-                                &pictures.generated,
-                                &bars,
-                                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                            );
+                            if async_uav_bars {
+                                if let Some(clear) = bar_clear.as_ref() {
+                                    repaint_bars_uav(host, list, clear, bar_clear_slot, &pictures.generated, format, &bars, true);
+                                }
+                            } else {
+                                repaint_bars(
+                                    host,
+                                    list,
+                                    &pictures.generated,
+                                    &bars,
+                                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                );
+                            }
                         }
                         if let Err(why) = crate::mvfg::interface(list, &pictures.kept, bare, outputs, size, format) {
                             static SAID: AtomicBool = AtomicBool::new(false);
@@ -2942,14 +3000,20 @@ pub(crate) fn present(
                             }
                         }
                     } else if paint_bars {
-                        repaint_bars(
-                            host,
-                            list,
-                            &pictures.generated,
-                            &bars,
-                            D3D12_RESOURCE_STATE_RENDER_TARGET,
-                        );
-                        generated_state = D3D12_RESOURCE_STATE_RENDER_TARGET;
+                        if async_uav_bars {
+                            if let Some(clear) = bar_clear.as_ref() {
+                                repaint_bars_uav(host, list, clear, bar_clear_slot, &pictures.generated, format, &bars, false);
+                            }
+                        } else {
+                            repaint_bars(
+                                host,
+                                list,
+                                &pictures.generated,
+                                &bars,
+                                D3D12_RESOURCE_STATE_RENDER_TARGET,
+                            );
+                            generated_state = D3D12_RESOURCE_STATE_RENDER_TARGET;
+                        }
                     }
                 }
                 let to_show: Vec<_> = pictures
@@ -3660,6 +3724,63 @@ fn hudless_bare_fits(hudless: &ID3D12Resource, kept: &ID3D12Resource) -> bool {
     (a.Width, a.Height, a.Format) == (b.Width, b.Height, b.Format)
 }
 
+/// Maps an sRGB backbuffer format to its matching UAV-compatible non-sRGB view format.
+fn uav_clear_format(format: DXGI_FORMAT) -> DXGI_FORMAT {
+    match format {
+        DXGI_FORMAT_R8G8B8A8_UNORM_SRGB => DXGI_FORMAT_R8G8B8A8_UNORM,
+        DXGI_FORMAT_B8G8R8A8_UNORM_SRGB => DXGI_FORMAT_B8G8R8A8_UNORM,
+        other => other,
+    }
+}
+
+/// Paints unwritten letterbox `bars` onto every generated UAV texture directly on a
+/// `COMPUTE` command list via `ClearUnorderedAccessViewFloat`, keeping `outputs` in
+/// `UNORDERED_ACCESS` with zero graphics-queue fallback.
+unsafe fn repaint_bars_uav(
+    host: &Host,
+    list: &ID3D12GraphicsCommandList,
+    clear: &UavBarClear,
+    ring_slot: usize,
+    outputs: &[ID3D12Resource],
+    format: DXGI_FORMAT,
+    bars: &[windows::Win32::Foundation::RECT],
+    barrier_after: bool,
+) {
+    debug_assert!(outputs.len() <= MOST_GENERATED as usize);
+    let uav_desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+        Format: uav_clear_format(format),
+        ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
+        Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+            Texture2D: D3D12_TEX2D_UAV { MipSlice: 0, PlaneSlice: 0 },
+        },
+    };
+    let uav_barrier = [D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+        ..Default::default()
+    }];
+    let base = ring_slot * MOST_GENERATED as usize;
+    // SAFETY: live compute/direct list, outputs already in UNORDERED_ACCESS, dedicated ring-indexed heaps.
+    unsafe {
+        list.ResourceBarrier(&uav_barrier);
+        list.SetDescriptorHeaps(&[Some(clear.gpu_heap.clone())]);
+        let cpu_start = clear.cpu_heap.GetCPUDescriptorHandleForHeapStart().ptr;
+        let gpu_cpu_start = clear.gpu_heap.GetCPUDescriptorHandleForHeapStart().ptr;
+        let gpu_start = clear.gpu_heap.GetGPUDescriptorHandleForHeapStart().ptr;
+        for (i, g) in outputs.iter().enumerate() {
+            let offset = (base + i) * clear.stride;
+            let cpu_h = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu_start + offset };
+            let gpu_cpu_h = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: gpu_cpu_start + offset };
+            let gpu_h = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: gpu_start + offset as u64 };
+            host.device.CreateUnorderedAccessView(g, None, Some(&uav_desc), cpu_h);
+            host.device.CreateUnorderedAccessView(g, None, Some(&uav_desc), gpu_cpu_h);
+            list.ClearUnorderedAccessViewFloat(gpu_h, cpu_h, g, &[0.0, 0.0, 0.0, 1.0], bars);
+        }
+        if barrier_after {
+            list.ResourceBarrier(&uav_barrier);
+        }
+    }
+}
+
 /// Paints unwritten letterbox `bars` onto every generated texture via `ClearRenderTargetView`,
 /// leaving each resource in `end_state` (`UNORDERED_ACCESS` before `mvfg::interface`, or
 /// `RENDER_TARGET` when transitioning directly to `PICTURE_REST`).
@@ -3756,5 +3877,19 @@ mod card_time_tests {
         for off in ["0", "off", "false", "no", " OFF "] {
             assert_eq!(parse_async_gen(Some(off)), AsyncGenMode::Off, "{off:?}");
         }
+    }
+
+    #[test]
+    fn uav_clear_format_strips_srgb_and_preserves_linear() {
+        use super::uav_clear_format;
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB,
+            DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
+            DXGI_FORMAT_R16G16B16A16_FLOAT,
+        };
+        assert_eq!(uav_clear_format(DXGI_FORMAT_R8G8B8A8_UNORM_SRGB), DXGI_FORMAT_R8G8B8A8_UNORM);
+        assert_eq!(uav_clear_format(DXGI_FORMAT_B8G8R8A8_UNORM_SRGB), DXGI_FORMAT_B8G8R8A8_UNORM);
+        assert_eq!(uav_clear_format(DXGI_FORMAT_R8G8B8A8_UNORM), DXGI_FORMAT_R8G8B8A8_UNORM);
+        assert_eq!(uav_clear_format(DXGI_FORMAT_R16G16B16A16_FLOAT), DXGI_FORMAT_R16G16B16A16_FLOAT);
     }
 }
