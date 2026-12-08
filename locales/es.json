@@ -318,6 +318,8 @@
         "setting.ped_prop_max_texture_quality.label": "Límite de textura de accesorios",
         "setting.pom_quality.about": "Calidad del mapeado de oclusión por paralaje.",
         "setting.pom_quality.label": "Calidad de oclusión por paralaje",
+        "setting.ray_reconstruction.about": "DLSS Ray Reconstruction denoises ray-traced reflections and shadows in place of the title's own spatial filters using G-buffer guides. NVIDIA cards (requires nvngx_dlssd.dll).",
+        "setting.ray_reconstruction.label": "Ray Reconstruction",
         "setting.reflection_quality.about": "Calidad de los reflejos.",
         "setting.reflection_quality.label": "Calidad de reflejos",
         "setting.reflex.about": "El controlador empieza cada fotograma lo más tarde que la tarjeta lo admite, así lo que hace el mando se ve antes. Máximo también mantiene la tarjeta a su reloj más alto. Tarjetas NVIDIA.",

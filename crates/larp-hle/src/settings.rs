@@ -261,6 +261,11 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             t if t.eq_ignore_ascii_case("off") => Some(0.0),
             t => t.parse::<f64>().ok().filter(|v| (-2.0..=2.0).contains(v)),
         },
+        Target::RayReconstruction => match text.trim() {
+            t if t.eq_ignore_ascii_case("1") || t.eq_ignore_ascii_case("on") || t.eq_ignore_ascii_case("true") => Some(1.0),
+            t if t.eq_ignore_ascii_case("0") || t.eq_ignore_ascii_case("off") || t.eq_ignore_ascii_case("false") => Some(0.0),
+            _ => None,
+        },
         // One of the option's own values, by its text.
         Target::HudPlacement | Target::HudScale | Target::Reflex => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
         // The same, or the variable's numbers: 0 none, 1 or 2 one picture
@@ -328,6 +333,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::Upscaler => larp_gpu::dlss::ask_upscaler(value.map(|v| v as u32)),
         Target::UpscalerScale => larp_gpu::dlss::ask_scale(value.unwrap_or(0.5)),
         Target::Sharpening => larp_gpu::sharpen::ask(value.unwrap_or(0.0)),
+        Target::RayReconstruction => larp_gpu::rr::ask(value.map(|v| v != 0.0)),
         Target::Exposure => larp_gpu::planes::ask_exposure(value.unwrap_or(0.0)),
         Target::HudPlacement => larp_gpu::hud_layout::ask_placement(value.unwrap_or(0.0)),
         Target::HudScale => larp_gpu::hud_layout::ask_scale(value.unwrap_or(1.0)),
@@ -383,6 +389,7 @@ fn ours_status(target: Target) -> String {
         Target::FrameGeneration => larp_gpu::dlssfg::status(),
         Target::Upscaler | Target::UpscalerScale => larp_gpu::dlss::status(),
         Target::Sharpening => larp_gpu::sharpen::status(),
+        Target::RayReconstruction => larp_gpu::rr::status(),
         Target::Exposure => larp_gpu::planes::exposure_status(),
         Target::HudPlacement | Target::HudScale => String::new(),
         Target::FrameGenerator => larp_gpu::dlssfg::status(),
@@ -803,6 +810,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::Sharpening
             | Target::HudPlacement
             | Target::HudScale
+            | Target::RayReconstruction
             | Target::Exposure
             | Target::FrameGeneration
             | Target::FrameGenerator
@@ -849,6 +857,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::Sharpening
             | Target::HudPlacement
             | Target::HudScale
+            | Target::RayReconstruction
             | Target::Exposure
             | Target::FrameGeneration
             | Target::FrameGenerator
@@ -1155,5 +1164,71 @@ mod tests {
         assert_eq!(scale_from_env("0.75"), Some(("0.75".to_owned(), 0.75)));
         assert_eq!(scale_from_env("0.2"), None);
         assert_eq!(scale_from_env("junk"), None);
+    }
+}
+
+#[cfg(test)]
+mod rr_start_tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    static RR_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    fn make_rr_state(initial_pick: Pick, name: &str) -> (State, usize) {
+        let path = std::env::temp_dir().join(format!("larp_rr_test_{name}_{}.ini", std::process::id()));
+        let file = file::File::parse(&file::default_text());
+        let opts: Vec<Opt> = SETTINGS
+            .iter()
+            .map(|def| Opt {
+                def,
+                wanted: if def.target == Target::RayReconstruction { initial_pick } else { None },
+                running: if def.target == Target::RayReconstruction { initial_pick } else { None },
+                queued: None,
+                title: None,
+                env: None,
+            })
+            .collect();
+        let idx = opts.iter().position(|o| o.def.target == Target::RayReconstruction).unwrap();
+        ours(Target::RayReconstruction, opts[idx].written());
+        (
+            State {
+                path,
+                file,
+                opts,
+                menu: menu::Menu::default(),
+                manager: None,
+                live: true,
+                applied: true,
+            },
+            idx,
+        )
+    }
+
+    #[test]
+    fn off_at_start_to_on_keeps_running_state_locked() {
+        let _guard = RR_TEST_LOCK.lock().unwrap();
+        let (mut s, idx) = make_rr_state(Some(0), "off_to_on");
+        assert!(!larp_gpu::rr::asked());
+        menu::change(&mut s, idx, Some(1));
+        assert_eq!(s.opts[idx].wanted, Some(1));
+        assert_eq!(s.opts[idx].running, Some(0));
+        assert!(!larp_gpu::rr::asked(), "enabling RR at runtime must not flip active session state");
+        assert!(s.file.text().contains("ray_reconstruction = on"));
+        let _ = std::fs::remove_file(&s.path);
+        larp_gpu::rr::ask(None);
+    }
+
+    #[test]
+    fn on_at_start_to_off_keeps_running_state_locked() {
+        let _guard = RR_TEST_LOCK.lock().unwrap();
+        let (mut s, idx) = make_rr_state(Some(1), "on_to_off");
+        assert!(larp_gpu::rr::asked());
+        menu::change(&mut s, idx, Some(0));
+        assert_eq!(s.opts[idx].wanted, Some(0));
+        assert_eq!(s.opts[idx].running, Some(1));
+        assert!(larp_gpu::rr::asked(), "disabling RR at runtime must not flip active session state");
+        assert!(s.file.text().contains("ray_reconstruction = off"));
+        let _ = std::fs::remove_file(&s.path);
+        larp_gpu::rr::ask(None);
     }
 }
