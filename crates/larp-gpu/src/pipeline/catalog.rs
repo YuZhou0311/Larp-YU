@@ -95,11 +95,13 @@ impl Catalog {
     }
 
     /// The valid length in bytes.
+    #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         self.valid
     }
 
     /// Whether the bytes are a memory mapping rather than a private copy.
+    #[cfg(test)]
     pub(crate) fn mapped(&self) -> bool {
         match &self.source {
             #[cfg(windows)]
