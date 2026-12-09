@@ -1756,6 +1756,55 @@ fn program_of(pipeline: usize, t: &crate::pipeline::Translated) -> String {
 /// Draws recorded on the host GPU since the last frame line.
 static DRAWN: AtomicU64 = AtomicU64::new(0);
 
+const COUNT_BATCH: u64 = 64;
+
+thread_local! {
+    static LOCAL_DRAWN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static LOCAL_DISPATCHED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[inline]
+fn count_drawn() {
+    LOCAL_DRAWN.with(|c| {
+        let n = c.get() + 1;
+        if n >= COUNT_BATCH {
+            c.set(0);
+            DRAWN.fetch_add(n, Ordering::Relaxed);
+        } else {
+            c.set(n);
+        }
+    });
+}
+
+#[inline]
+fn count_dispatched() {
+    LOCAL_DISPATCHED.with(|c| {
+        let n = c.get() + 1;
+        if n >= COUNT_BATCH {
+            c.set(0);
+            DISPATCHED.fetch_add(n, Ordering::Relaxed);
+        } else {
+            c.set(n);
+        }
+    });
+}
+
+/// Flushes this thread's batched draw and dispatch counters to the global totals.
+pub(crate) fn flush_counts() {
+    LOCAL_DRAWN.with(|c| {
+        let n = c.replace(0);
+        if n != 0 {
+            DRAWN.fetch_add(n, Ordering::Relaxed);
+        }
+    });
+    LOCAL_DISPATCHED.with(|c| {
+        let n = c.replace(0);
+        if n != 0 {
+            DISPATCHED.fetch_add(n, Ordering::Relaxed);
+        }
+    });
+}
+
 /// Draws run on the host so far.
 pub(crate) fn drawn() -> u64 {
     DRAWN.load(Ordering::Relaxed)
@@ -4843,7 +4892,7 @@ impl State {
         crate::passrec::after(list, recorded);
         #[cfg(feature = "diagnostics")]
         self.note_views(list, true, None);
-        DISPATCHED.fetch_add(1, Ordering::Relaxed);
+        count_dispatched();
     }
 
     /// With the pass recorder on (`crate::passrec`), before an execution of
@@ -5662,7 +5711,7 @@ impl State {
             self.cells_after(list, cells);
             #[cfg(feature = "diagnostics")]
             self.note_views(list, false, None);
-            DRAWN.fetch_add(1, Ordering::Relaxed);
+            count_drawn();
         }
         self.queried(list, ran);
         if !ran {
@@ -7244,7 +7293,7 @@ impl State {
             self.cells_after(list, cells);
             #[cfg(feature = "diagnostics")]
             self.note_views(list, false, None);
-            DRAWN.fetch_add(1, Ordering::Relaxed);
+            count_drawn();
         }
         self.queried(list, ran);
         if !ran {
@@ -7556,7 +7605,7 @@ impl State {
             self.cells_after(list, cells);
             #[cfg(feature = "diagnostics")]
             self.note_views(list, false, None);
-            DRAWN.fetch_add(1, Ordering::Relaxed);
+            count_drawn();
         }
         self.queried(list, ran);
         if !ran {
@@ -7836,9 +7885,9 @@ impl State {
         #[cfg(feature = "diagnostics")]
         self.note_views(list, kind == DISPATCH, Some(if parts.is_some() { None } else { Some((arguments, len)) }));
         if kind == DISPATCH {
-            DISPATCHED.fetch_add(1, Ordering::Relaxed);
+            count_dispatched();
         } else {
-            DRAWN.fetch_add(1, Ordering::Relaxed);
+            count_drawn();
         }
         true
     }
