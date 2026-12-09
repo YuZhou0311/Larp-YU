@@ -43,6 +43,8 @@ pub enum Target {
     RayReconstruction,
     /// Live exposure brightness offset in EV (`larp_gpu::planes`): -2.0 to +2.0.
     Exposure,
+    /// The title's depth of field (`larp_gpu::dof`): 0 off, 1 on.
+    DepthOfField,
     HudPlacement,
     HudScale,
     /// The pictures frame generation makes to each of the title's frames
@@ -80,6 +82,7 @@ impl Target {
             Target::Sharpening => Some("off"),
             Target::RayReconstruction => Some("off"),
             Target::Exposure => Some("0.0 EV"),
+            Target::DepthOfField => Some("on"),
             Target::HudPlacement => Some("centered"),
             Target::HudScale => Some("100%"),
             Target::Reflex => Some("on"),
@@ -105,6 +108,7 @@ impl Target {
             | Target::HudScale
             | Target::RayReconstruction
             | Target::Exposure
+            | Target::DepthOfField
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
@@ -474,6 +478,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("0", 0.0), c("1", 1.0), c("2", 2.0)],
         when: When::Reset,
         env: None,
+    },
+    Setting {
+        key: "depth_of_field",
+        page: Page::Picture,
+        label: "Depth of field",
+        about: "The title's depth-of-field blur (distant and out-of-focus blur). Turning it off bypasses the DoF passes immediately without restarting.",
+        target: Target::DepthOfField,
+        choices: SWITCH,
+        when: When::Now,
+        env: Some("LARP_DOF"),
     },
     Setting {
         key: "motion_blur",

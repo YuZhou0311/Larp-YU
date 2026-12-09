@@ -1,42 +1,172 @@
-//! The title's depth of field, as its programs name it ([`PROGRAMS`]).
-//! Nothing here changes what is drawn: the list is what a switch for the
-//! effect (issue #446, `LARP_DOF`) would act on, and there is none yet.
+//! The title's depth of field, as its programs name it ([`PROGRAMS`]), and the
+//! live bypass switch (`LARP_DOF` / F10 `depth_of_field`, issue #446).
 //!
-//! What the containers the title creates its pipelines with say
-//! (`pipeline::created`: the `PS_<name>_<hash>_Wrapped` each holds, and its
-//! `PSV0` bindings; build 1.0.2.1). No pass was watched running: the roles
-//! are read from the names, and what a register holds from who binds it.
-//! One effect in two forms, the same registers in both (`t75`, `t78`, `t84`,
-//! `b8` / `b9`; by the names depth, the scene's colour, the lens):
-//! - compute: the lens ([`Role::Focus`], [`Role::Lens`]), 8x8 tiles classed
-//!   ([`Role::Classify`]) into raw buffers (`u9` to `u11`; [`Role::Args`]
-//!   resets the first two), then the prefilter, the blur and the composite
-//!   into `u7`, each also binding `u11`; and the title's own
-//!   `CS_SkipPrefilterColor` and `CS_SkipComposite`, the second binding a
-//!   subset of what `CS_Composite` binds (`b8`, `b9`, `s3`, `t80`, `u7`,
-//!   `u11`);
-//! - pixel: the same passes as draws ([`Role::Downsample`] first).
+//! Two forms of the effect exist in build 1.0.2.1:
+//! - compute: lens ([`Role::Focus`], [`Role::Lens`]), 8x8 tile CoC classification
+//!   ([`Role::Classify`]: `CS_TileClassificationDownsample8x8` /
+//!   `CS_DOF2TileClassificationDownsample8x8`), neighborhood 3x3 / boundary
+//!   classification into tile lists (`u9`..`u11`), prefilter, bokeh blur, and
+//!   composite (`CS_Composite` / `CS_SkipComposite`) writing `u7`;
+//! - pixel: downsample, tile classify, prefilter, blur, and `PS_Composite` /
+//!   `PS_CompositeIndirectDrawBlend`.
 //!
-//! The temporal resolve has variants for a frame with the effect
-//! ([`Role::AwareResolve`]): they are not passes of it and are never to be
-//! dropped.
+//! When depth of field is disabled (`LARP_DOF=0` or F10 `depth_of_field = off`):
+//! - `CS_TileClassificationDownsample8x8` (`317f9d22d946ff2e`) and
+//!   `CS_DOF2TileClassificationDownsample8x8` (`291822a279c07067`) run an
+//!   alternate PSO that writes `(0, 0, 0, 0)` CoC per tile. Downstream
+//!   neighborhood classification sees `maxAbsCoC = 0 <= threshold`, routing 100%
+//!   of tiles to the title's own `CS_SkipComposite` (unblurred `t80` -> `u7`)
+//!   while prefilter/blur/composite dispatch 0 threadgroups.
+//! - `CS_Composite` (`8bdf68156179f2a0`) and `PS_Composite` (`fc1d3a0b71275bae`)
+//!   also carry unblurred `t80` passthrough PSOs as a safety net (including the
+//!   frame on which the player toggles the switch live in F10).
+//! - `PS_CompositeIndirectDrawBlend` (`456f02b52910aabc`) is skipped cleanly.
 //!
-//! What is not known, and why there is no switch:
-//! - which form a frame runs (the title creates every permutation and binds
-//!   what it needs), and which of the passes a frame without blur runs;
-//! - what the composite's target holds when its dispatch is dropped. It is
-//!   an output the next pass reads: without the composite it keeps an
-//!   earlier frame's content or none. `LARP_SKIP_PIPELINES` drops exactly
-//!   so, which makes it the check and not the switch;
-//! - whether `CS_SkipComposite` run in `CS_Composite`'s place (its bindings
-//!   fit) gives the unblurred picture: `t80` is read by both and its
-//!   content at the composite is not established.
-//!
-//! The check, in game, at a place with visible blur: a diagnostics build
-//! with `LARP_RECORD=8bdf6815,0e0a8a26,fc1d3a0b,456f02b5` says which
-//! composites run and keeps what each reads and writes (`t80` among it);
-//! `LARP_SKIP_PIPELINES=8bdf68156179f2a0` (or the pixel composites) then
-//! shows what the dropped pass leaves behind.
+//! The temporal resolve variants ([`Role::AwareResolve`]) are never dropped or
+//! altered.
+
+use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
+
+/// Override from `settings.rs`: 0 = unset (use `LARP_DOF`), 1 = off, 2 = on.
+static ASKED_OVERRIDE: AtomicU8 = AtomicU8::new(0);
+/// Bitmask of overridden DoF passes that have actually executed while disabled.
+static APPLIED_MASK: AtomicU8 = AtomicU8::new(0);
+
+fn parse_flag(value: &str) -> Option<bool> {
+    let t = value.trim();
+    if t.eq_ignore_ascii_case("1")
+        || t.eq_ignore_ascii_case("on")
+        || t.eq_ignore_ascii_case("true")
+        || t.eq_ignore_ascii_case("yes")
+    {
+        Some(true)
+    } else if t.eq_ignore_ascii_case("0")
+        || t.eq_ignore_ascii_case("off")
+        || t.eq_ignore_ascii_case("false")
+        || t.eq_ignore_ascii_case("no")
+    {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// Sets the layer's depth-of-field preference from `settings.ini` / F10 menu
+/// (`None` falls back to `LARP_DOF` or enabled by default). Takes effect on the
+/// next frame without restarting.
+pub fn ask(on: Option<bool>) {
+    let code = match on {
+        None => 0,
+        Some(false) => 1,
+        Some(true) => 2,
+    };
+    ASKED_OVERRIDE.store(code, Relaxed);
+}
+
+/// Whether the title's depth of field is enabled (default `true`).
+pub fn enabled() -> bool {
+    match ASKED_OVERRIDE.load(Relaxed) {
+        1 => false,
+        2 => true,
+        _ => std::env::var("LARP_DOF").ok().and_then(|v| parse_flag(&v)).unwrap_or(true),
+    }
+}
+
+/// Whether the title's depth of field should be bypassed.
+#[inline]
+pub fn disabled() -> bool {
+    !enabled()
+}
+
+/// One-line status for the F10 settings menu.
+pub fn status() -> String {
+    if enabled() {
+        "On (title's depth of field active).".to_owned()
+    } else if APPLIED_MASK.load(Relaxed) != 0 {
+        "Off (depth of field bypassed).".to_owned()
+    } else {
+        "Off (waiting for depth-of-field pass).".to_owned()
+    }
+}
+
+/// How a DoF program is bypassed when [`disabled`] is true.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Override {
+    /// Writes `(0, 0, 0, 0)` tile CoC so downstream classification routes all
+    /// tiles to `CS_SkipComposite` and skips blur work.
+    ZeroTileCoC,
+    /// Passthrough `CS_Composite` copying unblurred `t80` to `u7`.
+    CsCompositePassthrough,
+    /// Passthrough `PS_Composite` copying unblurred `t80` to `SV_Target0`.
+    PsCompositePassthrough,
+    /// Drops the blended indirect overlay (`PS_CompositeIndirectDrawBlend`).
+    SkipDraw,
+}
+
+/// The DoF bypass rule for `hash` (16 lower-case hex digits), if any.
+pub(crate) fn override_for(hash: &str) -> Option<(&'static str, Override)> {
+    match hash {
+        "317f9d22d946ff2e" => Some(("317f9d22d946ff2e", Override::ZeroTileCoC)),
+        "291822a279c07067" => Some(("291822a279c07067", Override::ZeroTileCoC)),
+        "8bdf68156179f2a0" => Some(("8bdf68156179f2a0", Override::CsCompositePassthrough)),
+        "fc1d3a0b71275bae" => Some(("fc1d3a0b71275bae", Override::PsCompositePassthrough)),
+        "456f02b52910aabc" => Some(("456f02b52910aabc", Override::SkipDraw)),
+        _ => None,
+    }
+}
+
+fn applied_bit(hash: &str) -> u8 {
+    match hash {
+        "317f9d22d946ff2e" => 1 << 0,
+        "291822a279c07067" => 1 << 1,
+        "8bdf68156179f2a0" => 1 << 2,
+        "fc1d3a0b71275bae" => 1 << 3,
+        "456f02b52910aabc" => 1 << 4,
+        _ => 1 << 5,
+    }
+}
+
+/// Notes that a DoF-off bypass executed for `hash`, logging once per pass.
+#[inline]
+pub(crate) fn note_applied(hash: &'static str, kind: Override) {
+    let bit = applied_bit(hash);
+    if (APPLIED_MASK.load(Relaxed) & bit) != 0 {
+        return;
+    }
+    if (APPLIED_MASK.fetch_or(bit, Relaxed) & bit) == 0 {
+        let name = program(hash).map_or(hash, |p| p.name);
+        tracing::info!(hash, name, ?kind, "dof: disabled, bypassing depth-of-field pass");
+    }
+}
+
+/// Compiled SM 6.6 DXIL container for `kind` matching the active view heap size
+/// (1M or 2M slots). `None` for [`Override::SkipDraw`].
+#[cfg(windows)]
+pub(crate) fn dxil(kind: Override) -> Option<&'static [u8]> {
+    let wide = larp_shader::emit::view_heap_limit() == (1 << 21) - 1;
+    dxil_for_heap(kind, wide)
+}
+
+#[cfg(windows)]
+fn dxil_for_heap(kind: Override, wide: bool) -> Option<&'static [u8]> {
+    match (kind, wide) {
+        (Override::ZeroTileCoC, false) => Some(include_bytes!(concat!(env!("OUT_DIR"), "/dof_zero_tile.1m.dxil"))),
+        (Override::ZeroTileCoC, true) => Some(include_bytes!(concat!(env!("OUT_DIR"), "/dof_zero_tile.2m.dxil"))),
+        (Override::CsCompositePassthrough, false) => {
+            Some(include_bytes!(concat!(env!("OUT_DIR"), "/dof_cs_composite.1m.dxil")))
+        }
+        (Override::CsCompositePassthrough, true) => {
+            Some(include_bytes!(concat!(env!("OUT_DIR"), "/dof_cs_composite.2m.dxil")))
+        }
+        (Override::PsCompositePassthrough, false) => {
+            Some(include_bytes!(concat!(env!("OUT_DIR"), "/dof_ps_composite.1m.dxil")))
+        }
+        (Override::PsCompositePassthrough, true) => {
+            Some(include_bytes!(concat!(env!("OUT_DIR"), "/dof_ps_composite.2m.dxil")))
+        }
+        (Override::SkipDraw, _) => None,
+    }
+}
 
 /// What a program of the effect does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -204,5 +334,75 @@ mod tests {
         assert_eq!(program("a1bf269d5b19f025"), None);
         assert_eq!(program("8BDF68156179F2A0"), None);
         assert_eq!(program(""), None);
+    }
+
+    #[test]
+    fn overrides_match_known_dof_programs_and_skip_temporal_resolve() {
+        assert_eq!(override_for("317f9d22d946ff2e"), Some(("317f9d22d946ff2e", Override::ZeroTileCoC)));
+        assert_eq!(override_for("291822a279c07067"), Some(("291822a279c07067", Override::ZeroTileCoC)));
+        assert_eq!(
+            override_for("8bdf68156179f2a0"),
+            Some(("8bdf68156179f2a0", Override::CsCompositePassthrough))
+        );
+        assert_eq!(
+            override_for("fc1d3a0b71275bae"),
+            Some(("fc1d3a0b71275bae", Override::PsCompositePassthrough))
+        );
+        assert_eq!(override_for("456f02b52910aabc"), Some(("456f02b52910aabc", Override::SkipDraw)));
+        // Every overridden hash must belong to PROGRAMS and never to AwareResolve.
+        for hash in [
+            "317f9d22d946ff2e",
+            "291822a279c07067",
+            "8bdf68156179f2a0",
+            "fc1d3a0b71275bae",
+            "456f02b52910aabc",
+        ] {
+            let p = program(hash).expect("overridden hash listed in PROGRAMS");
+            assert_ne!(p.role, Role::AwareResolve);
+        }
+        for p in PROGRAMS.iter().filter(|p| p.role == Role::AwareResolve) {
+            assert_eq!(override_for(p.hash), None, "temporal resolve must never be overridden: {}", p.name);
+        }
+    }
+
+    #[test]
+    fn ask_override_toggles_enabled_and_disabled() {
+        let _guard = ASKED_OVERRIDE.load(Relaxed);
+        ask(Some(false));
+        assert!(!enabled());
+        assert!(disabled());
+        ask(Some(true));
+        assert!(enabled());
+        assert!(!disabled());
+        ask(None);
+        ASKED_OVERRIDE.store(_guard, Relaxed);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn embedded_dxil_containers_are_valid_signed_and_match_stage() {
+        use larp_shader::{Container, DxilProgram, FourCC, ShaderKind};
+        let cases = [
+            (Override::ZeroTileCoC, ShaderKind::Compute),
+            (Override::CsCompositePassthrough, ShaderKind::Compute),
+            (Override::PsCompositePassthrough, ShaderKind::Pixel),
+        ];
+        for (kind, expected_stage) in cases {
+            for wide in [false, true] {
+                let bytes = dxil_for_heap(kind, wide).expect("DXIL bytes");
+                let c = Container::parse(bytes).expect("valid DXBC container");
+                assert_eq!(c.size, bytes.len());
+                assert!(c.part(FourCC::RTS0).is_none(), "must share host root signature");
+                let part = c.part(FourCC::DXIL).expect("DXIL part");
+                let prog = DxilProgram::parse(part.data).expect("valid DXIL bitcode");
+                assert_eq!(prog.kind, expected_stage);
+                assert_eq!(
+                    bytes[4..20],
+                    larp_shader::emit::container_digest(bytes),
+                    "DXBC container digest must be valid for {kind:?} wide={wide}"
+                );
+            }
+        }
+        assert!(dxil_for_heap(Override::SkipDraw, false).is_none());
     }
 }

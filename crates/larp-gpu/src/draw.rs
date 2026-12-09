@@ -3643,6 +3643,12 @@ impl State {
         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
             return false;
         };
+        if let Some(hash) = p.dof_skip
+            && crate::dof::disabled()
+        {
+            crate::dof::note_applied(hash, crate::dof::Override::SkipDraw);
+            return false;
+        }
         if p.compute || p.mesh != mesh {
             once!(mesh, "draw: a draw or mesh dispatch with another kind of pipeline is dropped");
             return false;
@@ -3833,8 +3839,15 @@ impl State {
         if list.pass_state_left() {
             self.set_again(list);
         }
+        let pso = match &p.dof_off {
+            Some((off_pso, hash, kind)) if crate::dof::disabled() => {
+                crate::dof::note_applied(hash, *kind);
+                off_pso
+            }
+            _ => &p.pso,
+        };
         if compute || crate::cardzones::draws_by_pipeline() {
-            crate::cardzones::mark(list, p.pso.as_raw() as u64, || crate::cardzones::pipeline(p));
+            crate::cardzones::mark(list, pso.as_raw() as u64, || crate::cardzones::pipeline(p));
         } else {
             crate::cardzones::mark(list, self.targets_key | 2, || self.targets_name());
         }
@@ -3857,10 +3870,10 @@ impl State {
         });
         // By host object: a title pipeline released and another made at its
         // address is another host pipeline (the list keeps the old one).
-        let pso_raw = p.pso.as_raw() as usize;
+        let pso_raw = pso.as_raw() as usize;
         if self.host_pipeline != pso_raw {
             // SAFETY: an open list and a live pipeline.
-            unsafe { l.SetPipelineState(&p.pso) };
+            unsafe { l.SetPipelineState(pso) };
             self.host_pipeline = pso_raw;
             let list_id = list.id();
             if self.kept_pipelines_list != list_id {
@@ -3870,7 +3883,7 @@ impl State {
             if self.kept_pipelines.insert(pso_raw) {
                 // The title may release the pipeline before it submits the list.
                 // `keep_two` acquires `deferred` once for both COM holds.
-                if list.keep_two(&p.pso, &p.root) {
+                if list.keep_two(pso, &p.root) {
                     list.used_pipeline(&p.name);
                 }
             }
@@ -7580,6 +7593,12 @@ impl State {
             crate::pipeline::note_drop(self.pipeline as This);
             return false;
         };
+        if let Some(hash) = p.dof_skip
+            && crate::dof::disabled()
+        {
+            crate::dof::note_applied(hash, crate::dof::Override::SkipDraw);
+            return true;
+        }
         // Indirect rectangles (the title's tiled lighting, 256
         // indirect draws a frame, makes their corners from the vertex
         // number) are completed by the pipeline's geometry stage: the

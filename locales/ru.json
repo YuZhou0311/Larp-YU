@@ -244,6 +244,8 @@
     "setting.decoration_resolution_shift.label": "Сдвиг текстур декора",
     "setting.deepsurface_quality.about": "Качество деформируемых поверхностей (снег, грязь, песок).",
     "setting.deepsurface_quality.label": "Деформация поверхностей",
+    "setting.depth_of_field.about": "Размытие глубины резкости (включая размытие дальнего плана). Отключение мгновенно обходит проходы DoF без перезапуска.",
+    "setting.depth_of_field.label": "Глубина резкости",
     "setting.desired_fps.about": "Целевой FPS рядом с лимитом кадров; чтение этой опции в игре не найдено.",
     "setting.desired_fps.label": "Желаемый FPS",
     "setting.directional_screen_space_shadow_quality.about": "Качество экранных теней от солнца.",

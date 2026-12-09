@@ -611,6 +611,10 @@ pub(crate) struct HostPipeline {
     /// What the card's time spent in it goes under (`crate::cardzones::pipeline`): made at its
     /// first mark and kept for the run.
     pub(crate) card_name: std::sync::OnceLock<&'static str>,
+    /// Alternate PSO substituted when depth of field is disabled (`crate::dof::disabled()`).
+    pub(crate) dof_off: Option<(ID3D12PipelineState, &'static str, crate::dof::Override)>,
+    /// If set, draws using this pipeline are skipped when depth of field is disabled.
+    pub(crate) dof_skip: Option<&'static str>,
 }
 
 /// How [`with_rect_fallback`] ended.
@@ -915,6 +919,28 @@ impl HostPipeline {
             };
             tracing::trace!(?shaders, "host pipeline: made");
             crate::host::name(&pso, || format!("{shaders:?}"));
+            let dof_off = crate::dof::override_for(&stages[0].0.hash).and_then(|(hash, kind)| {
+                let bytes = crate::dof::dxil(kind)?;
+                // SAFETY: plain desc with borrowed root signature; never dropped.
+                let mut off_desc = std::mem::ManuallyDrop::new(unsafe { std::ptr::read(&desc) });
+                off_desc.CS = D3D12_SHADER_BYTECODE {
+                    pShaderBytecode: bytes.as_ptr().cast(),
+                    BytecodeLength: bytes.len(),
+                };
+                off_desc.CachedPSO = D3D12_CACHED_PIPELINE_STATE::default();
+                // SAFETY: `off_desc` borrows `&root` and static `bytes` for the call.
+                match unsafe { host.device.CreateComputePipelineState(&*off_desc) } {
+                    Ok(off_pso) => {
+                        crate::host::name(&off_pso, || format!("{shaders:?} [dof-off]"));
+                        Some((off_pso, hash, kind))
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, hash, ?kind, "dof: host compute bypass pipeline refused");
+                        host.log_messages();
+                        None
+                    }
+                }
+            });
             return Some(HostPipeline {
                 compute: true,
                 mesh: false,
@@ -932,6 +958,8 @@ impl HostPipeline {
                 quad_stage: false,
                 split_signature: std::sync::OnceLock::new(),
                 card_name: std::sync::OnceLock::new(),
+                dof_off,
+                dof_skip: None,
             });
         }
         let Some(g) = g else {
@@ -995,6 +1023,8 @@ impl HostPipeline {
                 quad_stage: quad_stage.is_some(),
                 split_signature: std::sync::OnceLock::new(),
                 card_name: std::sync::OnceLock::new(),
+                dof_off: None,
+                dof_skip: None,
             });
         }
 
@@ -1051,7 +1081,7 @@ impl HostPipeline {
         };
         let make = |desc: &D3D12_GRAPHICS_PIPELINE_STATE_DESC, name: &str| {
             if depth_bounds {
-                return graphics_depth_bounds_pipeline(&host.device, &root, desc, g.depth1(), name);
+                return graphics_depth_bounds_pipeline(&host.device, &root, desc, g.depth1(), Some(name));
             }
             super::blobs::pipeline(
                 name,
@@ -1097,6 +1127,43 @@ impl HostPipeline {
         };
         tracing::trace!(?shaders, "host pipeline: made");
         crate::host::name(&pso, || format!("{shaders:?}"));
+        let ps_override = (!quad)
+            .then(|| find("pixel"))
+            .flatten()
+            .and_then(|ps| crate::dof::override_for(&ps.hash));
+        let (dof_off, dof_skip) = match ps_override {
+            Some((hash, crate::dof::Override::SkipDraw)) => (None, Some(hash)),
+            Some((hash, kind @ crate::dof::Override::PsCompositePassthrough)) => {
+                let made = crate::dof::dxil(kind).and_then(|bytes| {
+                    // SAFETY: plain desc with borrowed root signature; never dropped.
+                    let mut off_desc = std::mem::ManuallyDrop::new(unsafe { std::ptr::read(&desc) });
+                    off_desc.PS = D3D12_SHADER_BYTECODE {
+                        pShaderBytecode: bytes.as_ptr().cast(),
+                        BytecodeLength: bytes.len(),
+                    };
+                    off_desc.CachedPSO = D3D12_CACHED_PIPELINE_STATE::default();
+                    let res = if depth_bounds {
+                        graphics_depth_bounds_pipeline(&host.device, &root, &off_desc, g.depth1(), None)
+                    } else {
+                        // SAFETY: `off_desc` borrows live slices and `&root` for the call.
+                        unsafe { host.device.CreateGraphicsPipelineState(&*off_desc) }
+                    };
+                    match res {
+                        Ok(off_pso) => {
+                            crate::host::name(&off_pso, || format!("{shaders:?} [dof-off]"));
+                            Some((off_pso, hash, kind))
+                        }
+                        Err(e) => {
+                            tracing::warn!(error = %e, hash, ?kind, "dof: host graphics bypass pipeline refused");
+                            host.log_messages();
+                            None
+                        }
+                    }
+                });
+                (made, None)
+            }
+            _ => (None, None),
+        };
         tracing::trace!(
             ?shaders,
             depth = ?g.depth,
@@ -1124,6 +1191,8 @@ impl HostPipeline {
             quad_stage: quad_stage.is_some(),
             split_signature: std::sync::OnceLock::new(),
             card_name: std::sync::OnceLock::new(),
+            dof_off,
+            dof_skip,
             state: {
                 let (d, r, b) = (&g.depth, &g.rasterizer, &g.blend.RenderTarget[0]);
                 let face = |f: &D3D12_DEPTH_STENCILOP_DESC| {
@@ -1251,6 +1320,27 @@ fn device2(device: &ID3D12Device) -> Option<&'static ID3D12Device2> {
     if *saved == raw { device2.as_ref().map(|d| &d.0) } else { None }
 }
 
+fn stream_pipeline_direct<S>(
+    device: &ID3D12Device,
+    stream: &mut S,
+) -> windows::core::Result<ID3D12PipelineState> {
+    use windows::core::Interface;
+    let desc = D3D12_PIPELINE_STATE_STREAM_DESC {
+        SizeInBytes: size_of::<S>(),
+        pPipelineStateSubobjectStream: std::ptr::from_mut(stream).cast(),
+    };
+    let cast;
+    let device = match device2(device) {
+        Some(device) => device,
+        None => {
+            cast = device.cast::<ID3D12Device2>()?;
+            &cast
+        }
+    };
+    // SAFETY: the stream holds whole subobjects pointing at live data.
+    unsafe { device.CreatePipelineState(&desc) }
+}
+
 /// A graphics pipeline enabling the depth bounds test: `D3D12_GRAPHICS_PIPELINE_STATE_DESC`
 /// has no field for `DepthBoundsTestEnable`, so it is created and loaded as a
 /// pipeline-state stream with `DEPTH_STENCIL1`.
@@ -1259,7 +1349,7 @@ fn graphics_depth_bounds_pipeline(
     root: &ID3D12RootSignature,
     d: &D3D12_GRAPHICS_PIPELINE_STATE_DESC,
     depth: D3D12_DEPTH_STENCIL_DESC1,
-    name: &str,
+    name: Option<&str>,
 ) -> windows::core::Result<ID3D12PipelineState> {
     use windows::core::Interface;
     #[repr(C)]
@@ -1304,13 +1394,19 @@ fn graphics_depth_bounds_pipeline(
     };
     if d.GS.pShaderBytecode.is_null() {
         let mut stream = base;
-        stream_pipeline(device, &mut stream, name, "graphics")
+        match name {
+            Some(name) => stream_pipeline(device, &mut stream, name, "graphics"),
+            None => stream_pipeline_direct(device, &mut stream),
+        }
     } else {
         let mut stream = StreamGs {
             base,
             gs: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_GS, d.GS),
         };
-        stream_pipeline(device, &mut stream, name, "graphics")
+        match name {
+            Some(name) => stream_pipeline(device, &mut stream, name, "graphics"),
+            None => stream_pipeline_direct(device, &mut stream),
+        }
     }
 }
 
