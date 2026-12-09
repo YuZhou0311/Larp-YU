@@ -66,7 +66,7 @@ impl Kinds {
 }
 
 const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=16, b0), DescriptorTable(SRV(t0, numDescriptors=6), UAV(u0, numDescriptors=5))"
+#define RS "RootConstants(num32BitConstants=18, b0), DescriptorTable(SRV(t0, numDescriptors=6), UAV(u0, numDescriptors=5))"
 cbuffer Constants : register(b0) {
     uint width;
     uint height;
@@ -78,6 +78,8 @@ cbuffer Constants : register(b0) {
     float scale_y;
     float3 back;
     uint flags;
+    uint title_width;
+    uint title_height;
 };
 Texture2D<float4> albedo_in : register(t0);
 Texture2D<float4> normals_in : register(t1);
@@ -134,9 +136,15 @@ void main(uint3 id : SV_DispatchThreadID) {
     if ((flags & 1u) != 0u) {
         uint2 hit_size;
         hit_in.GetDimensions(hit_size.x, hit_size.y);
-        uint2 hc = (hit_size.x == width && hit_size.y == height)
+        // The title's render targets may include bottom/right grid padding (e.g. 1920x1088 for
+        // 3840x2160 Performance while DLSS crops to 1920x1080). Map against the uncropped title
+        // render grid so full-res and half-res SpecularHitDistance stay 1:1 aligned without
+        // stretching the active area into undrawn padding lines.
+        uint2 src_size = uint2(max(title_width, width), max(title_height, height));
+        uint2 hc = ((hit_size.x == width && hit_size.y == height)
+                || (hit_size.x == src_size.x && hit_size.y == src_size.y))
             ? id.xy
-            : min(id.xy * hit_size / uint2(width, height), hit_size - 1);
+            : min(id.xy * hit_size / src_size, hit_size - 1);
         float raw_hit = hit_in[hc].x;
         if ((flags & 4u) != 0u) {
             float d = abs(raw_hit);
@@ -398,10 +406,29 @@ fn targets(device: &ID3D12Device, size: [u32; 2]) -> Result<[ID3D12Resource; 5],
     Ok(made)
 }
 
-fn constants(render: [u32; 2], view: Option<super::View>, hit: bool, hit_signed: bool, reactive: bool) -> [u32; 16] {
+fn constants(render: [u32; 2], title_render: [u32; 2], view: Option<super::View>, hit: bool, hit_signed: bool, reactive: bool) -> [u32; 18] {
     let camera = view.filter(|v| v.scale[0] > 0.0 && v.scale[1] > 0.0);
     let flags = u32::from(hit) | (u32::from(reactive) << 1) | (u32::from(hit_signed) << 2);
-    let mut words = [render[0], render[1], NOV.to_bits(), u32::from(camera.is_some()), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, flags];
+    let mut words = [
+        render[0],
+        render[1],
+        NOV.to_bits(),
+        u32::from(camera.is_some()),
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        flags,
+        title_render[0].max(render[0]),
+        title_render[1].max(render[1]),
+    ];
     if let Some(v) = camera {
         for (row, axis) in v.view_to_world.iter().take(3).enumerate() {
             words[4 + row * 4..7 + row * 4].copy_from_slice(&[axis[0], axis[1], axis[2]].map(f32::to_bits));
@@ -421,6 +448,7 @@ fn barriers_for(outputs: &[ID3D12Resource; 5]) -> ([Texture; 5], [Texture; 5]) {
 pub(super) fn record(
     list: &HostList,
     render: [u32; 2],
+    title_render: [u32; 2],
     kinds: Kinds,
     inputs: &[Input<'_>; 4],
     hit: Option<&ID3D12Resource>,
@@ -435,7 +463,7 @@ pub(super) fn record(
     let outputs = targets(&host.device, render)?;
     let ring = view_ring(&host.device)?;
     let gpu_table = ring.write(&host.device, inputs, hit, color, &outputs);
-    let words = constants(render, view, hit.is_some(), hit_signed, color.is_some());
+    let words = constants(render, title_render, view, hit.is_some(), hit_signed, color.is_some());
     for tex in &outputs {
         list.keep(tex);
     }
@@ -447,7 +475,7 @@ pub(super) fn record(
         list.list.SetDescriptorHeaps(&[Some(ring.heap.clone())]);
         list.list.SetComputeRootSignature(&made.root);
         list.list.SetPipelineState(&made.pso);
-        list.list.SetComputeRoot32BitConstants(0, 16, words.as_ptr().cast(), 0);
+        list.list.SetComputeRoot32BitConstants(0, words.len() as u32, words.as_ptr().cast(), 0);
         list.list.SetComputeRootDescriptorTable(1, gpu_table);
         list.list.Dispatch(render[0].div_ceil(GROUP), render[1].div_ceil(GROUP), 1);
     }
@@ -488,5 +516,29 @@ mod tests {
         let gba = [(p & 0xff) as u8, ((p >> 8) & 0xff) as u8, ((p >> 16) & 0xff) as u8];
         let n = decode(gba);
         assert!(n[0] > 0.4 && n[1] < -0.4 && n[2] < 0.1);
+    }
+
+    #[test]
+    fn hit_distance_coord_preserves_1to1_and_halfres_under_grid_padding() {
+        let hit_coord = |id: [u32; 2], render: [u32; 2], title_render: [u32; 2], hit_size: [u32; 2]| -> [u32; 2] {
+            let src = [title_render[0].max(render[0]), title_render[1].max(render[1])];
+            if hit_size == render || hit_size == src {
+                id
+            } else {
+                [
+                    (id[0] * hit_size[0] / src[0]).min(hit_size[0] - 1),
+                    (id[1] * hit_size[1] / src[1]).min(hit_size[1] - 1),
+                ]
+            }
+        };
+        // 4K Performance: title renders 1920x1088 padded, DLSS crops active viewport to 1920x1080.
+        assert_eq!(hit_coord([960, 1079], [1920, 1080], [1920, 1088], [1920, 1088]), [960, 1079]);
+        assert_eq!(hit_coord([960, 1079], [1920, 1080], [1920, 1088], [960, 544]), [480, 539]);
+        // 2K Quality: unpadded 1712x960.
+        assert_eq!(hit_coord([855, 959], [1712, 960], [1712, 960], [1712, 960]), [855, 959]);
+        assert_eq!(hit_coord([855, 959], [1712, 960], [1712, 960], [856, 480]), [427, 479]);
+        // Constants pack the uncropped title render size in words 16..18.
+        let words = constants([1920, 1080], [1920, 1088], None, true, true, false);
+        assert_eq!((words[0], words[1], words[16], words[17]), (1920, 1080, 1920, 1088));
     }
 }

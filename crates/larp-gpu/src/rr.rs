@@ -591,6 +591,7 @@ pub(crate) fn gather(
         let made = match convert::record(
             list,
             render,
+            title_render,
             convert::Kinds::of(map),
             &inputs,
             hit_tex.as_ref(),
