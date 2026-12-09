@@ -15,8 +15,8 @@ body:
       label: Platform & Release Channel
       description: Which build are you running?
       options:
-        - Windows (NVIDIA) [Stable]
-        - Windows (AMD Radeon) [Test]
+        - Windows (NVIDIA) [Release]
+        - Windows (AMD Radeon)
         - Linux / SteamOS / Proton
         - Built from source
     validations:
@@ -27,7 +27,7 @@ body:
     attributes:
       label: Larp Version & Build Commit
       description: Found in `Larp\BUILD.txt` or the first lines of `play.log`.
-      placeholder: "e.g. v1.1.8 (FULL zip) / main 33974a0"
+      placeholder: "e.g. v1.2.3-yu.1 (FULL zip) / main efaa933"
     validations:
       required: true
 

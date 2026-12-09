@@ -1,6 +1,6 @@
 # Releases — which one do I download?
 
-Releases are on [GitHub](https://github.com/gamingwithhomie/larp/releases) and mirrored (same files) on [Codeberg](https://codeberg.org/gamingwithhomie/larp/releases).
+Releases are published on [GitHub Releases](https://github.com/YuZhou0311/Larp-YU/releases).
 
 ## Channels
 
@@ -18,12 +18,10 @@ Version numbers are `MAJOR.MINOR.PATCH`: patch = fixes, minor = new features, ma
 
 | File | Use it when |
 |---|---|
-| `larp-vX.Y.Z-windows-nvidia-FULL.zip` | NVIDIA, first install — complete ready-to-run `Larp\` folder |
-| `larp-vX.Y.Z-windows-nvidia-UPDATE.zip` | NVIDIA, updating an existing `Larp\` folder (replaces `bin\larp.exe`) |
-| `larp-vX.Y.Z-linux-proton-FULL.zip` / `-UPDATE.zip` | Same, for Linux/Proton |
-| `larp-vX.Y.Z-windows-amd-FULL.zip` / `-UPDATE.zip` | Same, in the **AMD** release |
+| `larp-yu-vX.Y.Z-yu.N-windows-x64-FULL.zip` | First install on Windows x64 — complete ready-to-run `Larp\` folder (including `bin\larp.exe`, 267 replacement shaders, D3D12 Agility SDK, DLSS/RR/FG & FSR runtime DLLs, and launch scripts) |
+| `larp-yu-vX.Y.Z-yu.N-windows-x64-UPDATE.zip` | Updating an existing `Larp\` folder (replaces `bin\larp.exe` and `bin\shader-replace\`, keeping saves, settings, and cache intact) |
 
-The FULL zip is the whole package (`configure.cmd`, `series-x.cmd`, `series-s.cmd`, `bin\larp.exe`, `bin\dlss\`, `bin\fsr\`, `bin\D3D12\`, `bin\shader-replace\`). **No separate base/CNF package is needed, and no game files are included** — you supply your own game folder.
+The FULL zip is the whole package (`configure.cmd`, `series-x.cmd`, `series-s.cmd`, `bin\larp.exe`, `bin\dlss\`, `bin\fsr\`, `bin\D3D12\`, `bin\shader-replace\`). **No Xbox Series game files are included** — you supply your own Xbox Series title folder.
 
 ## Updating without recompiling shaders
 

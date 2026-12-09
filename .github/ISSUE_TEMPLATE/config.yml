@@ -1,11 +1,11 @@
 blank_issues_enabled: false
 contact_links:
-  - name: Setup Help & Community Chat (Fluxer)
-    url: https://fluxer.gg/AIsq2bg7
-    about: Ask general installation, controls, or tuning questions on Fluxer before opening an issue.
-  - name: Troubleshooting & Crash Guide
-    url: https://github.com/gamingwithhomie/larp/blob/main/docs/troubleshooting-and-crashes.md
-    about: Check known errors (0x887A0005/0006, exit codes, black world, audio, cache) first.
-  - name: Frequently Asked Questions
-    url: https://github.com/gamingwithhomie/larp/blob/main/docs/faq.md
-    about: Read the FAQ for common questions on saves, performance, upscalers, and updates.
+  - name: Troubleshooting & Crash Guide / 故障排查指南
+    url: https://github.com/YuZhou0311/Larp-YU/blob/main/docs/troubleshooting-and-crashes.md
+    about: Check known errors (0x887A0005/0006, exit codes, audio, cache) before opening an issue.
+  - name: Frequently Asked Questions / 常见问题 FAQ
+    url: https://github.com/YuZhou0311/Larp-YU/blob/main/docs/faq.md
+    about: Common questions on setup, saves, performance tuning, DLSS/FSR, and updates.
+  - name: Changelog / 更新日志
+    url: https://github.com/YuZhou0311/Larp-YU/blob/main/CHANGELOG.md
+    about: See what is new and fixed in each Larp-YU release.

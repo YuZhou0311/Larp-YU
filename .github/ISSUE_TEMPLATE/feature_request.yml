@@ -1,32 +1,28 @@
-name: Feature / QoL Request
-description: Suggest an improvement, setting, or quality-of-life feature.
+name: Feature / Optimization Request
+description: Suggest an optimization, visual fix, or usability improvement for Larp-YU.
 title: "[Feature]: "
-labels: ["enhancement", "triage"]
+labels: ["enhancement"]
 body:
   - type: textarea
-    id: problem
+    id: summary
     attributes:
-      label: Problem or Motivation
-      description: What limitation or annoyance does this solve?
+      label: Problem or Idea / 需求说明
+      description: Describe what you want to improve or add and why it helps.
     validations:
       required: true
 
   - type: textarea
-    id: proposal
+    id: details
     attributes:
-      label: Proposed Solution
-      description: Describe the option, env var, F10 menu row, or behavior you want (and whether it should be opt-in).
+      label: Technical Details or Reference / 技术细节或参考
+      description: Optional hardware/driver notes, benchmark ideas, or upstream PR references.
     validations:
-      required: true
+      required: false
 
-  - type: dropdown
-    id: scope
+  - type: checkboxes
+    id: checks
     attributes:
-      label: Target Platform
+      label: Compliance Checklist
       options:
-        - All platforms
-        - Windows (NVIDIA)
-        - Windows (AMD)
-        - Linux / Proton / SteamOS
-    validations:
-      required: true
+        - label: This request contains NO copyrighted Xbox title files, dumps, keys, or piracy links.
+          required: true

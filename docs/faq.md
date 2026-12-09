@@ -32,7 +32,7 @@ Console titles expect a 16 GB **Unified Memory Architecture (UMA)** where CPU an
 ### 4. I don't see `series-s.cmd`, `series-x.cmd`, or `configure.cmd`!
 Two possibilities:
 1. **Windows hides file extensions by default:** Look for files simply named **`configure`**, **`series-s`**, and **`series-x`** (with gear/command icons) in your `Larp\` folder.
-2. **You downloaded the GitHub *Source code* ZIP instead of the release FULL ZIP:** Always download the **`...-FULL.zip`** asset from [**Releases**](https://github.com/gamingwithhomie/larp/releases/latest) (not "Source code (zip)"). The FULL zip contains the complete `Larp\` folder (`configure.cmd`, `series-s.cmd`, `series-x.cmd`, `bin\larp.exe`, `bin\dlss\`, `bin\fsr\`, `bin\D3D12\`, and `bin\shader-replace\`). Use the smaller **`...-UPDATE.zip`** only when updating an existing `Larp\` folder.
+2. **You downloaded the GitHub *Source code* ZIP instead of the release FULL ZIP:** Always download the **`...-FULL.zip`** asset from [**Releases**](https://github.com/YuZhou0311/Larp-YU/releases/latest) (not "Source code (zip)"). The FULL zip contains the complete `Larp\` folder (`configure.cmd`, `series-s.cmd`, `series-x.cmd`, `bin\larp.exe`, `bin\dlss\`, `bin\fsr\`, `bin\D3D12\`, and `bin\shader-replace\`). Use the smaller **`...-UPDATE.zip`** only when updating an existing `Larp\` folder.
 
 ---
 
@@ -76,9 +76,8 @@ Two possibilities:
 ---
 
 ### 9. Where did the source code come from, and what if I don't trust prebuilt `.exe` files?
-- The original `src.zip` (`commit 1c2a608`, `GPL-3.0-or-later`) was published by CNF in Fluxer announcements.
-- The [`stock-original`](https://github.com/gamingwithhomie/larp/tree/stock-original) branch is the **exact, unmodified** source archive.
-- Every single line added in our Enhanced Fork (`main`) is public and auditable via GitHub commit diffs. If you never run prebuilt `.exe` binaries from the internet (good security practice!), simply install Rust + Visual Studio C++ Build Tools + Windows SDK and run `cargo build --release -p larp` yourself.
+- **Larp-YU** is forked from upstream [`larpcity/larp`](https://github.com/larpcity/larp) (`v1.2.3`, `GPL-3.0-or-later`), which builds upon the original open-source `larp` (`1c2a608`) release.
+- Every single line added in **Larp-YU** (`main`) is public and auditable via GitHub commit diffs. If you prefer building from source, install Rust + Visual Studio C++ Build Tools + Windows SDK (`dxc.exe`) and run `cargo build --release -p larp` yourself.
 
 ---
 

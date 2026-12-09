@@ -1,156 +1,165 @@
-# larp (Community Enhanced Fork)
+# Larp-YU
 
-[![CI](https://github.com/gamingwithhomie/larp/actions/workflows/ci.yml/badge.svg)](https://github.com/gamingwithhomie/larp/actions/workflows/ci.yml)
-[![Latest Release](https://img.shields.io/github/v/release/gamingwithhomie/larp?label=latest%20stable)](https://github.com/gamingwithhomie/larp/releases/latest)
+[![CI](https://github.com/YuZhou0311/Larp-YU/actions/workflows/ci.yml/badge.svg)](https://github.com/YuZhou0311/Larp-YU/actions/workflows/ci.yml)
+[![Latest Release](https://img.shields.io/github/v/release/YuZhou0311/Larp-YU?label=release)](https://github.com/YuZhou0311/Larp-YU/releases/latest)
+[![Upstream Base](https://img.shields.io/badge/upstream%20base-v1.2.3-informational)](CHANGELOG.md)
+[![Platform](https://img.shields.io/badge/platform-Windows%20x64%20(D3D12)-0078D6)](docs/setup-and-quickstart.md)
+[![Rust](https://img.shields.io/badge/rust-1.88%2B-orange)](Cargo.toml)
 [![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue.svg)](LICENSE)
 
-A modified version of [VIctory](https://github.com/Marvisak/VIctory), a
-compatibility layer that runs an Xbox Series title natively on Windows from
-files the user supplies.
+**Larp-YU** 是基于上游 `larpcity/larp` **`v1.2.3`**（`eb85fe3`）底座深度优化的开源 Windows 原生运行兼容层分支，可在 Windows x64（DirectX 12）环境下原生加载并运行**用户自行提供的 Xbox Series 版本游戏文件**。
 
-**This repository contains no game files, code or assets.** You need your own
-copy of the game. It is not affiliated with or endorsed by the game's
-developer or publisher.
-
-> **Questions, Saves & Setup Help:** Use **[GitHub Discussions (Q&A)](https://github.com/gamingwithhomie/larp/discussions)** or join **[Fluxer](https://fluxer.gg/AIsq2bg7)** (keep **GitHub Issues** for bug reports with `zip-logs`).
->
-> **Want to Help Review or Contribute?** Read **[CONTRIBUTING.md](CONTRIBUTING.md)** and check the **[Maintainer & Triage Call (#909)](https://github.com/gamingwithhomie/larp/discussions/909)**.
->
-> **Radicle P2P Mirror (backup if GitHub is unavailable):** **`rad:z2nvNqdyYH5xcH1zYiBKDdUS7C2cn`** — browse on **[app.radicle.xyz](https://app.radicle.xyz/nodes/iris.radicle.xyz/rad:z2nvNqdyYH5xcH1zYiBKDdUS7C2cn)** or clone directly via `rad clone rad:z2nvNqdyYH5xcH1zYiBKDdUS7C2cn` / `git clone https://iris.radicle.xyz/z2nvNqdyYH5xcH1zYiBKDdUS7C2cn.git`.
+> **免责与合规声明 / Notice**
+> **本仓库不包含任何游戏文件、资源资产、镜像或密钥。** 本项目仅包含开源兼容层代码（`GPL-3.0-or-later`），使用前需由用户自行提供合法拥有的 **Xbox Series 版本游戏文件**。本项目与任何主机平台或游戏发行商无隶属或背书关系。
 
 ---
 
-## Documentation Hub
+## 核心特性与增强亮点（`v1.2.3-yu.1`）
 
-| Guide | What It Covers |
+相较于上游 `v1.2.3` 底座，**Larp-YU** 整合了 270+ 项图形画质修复、渲染管线提速、DLSS 光线重构、异步帧生成与稳定性增强：
+
+| 模块 | 核心改进 |
 |---|---|
-| **[Releases — Which One Do I Download?](docs/releases.md)** | Stable vs AMD channels, FULL vs UPDATE zips, updating without recompiling shaders, verifying SHA-256 |
-| **[Setup, Quick Start & Save Migration](docs/setup-and-quickstart.md)** | Required `Larp\` folder structure, `nv-profile`, VRAM presets (`series-s` vs `series-x`), laptop iGPU fix, save transfers, AmericasLauncher |
-| **[Troubleshooting, Exit Codes & Crash Offsets](docs/troubleshooting-and-crashes.md)** | Instant fixes for `-2005270523`, `-1073741819` (AMD), `-1073740791` (`WaterTarget`), `-2147483645` (`+0x3e42541`, `+0x247af2d`, etc.) |
-| **[Controls, Mouse & Keyboard, DualSense & Mods](docs/controls-and-input.md)** | Raw Input mouse capture, default PC action-game keys, custom [`controls.example.ini`](docs/controls.example.ini), native DualSense USB/BT, `mods\` loader |
-| **[Community FAQ (Q&A)](docs/faq.md)** | Why RAM/FPS is better (UMA), Ray Tracing & resolution defaults, 5–10 min 8 GB crash fix, Profile Inspector `victory.exe` mistake, building from source |
-| **[CLI & Environment Variables Reference](docs/environment-variables.md)** | Every `larp.exe` command and `LARP_*` environment switch |
+| **浅水 / 泡沫闪烁根治** | 针对 Update 线程（`MasterGraph`）与 `phase 17` 浅水渲染子线程之间的 3 处无锁竞态，通过 4 调用点串行化锁 + Swap epoch 去重/补发机制，彻底消除小泳池/按摩浴缸泡沫高频闪灭与跨帧错位（默认开启，可通过 `LARP_WATER_DISTURBER_SYNC=0` 关闭）。 |
+| **DLSS 光线重构（Ray Reconstruction）** | 集成 NVIDIA DLSS Ray Reconstruction（需搭配 `nvngx_dlssd.dll`），绑定真实全分辨率 `SpecularHitDistance` 缓冲，保留引擎原生时空降噪器以消除蓝噪颗粒感与反射模糊，修正相机平移矩阵优先级，移除明亮水面/高光误触发的 Reactive Mask，并通过持久化描述符环与 Critical 显存常驻避免每帧分配开销。 |
+| **异步计算帧生成 & 低延迟节奏控制** | 支持独立 Async Compute 队列重叠执行 DLSS-G（`LARP_FG_ASYNC_GEN`）、独立高优先级 Present 队列、三缓冲 `FLIP_DISCARD` 交换链，默认 2 帧在途低延迟节奏控制（`LARP_FG_LOW_LATENCY`）避免万级 Draw Call 场景 GPU 饥饿；过场黑边阶段自动清理 UAV 保持帧生成持续生效。 |
+| **Wave P1–P3 CPU / GPU / 显存提速** | 默认开启 `texture_at` 每线程 TLS 缓存、AVX2 安全拷贝、零分配矩形绘制、Pro Audio 音频线程优先级、非提交线程 Mip 预创建、WDDM 分级显存常驻优先级、CoW BLAS、`HostList`/上传区池化、SM 6.2 原生 FP16 降级、宏观块解瓦片 LUT。 |
+| **267 份定制 HLSL 替换着色器** | 内置预编译双堆（1M + 2M）替换着色器，涵盖无共享原子争用曝光直方图、植被/G-Buffer 早丢弃与 Voxel-AO 边界前置优化、后处理优化、水体 NaN 保护与阴影 LanePairs 优化。 |
+| **开箱即用与多语言体验** | 内置 10 国语言 UI（支持简体中文 / 繁体中文）、Raw Input 1:1 直控键鼠与大地图鼠标操作、原生 DualSense/DS4 振动/灯条/自适应扳机、`F9` 性能面板、`F10` 实时画质与按键菜单、`nv-profile` 一键配置 NVIDIA 着色器堆。 |
 
 ---
 
-## Original Stock Source vs. Enhanced Fork
+## 文档导航 / Documentation Hub
 
-Both the **untouched original `larp` release (`1c2a608`)** and our **Community Enhanced Fork** are preserved in this repository:
-
-| Version | Branch / Release | Direct Source ZIP |
-|---|---|---|
-| **Enhanced Fork (Recommended)** | [`main`](https://github.com/gamingwithhomie/larp/tree/main) / [**Latest Release**](https://github.com/gamingwithhomie/larp/releases/latest) | [Download Enhanced Source (.zip)](https://github.com/gamingwithhomie/larp/archive/refs/heads/main.zip) |
-| **Original Stock `larp` (`1c2a608`)** | [`stock-original`](https://github.com/gamingwithhomie/larp/tree/stock-original) branch / `v1c2a608-stock-original` git tag (archive — not on the Releases page) | [Download Stock Source (.zip)](https://github.com/gamingwithhomie/larp/archive/refs/tags/v1c2a608-stock-original.zip) |
+| 文档 | 内容说明 |
+|---|---|
+| **[更新日志 (CHANGELOG)](CHANGELOG.md)** | `v1.2.3-yu.1` 相对上游 `v1.2.3` 的完整技术变更清单 |
+| **[安装、快速启动与存档迁移](docs/setup-and-quickstart.md)** | 目录结构、`nv-profile` 配置、显存档位推荐、笔记本核显修复与存档迁移 |
+| **[发布包选择与缓存策略](docs/releases.md)** | `FULL` 与 `UPDATE` 发布包区别、着色器缓存兼容说明与 SHA-256 校验 |
+| **[故障排查与退出码速查](docs/troubleshooting-and-crashes.md)** | `0x887A0005`、`-1073740791`、`-2147483645` 等常见报错的定位与修复 |
+| **[键鼠、手柄与 Mod 加载指南](docs/controls-and-input.md)** | 键鼠直控、自定义 [`controls.example.ini`](docs/controls.example.ini)、DualSense 与 `mods\` 插件目录 |
+| **[环境变量与 CLI 参考](docs/environment-variables.md)** | `larp.exe` 全部命令行参数与 `LARP_*` 环境变量详解 |
+| **[常见问题 FAQ](docs/faq.md)** | UMA 内存优化原理、光线追踪与分辨率配置、8 GB 显存防崩溃调优与源码编译 |
 
 ---
 
-## 5-Step Quick Start
+## Windows 5 步快速上手
 
-> **Easiest:** Download the **FULL** zip from [**Releases**](https://github.com/gamingwithhomie/larp/releases/latest) (e.g. `larp-v1.1.11-windows-nvidia-FULL.zip`, or `-linux-proton-FULL.zip`; AMD Radeon users use the latest **`-amd`** pre-release such as `v1.1.11-amd`) — it is the complete ready-to-run `Larp\` folder (`configure.cmd`, `series-s.cmd`, `series-x.cmd`, `bin\larp.exe`, `bin\dlss\`, `bin\fsr\`, `bin\D3D12\`, `bin\shader-replace\`). No separate base/CNF package needed. Extract it, run `configure.cmd` once (point it at your own game folder), then `series-x.cmd` / `series-s.cmd`. The smaller **UPDATE** zip (`~15.7 MB`) is only for people who already have a working `Larp\` folder (it replaces `bin\larp.exe` and keeps saves, settings, and shader cache intact).
+> **下载说明：** 请前往 [**Releases**](https://github.com/YuZhou0311/Larp-YU/releases/latest) 下载编译好的 Windows 发布包（**不要**点击 GitHub 自动生成的 Source code zip）：
+> - **首次安装**：下载 **`larp-yu-v1.2.3-yu.1-windows-x64-FULL.zip`**（完整即用目录，含 `bin\larp.exe`、267 个 `bin\shader-replace\` 替换着色器、`bin\D3D12\` Agility SDK、`bin\dlss\`、`bin\fsr\` 及全部启动脚本）。
+> - **已有目录升级**：下载 **`larp-yu-v1.2.3-yu.1-windows-x64-UPDATE.zip`**，覆盖解压到现有 `Larp\` 目录即可，不会覆盖存档（`data\`）与配置。
 
-1. **Extract the FULL release zip** (or, if updating, extract the UPDATE zip over your existing `Larp\` folder).
-2. **Run `configure.cmd`** and select your unpacked game folder (containing `game_scarlett_master.exe` and `.rpf` files).
-3. **NVIDIA GPUs — Set Shader Heap once.** In File Explorer, Shift-right-click the extracted folder containing `configure.cmd` and select **Copy as path**. Open **Windows PowerShell as Administrator**, type `cd -LiteralPath ` (including the space), paste the quoted folder path, and press Enter. From that folder run:
+1. **解压发布包**：将 `FULL` 压缩包解压至任意非中文/无特殊符号的独立目录（**不要**直接解压到游戏目录内部），得到 `Larp\` 目录。
+2. **绑定 Xbox Series 版本游戏文件目录**：双击 `Larp\configure.cmd`，选择你本地已解包的 **Xbox Series 版本游戏文件** 所在文件夹，脚本会自动生成 `game-dir.txt`。
+3. **NVIDIA 显卡配置着色器堆（仅首次）**：以 **管理员身份打开 PowerShell**，在 `Larp\` 目录下执行一次（防止加载后 `0x887A0005` 掉驱动）：
    ```powershell
+   # 12 GB 及以上显存
    .\bin\larp.exe nv-profile --mb 2048
+
+   # 8–10 GB 显存
+   .\bin\larp.exe nv-profile --mb 1024
    ```
-   Use `--mb 1024` for 8–10 GB VRAM cards. Run `.\bin\larp.exe nv-profile` from the same folder to check the setting.
-4. **Laptops / CPUs with Integrated Graphics:** Go to **Windows Settings > System > Display > Graphics**, add `Larp\bin\larp.exe`, and set it to **High Performance** (your dedicated GPU).
-5. **Launch via `series-s.cmd`** (recommended for 8–12 GB VRAM) or **`series-x.cmd`** (16 GB+ VRAM). **Wait for the shader compilation counter at the top of the window to reach 100%** — keyboard, mouse, and controller input are intentionally held until compilation finishes!
+   执行 `.\bin\larp.exe nv-profile` 可随时查看当前生效值。
+4. **笔记本 / 带核显桌面平台**：前往 **Windows 设置 → 系统 → 屏幕 → 显示卡**，添加 `Larp\bin\larp.exe` 并设为 **高性能（独立显卡）**。
+5. **启动运行**：
+   - **16 GB+ 显存**：双击 `series-x.cmd`（Xbox Series X 模式）
+   - **6–12 GB 显存**：双击 `series-s.cmd`（Xbox Series S 模式，建议按显存调整 `options.ini` 中 `stream_budget`）
+   - 首次启动会自动预编译着色器/管线缓存，窗口顶部显示进度条；**编译达到 100% 前输入会被短暂锁定**，完成后按回车或手柄确认键进入，后续启动秒进。
 
 ---
 
-## Fast Self-Diagnosis (Most Common Issues)
+## 显存配置与快捷键速查
 
-*(Full details and register/offset tables in **[docs/troubleshooting-and-crashes.md](docs/troubleshooting-and-crashes.md)**.)*
+### 推荐档位参考
 
-| Symptom / Error | Cause & Fix |
+| 显卡显存 | 推荐启动器 | `options.ini` 建议 | `F10` 菜单推荐 |
+|---|---|---|---|
+| **16–32 GB**（RTX 4080/4090/5070 Ti/5080/5090 等） | `series-x.cmd` | `stream_budget = default` | DLSS Quality + Ray Reconstruction、Frame Gen 2x、Reflex On |
+| **12 GB**（RTX 3060 12G / 4070 / 5070 等） | `series-s.cmd` 或 `series-x.cmd` | Series X 建议 `stream_budget = 3000` | DLSS/FSR Quality 或 Balanced、Frame Gen 2x |
+| **8–10 GB**（RTX 3070 / 4060 / 4060 Ti 8G 等） | **`series-s.cmd`** | `stream_budget = 2000` ~ `2500` | DLSS Balanced、Texture Detail `Default` / `-1` |
+| **6 GB** | **`series-s.cmd`** | `stream_budget = 1500` | DLSS Performance、Texture Detail `-2` |
+
+### 常用热键
+
+| 快捷键 | 功能 |
 |---|---|
-| **`exit -2005270523`** (`0x887A0005` after loading screen) | **GPU Device Removed.** On NVIDIA, run `& "C:\path\to\Larp\bin\larp.exe" nv-profile --mb 2048` (or `1024`) from **Admin PowerShell**. On 8–12 GB cards, use `series-s.cmd` and set `stream_budget = 2500` in `options.ini`. |
-| **`exit -1073741819`** (`0xC0000005` on **AMD RX 9060 XT / 9070 / 9070 XT**) | If the fault is in **`amdxc64.dll`** during shader compilation, update to the newest **Windows AMD** package from the **AMD Radeon [Test]** pre-release and clear `Larp\cache` before relaunching. See [release channels](docs/releases.md#channels). |
-| **`exit -1073740791`** (`WaterTarget: no host copy`) | **Wrong GPU or out of VRAM.** Force `Larp\bin\larp.exe` to **High Performance** in Windows Graphics Settings (fixes laptops/iGPUs), launch `series-s.cmd`, and set `stream_budget = 2000` in `options.ini`. |
-| **`exit -2147483645`** (`+0x3e42541` in `crashes.log` after title screen) | **Missing texture DB file.** Verify `<game_dir>\data\ttdb\graphics\ttdb_graphics.ttpf` (`34,411,776` bytes) exists — incomplete game dumps sometimes omit the `graphics\` subfolder. |
-| **`exit -2147483645`** (`+0x247af2d` at `System Init`, Frame 0) | **Custom output resolution assert.** **Fixed in [v4+](https://github.com/gamingwithhomie/larp/releases/latest)** (`2560x1440`, `1920x1080`, `1664x936`, `1280x720` now launch cleanly via legacy UI layout + 2 MiB-aligned UI pool sizing). On older builds, delete `resolution = ...` from `settings.ini`. |
-| **`Error: no replacement shaders: none of these folders exists`** | You ran `larp.exe` outside the full Larp package. Place `larp.exe` inside **`Larp\bin\`** next to `shader-replace\`, `dlss\`, and `fsr\`, and launch via `series-s.cmd` / `series-x.cmd`. |
-| **Keyboard / Mouse / Controller doesn't respond at startup** | Wait for the pipeline compilation bar at the top of the screen to finish! For DualSense/controllers, also **close Steam and DS4Windows** so they don't hijack the controller. |
-| **Where is `controls.ini`? / How to transfer Darner saves?** | `controls.ini` is optional — copy [`docs/controls.example.ini`](docs/controls.example.ini) to `Larp\controls.ini` to customize keys. For saves, copy **both** `saves\` and `storage\` into `Larp\data\7952987A\` ([guide](docs/setup-and-quickstart.md#4-migrating-game-saves-darner--victory--foxhound--larp)). |
-| **Missing voice audio on phone calls** | **Fixed in [`v2026.12.05-enhanced-v5`](https://github.com/gamingwithhomie/larp/releases/latest) and later releases** — ported `DECODE_CONVERT_OPUS` + `CONVERT_PCM` sample-rate conversion (`xapu.dll`) and XMA2 overlap carry/resume (`acphal.dll`). Update `Larp\bin\larp.exe` to the latest release. |
+| **`F9`** | 切换性能统计浮窗（帧率 / 帧时间 / 显存 / 管线计数） |
+| **`F10`** | 打开实时设置菜单（画质、DLSS/FSR/RR、帧生成、分辨率、语言、按键绑定） |
+| **`F7`** | 切换第一人称视角 |
+| **`Alt + Enter`** | 切换无边框全屏 / 窗口模式 |
+
+### 常用新增调优开关（环境变量）
+
+| 环境变量 | 默认值 | 说明 |
+|---|---|---|
+| `LARP_WATER_DISTURBER_SYNC` | `1`（开启） | 浅水扰动双缓冲与 `phase 17` 渲染同步开关，设为 `0` 可回退原生行为 |
+| `LARP_TITLE_DENOISERS` | 默认保留原生降噪 | 保留引擎原生时空降噪并维持全分辨率 `SpecularHitDistance` 供 DLSS RR 使用；设为 `0` 或 `filters` 可切换对比 |
+| `LARP_FG_ASYNC_GEN` | `1`（开启） | 独立 Async Compute 队列重叠执行 DLSS-G 帧生成 |
+| `LARP_FG_LOW_LATENCY` | `2`（2 帧在途） | 控制帧生成 GPU 在途帧数节奏，平衡低延迟与高 Draw Call 场景 GPU 利用率 |
+| `LARP_TEXTURE_AT_CACHE` | `1`（开启） | 每线程 `texture_at` 查找缓存，大幅降低渲染录制线程锁争用 |
+
+完整列表请见 [docs/environment-variables.md](docs/environment-variables.md)。
 
 ---
 
-## Reporting Bugs (`larp zip-logs`)
+## 架构概览
 
-If you hit an issue not covered above, generate a sanitized log archive (your **Windows username is automatically stripped**):
-
-```powershell
-& "C:\path\to\Larp\bin\larp.exe" zip-logs
+```text
+Larp-YU/
+├── apps/larp/           # 主入口、运行时 Hook（含水体同步/超宽屏/UI 池/音频解锁）、设置菜单、CLI
+├── crates/
+│   ├── larp-core/       # 基础配置、路径与全局运行时参数
+│   ├── larp-pe/         # PE32+ 可执行镜像解析
+│   ├── larp-loader/     # 镜像映射、导入绑定、TLS/Detour/Call-Site Hook、崩溃栈转储
+│   ├── larp-hle/        # Xbox 运行时 HLE（xmem、DirectStorage、XAudio/Opus/XMA2、GameInput、DualSense HID）
+│   ├── larp-gpu/        # D3D12X -> D3D12 翻译、命令录制、DLSS/RR/FSR/FG、显存堆与管线缓存
+│   ├── larp-shader/     # 主机着色器二进制 -> DXIL 编译器与 Wave32/FP16 优化 Pass
+│   ├── larp-pipeline/   # 异步 PSO 预热、磁盘 Blob 缓存与热管线常驻（drawn-pipelines.txt）
+│   ├── larp-formats/    # 主机纹理块格式解瓦片 / 宏观块 LUT
+│   ├── larp-game/       # 版本识别、符号偏移表与提示图标资源
+│   └── larp-tracy/      # 可选性能剖析桩
+├── shaders/replace/     # 定制 HLSL 替换着色器源码（构建时由 dxc 编译至 target/shader-replace）
+├── locales/             # 10 国语言本地化 JSON
+└── docs/                # 安装、排查、按键、环境变量与 FAQ 文档
 ```
 
-Attach the generated `Larp\logs\larp-logs-*.zip` along with your GPU, driver version, CPU, RAM, and launcher (`series-s` / `series-x`) in **[GitHub Issues](https://github.com/gamingwithhomie/larp/issues)** or our **[Fluxer Community Channel](https://fluxer.gg/AIsq2bg7)**.
-
 ---
 
-## What's Added in This Fork (Up to v1.1.11 / v1.1.11-amd)
+## 从源码编译（Windows）
 
-### Recent Release Highlights
-- **v1.1.11 (Current Stable — Windows NVIDIA + Linux/Proton, Cache: NONE from `v1.1.7`–`v1.1.10`):**
-  - **Hot Drawn-Pipeline Residency (`drawn-pipelines.txt`):** Records only the graphics pipelines actual draws use (zero hot-path lock contention, saved every 20 s and on exit) and keeps that hot subset resident from your 2nd launch onward — eliminating first-use driving hitches on 16–32 GB PCs without needing 64 GB RAM. Includes a built-in 4 GiB Windows commit-headroom OOM guard, `LARP_PRELOAD=1` skip, and `LARP_KEEP_DRAWN_PIPELINES=0` opt-out.
-- **v1.1.11-amd (AMD Radeon [Pre-release Test]):**
-  - Includes everything from `v1.1.9` + `v1.1.10` + `v1.1.11` (`#819` float null UAV, `drawn-pipelines.txt`, +12% FPS speedups, direct mouse camera, Series S 4K UI cap, auto TAA bypass with FSR, since reverted) **plus**:
-  - **Pixel-shader `WaveReadLaneFirst` heap-index scalarization (#906, `LARP_HEAP_FIRST_LANE=1` on Windows AMD):** targets remaining `0x887A0006` low-VA view-heap page faults on RDNA 2/3/4 (`#151`, `#636`, `#430`) without touching compute shaders.
-  - **AMD `amdxc64.dll` compiler-crash survival (#669, `LARP_COMPILER_GUARD=1`):** catches parallel compiler access violations (`#208`) on worker threads, records bad keys to `warm-bad.txt`, replaces the worker, and caps default AMD workers at 8.
-  - **Opt-in AMD Radeon Anti-Lag 2 (#671, `F10 -> antilag2` or `LARP_ANTILAG2=1`)** and **Windows-only `LARP_NO_LIVE_QUADS` gate (#1039)** fixing `#1087` rainbow glass/glow on RDNA 4 under Linux/Proton.
-- **v1.1.10 (Cache: NONE):**
-  - **Direct 1:1 mouse camera ON by default** for KBM (`LARP_MOUSE_CAMERA=stick` or `0`/`off` to restore right-stick emulation).
-  - **Series S 4K UI overlay swapchain cap (#1071)**, **Series X shorthand sub-4K presets & virtual-HUD UI pool fix (#1024)**, **automatic game TAA bypass with DLSS/FSR/DittoSR (#518, `LARP_KEEP_GAME_TAA=1` opt-out)** (since reverted: under DLSS/FSR/DittoSR the title runs its FidelityFX path instead of TAA2, so there is no second temporal pass to bypass; `taa` at `default` now keeps the title's own value and `LARP_KEEP_GAME_TAA` is gone), **Series S mode 7→6 TAA2 fallback & auto-detected `dlss\`/`fsr\` folders (#444)**, **built-in RTX 40/50 MFG Unlocker `2x`–`6x` (#640)**, **F10 Streamline/larp FG pacing switch (#503)**, **opt-in warmed graphics pipeline residency (#915, `LARP_KEEP_GRAPHICS_PIPELINES=1`, 64 GB+ RAM)**, **bounded parallel DXC builds (#531)**, and 14 maintainer-merged CPU/memory/stability fixes (`#768`, `#778`, `#805`, `#809`, `#911`, `#914`, `#934`, `#939`, `#940`, `#1095`, `#1096`, `#1106`, `#1111`, `#1127`).
-- **v1.1.9 (Cache: NONE):**
-  - **Measured RTX 3070 Ti A/B speedup:** **+12% median FPS** (`20.9 → 23.4`), **-20% p95** (`60.3 → 48.0 ms`), **-21% p99** (`66.6 → 52.7 ms`), **-41% longest spike** (`714.5 → 420.6 ms`) via once-per-submission buffer uploads, AVX2 shadow diffing, lock-free `RangeSet`, and DirectStorage scratch reuse (`#926`, `#899`, `#820`, `#811`, `#827`, `#868`, `#866`).
-  - **RTX 5090 / Blackwell world-entry crash fix (#819)** (typed null UAVs match float channel formats), **8–12 GB VRAM pressure relief (#887, #641 `LARP_KEPT_MIPS_MB=512`)**, stale DLSS history reset (`#590`), and opt-in `LARP_REFLEX_SLEEP=0` (`#871`, `#770`).
-- **v1.1.8 (Cache: NONE):**
-  - Progressive host RAM leak fixed (`#795`, `#826`), 5-second periodic stutters removed (`#464`, `#497`), audio stutter/crackle fixed (`#515`, `#860` `LARP_AUDIO_LOCK=1`), hybrid-GPU laptop auto-selection (`#852`), DualSense R2 stuck-trigger fix (`#875`), 240Hz+ DSC borderless fix (`#804`), native `5120×1440` (`#508`), reversible F10 performance preset (`#824`), Linux/SteamOS/Proton `#755`/`#738`/`#720`/`#498`, and `v1.1.8-amd` live-quads breakthrough (`#353`/`#430`).
-- **v1.1.7:** driver/adapter/PIX-scoped Windows PSO blobs (`#376`), NVIDIA 616.x 40–139 GB `ptxas` OOM leak fix (`#249`/`#452`), RAM-aware 9/12 pipeline workers (~8% faster cold compile) + blob-writer exit flush, configurable `LARP_PIPELINE_CACHE_DIR` / `pipeline_cache_dir` (`#512`), MFG Unlocker auto-Streamline backend (`#492`/`#438`/`#473`), per-minute `memory:` diagnostics (`#468`), Agility SDK loader (`#139`), crash stack-dump/watchdog switches (`#140`), full mouse button mapping, and optional Defender cache exclusion `.bat`.
-- **v1.1.3 – v1.1.6:** `#335` BRDF/LUT drop fix, `#240` d16 integer view fix, `#227` dual-heap (1M + 2M) replacement shaders across all channels, `#153` vehicle auto-center & handbrake, `#296` live ultrawide HUD placement/scale, `#247` AMD loop register reduction, `#320`/`#301`/`#306` cross-page shader/readback/hot-path perf, `#309` `LARP_SKIP_INTRO`/`LARP_SKIP_BINK`, `#211` frame-82 audio lock fix, BC7 texture decode fix, native `3440×1440`, tabbed `F10` menu + live Controls editor, black ground tiles & save safety fixes.
-- **v1.0.6 – v1.1.2:** FULL ready-to-run zips, FG UI/HUD exclusion, MVFG any-GPU frame gen, Streamline FG, DittoSR, direct 1:1 mouse camera & world-map mouse, first-person view (`F7`), wave64 stall-guard retry, Wine/Proton fixes, phone-call Opus/XMA2 audio fix, custom resolutions (`1440p`/`1080p`/`936p`/`720p`), water mosaic fix, aspect-ratio pillarbox, and 9-language UI localisation.
-
-### Core Built-in Features
-- **10-Language UI Localisation (`--lang` / `LARP_LANGUAGE` / `F10` Language Menu):** English, Deutsch, Français, Español, Polski, Português (Brasil), Русский, Türkçe, 简体中文, and 繁體中文.
-- **Full Mouse & Keyboard + Live `F10 → Controls` Editor (`LARP_CONTROLS=auto|mnk|pad`):** Raw Input mouse look, direct 1:1 camera, world-map mouse, full mouse-button bindings, keyboard driving toggle, and custom `controls.ini`.
-- **Native DualSense / DualSense Edge / DualShock 4 HID** (USB & Bluetooth) with rumble, lightbar (`LARP_DS_LIGHTBAR`), adaptive triggers (`LARP_DS_TRIGGERS=1`), and PlayStation / PC keycap prompts (`LARP_PROMPTS=auto|playstation|keys|xbox`).
-- **Upscalers & Frame Gen:** DLSS, FSR, DittoSR, MVFG, NVIDIA Streamline FG (`LARP_FG_BACKEND=streamline`), Reflex, HDR10 (`LARP_HDR=1`), live Exposure slider, and `LARP_MFG_UNLOCKER=1`.
-- **Built-in Tools:** `larp nv-profile` (auto NVIDIA shader heap without Profile Inspector), `larp zip-logs` (sanitized log packager), startup hardware/driver advisor, `mods\` DLL/ASI loader, and `LARP_TRAINER=1`.
-
----
-
-## Building from Source
-
-Requirements: Windows 10/11 x64, Rust (`stable`), Visual Studio 2022 C++ Build Tools, and Windows 10/11 SDK (`dxc.exe`).
+**环境要求：** Windows 10/11 x64、Rust `1.88+`（`stable`）、Visual Studio 2022 C++ Build Tools、Windows 10/11 SDK（含 `dxc.exe`）。
 
 ```powershell
-$env:RUSTUP_TOOLCHAIN = 'stable'
+# 1. 运行全工作区单元测试
 cargo test --workspace
+
+# 2. 编译正式 Release 版本（同时自动编译 shaders/replace 到 target\shader-replace）
 cargo build --release -p larp
-# Then copy target\release\larp.exe into your Larp\bin\ folder!
+
+# 3. 将产物部署至你的 Larp 运行目录
+Copy-Item target\release\larp.exe <你的Larp目录>\bin\larp.exe
+Copy-Item -Recurse -Force target\shader-replace\* <你的Larp目录>\bin\shader-replace\
 ```
 
-See **[CONTRIBUTING.md](CONTRIBUTING.md)** for PR rules, CI checks, and how to join our triage/reviewer team.
+> **提示：** 修改非着色器代码（未改动 `crates/larp-shader/` 与 `Cargo.toml` 版本号）不会使现有着色器缓存失效。
 
 ---
 
-## Credits, Contributors & License
+## 反馈问题与日志打包
 
-### Upstream Foundations
-- **CNF (`larp` commit `1c2a608`, `GPL-3.0-or-later`)** — original `larp` base preserved untouched on the [`stock-original`](https://github.com/gamingwithhomie/larp/tree/stock-original) branch.
-- **[VIctory](https://github.com/Marvisak/VIctory)** by Marvisak and contributors (`GPL-3.0-or-later`).
-- **[Darner](https://github.com/tyr0nsur/Darner)** and contributors (`GPL-3.0-or-later`) for DualSense HID, button prompts, `nv-profile`, HDR10, exposure, AMD `amdxc64` fixes, phone audio, direct mouse camera, and Z-ROX controller hold.
-- **[XCL](https://github.com/ivall/xcl)** by ivall and contributors (`GPL-2.0-only`) as behavioral reference.
+遇到崩溃或画面异常时，请在 `Larp\` 目录运行以下命令生成自动脱敏（已剥离 Windows 用户名）的日志包，再附带硬件/驱动信息提交至 [GitHub Issues](https://github.com/YuZhou0311/Larp-YU/issues)：
 
-### Community Contributors & Maintainers
-Huge thanks to everyone whose PRs, debugging, DRED/RGD captures, and hardware testing made this fork possible:
-- **Core Reviewers, GPU, Shaders, Memory & Stability:** `@vanya890`, `@ZerefDragnee1l`, `@Kal0s-design`, `@weidana678-star`, `@snakeed`, `@erdtreefaithful`, `@yyc160`, `@kadiratesdev`, `@ambrosia-works`, `@Lakanya`, `@smacket-dev`, `@prikhi`, `@SteamEngineAmur`, `@ExzoTikStyle`, `@unluckiestly`, `@mikakod`, `@az1111mb`, `@HolyRoses`, `@DriifterSelf`, `@Logan1h`, `@iws322112`, `@rtho782`, `@kirksw`, `@talfour`, `@Sans0001010`, `@owsware`, `@Bud-Open`, **Mitto** (`drawn-pipelines.txt` hot-PSO residency design).
-- **AMD RDNA Debugging, Live-Quads Breakthrough & Community Forks:** `@Dyll-Dot`, `@Skilletz-ttv`, `@Spo7ty`, `@iceboerg00` (`larp-amd`), `@Bov3rs` (`larp-amd`), `@Zelbrad` (`VIda-LARP`), `@StormicK` (`larp-amd-linux`), `@MrStuffnStuff` ([`MrStuffnStuff/larp-amd-linux`](https://github.com/MrStuffnStuff/larp-amd-linux)).
-- **Linux / SteamOS / Proton:** `@cadae`, `@r32601366`.
-- **Controls, Input, Ultrawide, UI & Localisation:** `@greedtv92`, `@IndianStalker`, `@Kassadd`, `@860776819`, `@Logard0`, `@Lynat1k`, `@Wraithstalker90`, `@H-Bole`, `@Magn-coder`, `@SheppardX`, `@Omnicrash`, `@compl3xity1337`.
-- **Fluxer Community Moderators:** **Xinsys** (`Xinsys#6772`) and **NotPecunia** (`9soqko#7988`).
+```powershell
+.\bin\larp.exe zip-logs
+```
 
-Licensed under **GPL-3.0-or-later**. See [LICENSE](LICENSE).
+---
 
+## 致谢与开源许可
+
+本项目遵循 **GPL-3.0-or-later** 开源协议（详见 [LICENSE](LICENSE)），并向以下上游开源项目与社区贡献者致谢：
+
+- **[larpcity/larp](https://github.com/larpcity/larp)**（上游 `v1.2.3` 底座及众多社区 PR 作者，`GPL-3.0-or-later`）
+- **CNF 原始 `larp`（`1c2a608`）**（`GPL-3.0-or-later`）
+- **VIctory**、**Darner**（`GPL-3.0-or-later`）及 **XCL**（`GPL-2.0-only` 行为参考）
+- 所有参与 GPU/D3D12 调试、着色器优化、光线重构测试与硬件验证的开源社区贡献者。
