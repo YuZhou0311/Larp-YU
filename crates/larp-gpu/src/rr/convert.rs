@@ -148,9 +148,13 @@ void main(uint3 id : SV_DispatchThreadID) {
         float raw_hit = hit_in[hc].x;
         if ((flags & 4u) != 0u) {
             float d = abs(raw_hit);
-            hit_distance = (isfinite(d) && d < 9999.0) ? d : 0.0;
+            // Title encodes sky / ray-miss reflections as +-10000.0; DLSS-RR expects HALF_MAX
+            // (65504.0) for infinite/sky hits rather than 0.0 (which means contact reflection).
+            hit_distance = isfinite(d) ? (d >= 9999.0 ? 65504.0 : min(d, 65504.0)) : 0.0;
         } else {
-            hit_distance = (isfinite(raw_hit) && raw_hit > 0.0) ? raw_hit : 0.0;
+            hit_distance = (isfinite(raw_hit) && raw_hit > 0.0)
+                ? (raw_hit >= 9999.0 ? 65504.0 : min(raw_hit, 65504.0))
+                : 0.0;
         }
     }
     hit_out[id.xy] = hit_distance;
@@ -166,7 +170,8 @@ void main(uint3 id : SV_DispatchThreadID) {
     if (!any(normal_texel.rgb) && !any(albedo) && !any(specular)) {
         albedo_out[id.xy] = float4(UNWRITTEN, UNWRITTEN, UNWRITTEN, 1.0);
         specular_out[id.xy] = float4(0.0, 0.0, 0.0, 1.0);
-        normals_out[id.xy] = float4(0.0, 0.0, 0.0, 0.0);
+        // Unwritten/sky pixels must have roughness 1.0 (never 0.0 mirror).
+        normals_out[id.xy] = float4(0.0, 0.0, 0.0, 1.0);
         return;
     }
 #if OCT24
@@ -540,5 +545,8 @@ mod tests {
         // Constants pack the uncropped title render size in words 16..18.
         let words = constants([1920, 1080], [1920, 1088], None, true, true, false);
         assert_eq!((words[0], words[1], words[16], words[17]), (1920, 1080, 1920, 1088));
+        // Ray-miss sentinel maps to FP16 max (65504.0), and sky/unwritten pixels get roughness 1.0.
+        assert!(SOURCE.contains("d >= 9999.0 ? 65504.0"));
+        assert!(SOURCE.contains("normals_out[id.xy] = float4(0.0, 0.0, 0.0, 1.0);"));
     }
 }

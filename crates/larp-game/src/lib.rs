@@ -27,7 +27,7 @@ pub struct KnownBuild {
     pub blake3: &'static str,
     /// Checked offsets for the button prompt hook.
     pub key_prompts: prompts::HookOffsets,
-    /// Title spatial denoisers for RT reflections & shadows replaced by DLSS Ray Reconstruction.
+    /// Title spatial denoisers for RT reflections replaced by DLSS Ray Reconstruction.
     pub denoiser_filters: &'static [CodePatch],
     /// Temporal history for RT reflections & GI (kept for RR unless `LARP_TITLE_DENOISERS=0`).
     pub denoiser_histories: &'static [CodePatch],

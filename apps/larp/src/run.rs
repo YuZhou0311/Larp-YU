@@ -492,13 +492,26 @@ fn apply_denoiser_patches(hash: &str, base: usize, rr_active: bool) {
     };
     let setting = std::env::var("LARP_TITLE_DENOISERS").unwrap_or_default();
     let setting = setting.trim();
-    // Default keeps the title's spatial/temporal denoisers intact: doing so eliminates stationary
-    // tiled blue-noise grain in RT shadows & reflections, avoids wet-scene GPU-busy stalls, and
-    // keeps `71883e40620a567a` active so DLSS RR gets the full-res `SpecularHitDistance` buffer.
+    // With DLSS Ray Reconstruction active, bypass the title's reflection spatial filter and
+    // bilateral blur passes by default while preserving temporal history (and capturing the
+    // full-res SpecularHitDistance buffer via `4031c6c05fa7ec48`). This avoids pre-blurring
+    // reflections before RR and fixes rainbow fireflies on `reflection_quality = ultra`
+    // (`blur_count = 16`). Set `LARP_TITLE_DENOISERS=1` to keep them, or `=0` to also reset
+    // reflection/GI temporal history every frame.
     let (why, lists): (&str, &[&[larp_game::CodePatch]]) = if setting == "0" {
         ("LARP_TITLE_DENOISERS=0", &[build.denoiser_filters, build.denoiser_histories])
-    } else if setting.eq_ignore_ascii_case("filters") && rr_active {
-        ("LARP_TITLE_DENOISERS=filters", &[build.denoiser_filters])
+    } else if setting.eq_ignore_ascii_case("1")
+        || setting.eq_ignore_ascii_case("on")
+        || setting.eq_ignore_ascii_case("keep")
+    {
+        ("", &[])
+    } else if rr_active || setting.eq_ignore_ascii_case("filters") {
+        let why = if setting.eq_ignore_ascii_case("filters") {
+            "LARP_TITLE_DENOISERS=filters"
+        } else {
+            "RR active (reflection spatial blur bypassed)"
+        };
+        (why, &[build.denoiser_filters])
     } else {
         ("", &[])
     };
