@@ -1045,6 +1045,7 @@ mod catalog;
 mod created;
 pub(crate) mod host;
 mod make;
+mod manifest;
 pub(crate) mod samplers;
 
 /// Has the blobs' writer append to the lists of the title's creations
