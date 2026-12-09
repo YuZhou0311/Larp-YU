@@ -316,6 +316,16 @@ pub(crate) struct Module {
 }
 
 impl Module {
+    /// The `dx.op` code of instruction `i`, if it is such a call.
+    pub(super) fn dx_code(&self, i: u32) -> Option<i64> {
+        match &self.insts[i as usize].op {
+            Op::Call(f, args) if self.funcs[*f as usize].name.starts_with("dx.op.") => {
+                args.first().and_then(|&a| self.int_value(a))
+            }
+            _ => None,
+        }
+    }
+
     fn ty(&mut self, def: TypeDef) -> Ty {
         if let Some(&t) = self.type_ids.get(&def) {
             return Ty(t);

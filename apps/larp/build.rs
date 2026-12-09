@@ -65,13 +65,25 @@ fn modified(path: &Path) -> Option<SystemTime> {
     std::fs::metadata(path).and_then(|m| m.modified()).ok()
 }
 
-/// The newest include under `dir`, by modification time.
-fn newest_include(dir: &Path, newest: &mut Option<SystemTime>) {
+/// Walks `dir` for the shaders' inputs: a rerun line for every file the
+/// compile reads (sources, includes, and the `.views`/`.interface` copies),
+/// and the newest include's modification time, since every `.hlsl` output
+/// depends on any include.
+fn shader_inputs(dir: &Path, newest: &mut Option<SystemTime>) {
     for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
         let path = entry.path();
         if path.is_dir() {
-            newest_include(&path, newest);
-        } else if matches!(path.extension().and_then(|e| e.to_str()), Some("hlsli" | "h")) {
+            shader_inputs(&path, newest);
+            continue;
+        }
+        let Some(kind) = path.extension().and_then(|e| e.to_str()) else {
+            continue;
+        };
+        if !matches!(kind, "hlsl" | "hlsli" | "h" | "views" | "interface") {
+            continue;
+        }
+        println!("cargo:rerun-if-changed={}", path.display());
+        if matches!(kind, "hlsli" | "h") {
             *newest = (*newest).max(modified(&path));
         }
     }
@@ -150,14 +162,29 @@ fn replacements() {
     println!("cargo:rerun-if-changed={}", out.display());
     println!("cargo:rerun-if-env-changed=DXC");
     println!("cargo:rerun-if-env-changed=LARP_DXC_JOBS");
+    let compiler = dxc();
+    if compiler.is_file() {
+        println!("cargo:rerun-if-changed={}", compiler.display());
+    }
     let Ok(entries) = std::fs::read_dir(&sources) else {
         return;
     };
     let mut files: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    for path in &files {
+        if path.is_dir() {
+            panic!(
+                "{}: subdirectories under shaders/replace are not compiled; move its files up",
+                path.display()
+            );
+        }
+    }
     files.sort();
     std::fs::create_dir_all(&out).unwrap_or_else(|e| panic!("{}: {e}", out.display()));
     let mut include = None;
-    newest_include(&shaders, &mut include);
+    shader_inputs(&shaders, &mut include);
+    if compiler.is_file() {
+        include = include.max(modified(&compiler));
+    }
     let mut failed: Vec<String> = Vec::new();
     let mut jobs: Vec<(&Path, PathBuf, &'static str, Option<u32>, &'static str)> = Vec::new();
     for path in &files {
@@ -175,6 +202,15 @@ fn replacements() {
         };
         let from = modified(path);
         if kind != "hlsl" {
+            let source = sources.join(format!("{name}.hlsl"));
+            if !source.is_file() {
+                failed.push(format!(
+                    "{}: no source named {}",
+                    path.display(),
+                    source.display()
+                ));
+                continue;
+            }
             let to = out.join(format!("{name}.{kind}"));
             if modified(&to) < from
                 && let Err(e) = std::fs::copy(path, &to)
@@ -184,7 +220,9 @@ fn replacements() {
             continue;
         }
         let source = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-        let uses_layout = source.lines().any(|line| line.trim() == "#include \"view_heap_layout.hlsli\"");
+        let uses_layout = source.lines().any(|line| {
+            line.trim_start().starts_with("#include") && line.contains("view_heap_layout.hlsli")
+        });
         let needs_nvidia_od = name == "191ecaed66eea3b1.compute";
         let variants: Vec<(PathBuf, Option<u32>, &str)> = [
             (out.clone(), uses_layout.then_some(1_000_000), "-O3"),
@@ -206,7 +244,6 @@ fn replacements() {
         }
     }
     if !jobs.is_empty() {
-        let compiler = dxc();
         // Keep large compute shaders (e.g. >150 KiB such as 191ecaed66eea3b1)
         // serialized so peak compiler RAM never stacks across parallel workers (#249).
         const HEAVY_SHADER_BYTES: u64 = 150 * 1024;
