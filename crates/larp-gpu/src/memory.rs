@@ -37,7 +37,7 @@
 //! bytes are compared on the CPU afterwards, as for any unordered access
 //! view): a dirty-page mask written by the shader would bound both.
 
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::BinaryHeap;
 use std::sync::{Arc, Mutex};
 
 use larp_shader::emit::{MEMORY_FAULTS, MEMORY_PAGES};
@@ -45,7 +45,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 
 use crate::askwhy::{Ask, Who};
 use crate::descriptor::host::HostHeap;
-use crate::host::{HostList, host};
+use crate::host::{FastMap, FastSet, HostList, host};
 use crate::shadow::Shadow;
 
 /// Copies that can be numbered (the run of heap slots is one longer). A
@@ -74,7 +74,7 @@ struct Memory {
     copies: Vec<Option<Numbered>>,
     /// Numbered copies by their `Arc` (its address while numbered) and
     /// section ([`Numbered::section`]; `u64::MAX` for a whole copy).
-    by_shadow: HashMap<(usize, u64), CopyNumber>,
+    by_shadow: FastMap<(usize, u64), CopyNumber>,
     /// Zero-based copy indices given back, free.
     free: Vec<CopyNumber>,
     /// Idle copies in least-recently-used order, built at most once per frame.
@@ -86,7 +86,7 @@ struct Memory {
     /// Per host view heap (by address): the first slot of its run, the
     /// hand-out whose view each slot shows (0: the null view), and
     /// `handed` when the run was last brought up to date.
-    heaps: HashMap<usize, HeapRun>,
+    heaps: FastMap<usize, HeapRun>,
     /// The frame the faults were last read in.
     frame: u64,
     /// Reused scratch space for fault pages read at each frame boundary.
@@ -94,7 +94,7 @@ struct Memory {
     /// The frame now, for `Numbered::used`.
     now: u64,
     /// Pages asked for this frame that are not the title's memory.
-    refused: std::collections::HashSet<u64>,
+    refused: FastSet<u64>,
 }
 
 /// A numbered copy.
@@ -284,16 +284,16 @@ impl Memory {
             copy_numbers: vec![0; MEMORY_PAGES as usize],
             faults,
             copies: Vec::new(),
-            by_shadow: HashMap::new(),
+            by_shadow: FastMap::default(),
             free: Vec::new(),
             idle_candidates: BinaryHeap::with_capacity(COPIES as usize),
             idle_candidates_frame: u64::MAX,
             handed: 0,
-            heaps: HashMap::new(),
+            heaps: FastMap::default(),
             frame: u64::MAX,
             fault_pages: Vec::with_capacity(MEMORY_FAULTS as usize - 1),
             now: crate::frame::current(),
-            refused: Default::default(),
+            refused: FastSet::default(),
         })
     }
 
@@ -369,23 +369,17 @@ impl Memory {
                 // for: a structure is more than 64 KiB.
                 // shortcut: a page of a title buffer inside this one that
                 // has a copy of its own is given this copy too.
-                let mut pages = Vec::new();
+                let copy_num = CopyNumber::try_from(n + 1).expect("copy number is bounded by COPIES");
                 let (first, len) = {
                     let (first, len) = shadow.span();
                     section.map_or((first, len), |(at, n)| (first + at, n))
                 };
-                let mut at = first.next_multiple_of(PAGE);
-                while at + PAGE <= first + len && at / PAGE < u64::from(MEMORY_PAGES) - 1 {
-                    if self.copy_number(at / PAGE) == 0 {
-                        self.fill(
-                            at / PAGE,
-                            CopyNumber::try_from(n + 1).expect("copy number is bounded by COPIES"),
-                            (at - first) as u32,
-                        );
-                        pages.push((at / PAGE) as u32);
-                    }
-                    at += PAGE;
-                }
+                debug_assert_eq!(self.copy_numbers.len(), MEMORY_PAGES as usize);
+                // SAFETY: `self.directory.1` maps `MEMORY_PAGES * 2` u32s, two per
+                // entry of `self.copy_numbers`.
+                let pages = unsafe {
+                    fill_directory_span(self.directory.1, &mut self.copy_numbers, first, len, copy_num)
+                };
                 self.copies[n] = Some(Numbered {
                     shadow: shadow.clone(),
                     id: self.handed,
@@ -435,21 +429,6 @@ impl Memory {
         }
     }
 
-    /// Empties directory entry `page`: the number first, so that a shader
-    /// that sees no number reads no offset.
-    fn empty(&mut self, page: u64) {
-        let page = page as usize;
-        let at = page * 2;
-        self.copy_numbers[page] = 0;
-        // SAFETY: inside the directory's mapping.
-        unsafe {
-            let entry = self.directory.1.add(at);
-            entry.write_volatile(0);
-            std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
-            entry.add(1).write_volatile(0);
-        }
-    }
-
     /// A free number (index into `copies`, whose entry is then None): a
     /// new one while there are, else one given back, else the one whose
     /// copy was named longest ago, if that was [`IDLE_FRAMES`] or more ago.
@@ -491,12 +470,14 @@ impl Memory {
 
     /// [`Memory::give_back`], with the copy that had the number.
     fn take_back(&mut self, n: usize) -> Option<Numbered> {
-        let c = self.copies.get_mut(n).and_then(Option::take)?;
+        let mut c = self.copies.get_mut(n).and_then(Option::take)?;
         let number = CopyNumber::try_from(n + 1).expect("copy number is bounded by COPIES");
-        for &page in &c.pages {
-            if self.copy_number(u64::from(page)) == number {
-                self.empty(u64::from(page));
-            }
+        debug_assert_eq!(self.copy_numbers.len(), MEMORY_PAGES as usize);
+        // SAFETY: `self.directory.1` maps `MEMORY_PAGES * 2` u32s, two per entry
+        // of `self.copy_numbers`; `empty_directory_pages` indexes `copy_numbers`
+        // (bounds-checked) before it writes a page's words.
+        unsafe {
+            empty_directory_pages(self.directory.1, &mut self.copy_numbers, &mut c.pages, number);
         }
         self.by_shadow.remove(&c.key());
         self.free
@@ -611,6 +592,89 @@ fn take_idle_candidate(
 fn record_fault_page(pages: &mut Vec<u32>, page: u32) {
     if page != 0 {
         pages.push(page);
+    }
+}
+
+/// Fills every empty directory page fully contained in `[first, first + len)`
+/// (the last entry excepted, as on main) with `copy_num` and its byte offset
+/// from `first`: all offsets first, one `SeqCst` fence, then the numbers, so a
+/// shader that sees a number reads its offset. Returns the pages filled.
+///
+/// # Safety
+/// `dir` must point to at least `copy_numbers.len() * 2` writable `u32` slots.
+unsafe fn fill_directory_span(
+    dir: *mut u32,
+    copy_numbers: &mut [CopyNumber],
+    first: u64,
+    len: u64,
+    copy_num: CopyNumber,
+) -> Vec<u32> {
+    let limit = (copy_numbers.len() as u64).saturating_sub(1);
+    let mut pages = Vec::new();
+    let Some(mut at) = first.checked_next_multiple_of(PAGE) else {
+        return pages;
+    };
+    let end = first.saturating_add(len);
+    // Pass 1: stream all offsets while copy numbers remain 0 (invisible to shaders).
+    while at.saturating_add(PAGE) <= end && at / PAGE < limit {
+        let p = (at / PAGE) as usize;
+        if copy_numbers[p] == 0 {
+            let offset = (at - first) as u32;
+            // SAFETY: `copy_numbers[p]` above checked `p < copy_numbers.len()`, and the
+            // caller guarantees `dir` has `copy_numbers.len() * 2` u32s.
+            unsafe { dir.add(p * 2 + 1).write_volatile(offset) };
+            pages.push(p as u32);
+        }
+        at += PAGE;
+    }
+    if !pages.is_empty() {
+        // Orders every offset store before any number store.
+        std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+        let n = u32::from(copy_num);
+        for &page in &pages {
+            let p = page as usize;
+            copy_numbers[p] = copy_num;
+            // SAFETY: `p < copy_numbers.len()` as above.
+            unsafe { dir.add(p * 2).write_volatile(n) };
+        }
+    }
+    pages
+}
+
+/// Empties every page in `pages` that still holds `number` and keeps in
+/// `pages` only those it emptied: all numbers first, one `SeqCst` fence,
+/// then their offsets, so a shader that sees no number reads no offset.
+///
+/// # Safety
+/// `dir` must point to at least `copy_numbers.len() * 2` writable `u32` slots,
+/// and every entry in `pages` must be `< copy_numbers.len()`.
+unsafe fn empty_directory_pages(
+    dir: *mut u32,
+    copy_numbers: &mut [CopyNumber],
+    pages: &mut Vec<u32>,
+    number: CopyNumber,
+) {
+    // Pass 1: zero every matching page's copy number first so shaders stop
+    // reading its offset.
+    pages.retain(|&page| {
+        let p = page as usize;
+        if copy_numbers[p] == number {
+            copy_numbers[p] = 0;
+            // SAFETY: `copy_numbers[p]` above checked `p < copy_numbers.len()`, and the
+            // caller guarantees `dir` has `copy_numbers.len() * 2` u32s.
+            unsafe { dir.add(p * 2).write_volatile(0) };
+            true
+        } else {
+            false
+        }
+    });
+    if !pages.is_empty() {
+        std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+        for &page in pages.iter() {
+            let p = page as usize;
+            // SAFETY: as above.
+            unsafe { dir.add(p * 2 + 1).write_volatile(0) };
+        }
     }
 }
 
@@ -1020,5 +1084,191 @@ mod tests {
         assert!(!parse_orphans_let_go(Some("OFF")));
         assert!(!parse_orphans_let_go(Some(" false ")));
         assert!(!parse_orphans_let_go(Some("no")));
+    }
+
+    #[test]
+    fn batched_directory_fill_and_empty_preserve_other_copies_and_offsets() {
+        const TOTAL_PAGES: usize = 256;
+        let mut dir = vec![0u32; TOTAL_PAGES * 2];
+        let mut copy_numbers = vec![0 as CopyNumber; TOTAL_PAGES];
+
+        // Pre-populate page 12 with another copy (number 9) to verify fill does not overwrite it.
+        copy_numbers[12] = 9;
+        dir[12 * 2] = 9;
+        dir[12 * 2 + 1] = 0x1234;
+
+        // Fill an unaligned span covering full pages 10..20 (skipping already-occupied page 12).
+        let first = 10 * PAGE - 0x400;
+        let len = 10 * PAGE + 0x800;
+        // SAFETY: `dir` holds `TOTAL_PAGES * 2` u32s.
+        let mut pages = unsafe {
+            fill_directory_span(dir.as_mut_ptr(), &mut copy_numbers, first, len, 5)
+        };
+        assert_eq!(pages, vec![10, 11, 13, 14, 15, 16, 17, 18, 19]);
+        assert_eq!(copy_numbers[12], 9);
+        assert_eq!(dir[12 * 2], 9);
+        assert_eq!(dir[12 * 2 + 1], 0x1234);
+        for &p in &pages {
+            let p = p as usize;
+            assert_eq!(copy_numbers[p], 5);
+            assert_eq!(dir[p * 2], 5);
+            assert_eq!(dir[p * 2 + 1], (p as u64 * PAGE - first) as u32);
+        }
+
+        // Simulate page 14 being reassigned to another copy before eviction; empty must leave it alone.
+        copy_numbers[14] = 7;
+        dir[14 * 2] = 7;
+        dir[14 * 2 + 1] = 0x5678;
+
+        // SAFETY: `pages` indices are all `< TOTAL_PAGES`.
+        unsafe {
+            empty_directory_pages(dir.as_mut_ptr(), &mut copy_numbers, &mut pages, 5);
+        }
+        assert_eq!(copy_numbers[14], 7);
+        assert_eq!(dir[14 * 2], 7);
+        assert_eq!(dir[14 * 2 + 1], 0x5678);
+        for p in [10usize, 11, 13, 15, 16, 17, 18, 19] {
+            assert_eq!(copy_numbers[p], 0);
+            assert_eq!(dir[p * 2], 0);
+            assert_eq!(dir[p * 2 + 1], 0);
+        }
+    }
+
+    #[test]
+    fn batched_fill_leaves_the_last_entry_and_partial_pages_empty() {
+        const TOTAL_PAGES: usize = 16;
+        let mut dir = vec![0u32; TOTAL_PAGES * 2];
+        let mut copy_numbers = vec![0 as CopyNumber; TOTAL_PAGES];
+        let first = 12 * PAGE + 1; // starts mid-page and runs past the directory's end
+        let len = 10 * PAGE;
+        // SAFETY: `dir` holds `TOTAL_PAGES * 2` u32s.
+        let pages = unsafe { fill_directory_span(dir.as_mut_ptr(), &mut copy_numbers, first, len, 3) };
+        assert_eq!(pages, vec![13, 14]); // page 12 is partial; 15, the last entry, stays empty
+        assert_eq!(&dir[15 * 2..], &[0, 0]);
+        assert_eq!(copy_numbers[15], 0);
+        // SAFETY: as above.
+        let none = unsafe { fill_directory_span(dir.as_mut_ptr(), &mut copy_numbers, u64::MAX - 1, 4, 3) };
+        assert!(none.is_empty());
+    }
+
+    #[test]
+    fn batched_fill_leaves_a_partial_tail_inside_the_directory_empty() {
+        const TOTAL_PAGES: usize = 16;
+        let mut dir = vec![0u32; TOTAL_PAGES * 2];
+        let mut copy_numbers = vec![0 as CopyNumber; TOTAL_PAGES];
+        // Ends one byte into page 12, well before the directory's last entry.
+        // SAFETY: `dir` holds `TOTAL_PAGES * 2` u32s.
+        let pages =
+            unsafe { fill_directory_span(dir.as_mut_ptr(), &mut copy_numbers, 8 * PAGE + 1, 4 * PAGE, 3) };
+        assert_eq!(pages, vec![9, 10, 11]); // page 12 ends past the span: left empty
+        assert_eq!(&dir[12 * 2..12 * 2 + 2], &[0, 0]);
+        assert_eq!(copy_numbers[12], 0);
+    }
+
+    /// Two copies whose spans overlap: the second fills only the pages the
+    /// first left empty, with offsets from its own start, and emptying
+    /// either takes back only the pages it filled.
+    #[test]
+    fn overlapping_spans_fill_only_empty_pages_and_empty_only_their_own() {
+        const TOTAL_PAGES: usize = 64;
+        let mut dir = vec![0u32; TOTAL_PAGES * 2];
+        let mut copy_numbers = vec![0 as CopyNumber; TOTAL_PAGES];
+        let (a_first, b_first) = (10 * PAGE, 15 * PAGE + 0x100);
+        // SAFETY: `dir` holds `TOTAL_PAGES * 2` u32s.
+        let mut a = unsafe {
+            fill_directory_span(dir.as_mut_ptr(), &mut copy_numbers, a_first, 10 * PAGE, 1)
+        };
+        // SAFETY: as above.
+        let mut b = unsafe {
+            fill_directory_span(dir.as_mut_ptr(), &mut copy_numbers, b_first, 10 * PAGE, 2)
+        };
+        assert_eq!(a, (10..20).collect::<Vec<u32>>());
+        // b starts mid-page 15, so its first whole page is 16; 16..20 are a's.
+        assert_eq!(b, (20..25).collect::<Vec<u32>>());
+        for p in 10..25usize {
+            let (n, first) = if p < 20 { (1, a_first) } else { (2, b_first) };
+            assert_eq!(copy_numbers[p], n, "page {p}");
+            assert_eq!(dir[p * 2], u32::from(n), "page {p}");
+            assert_eq!(dir[p * 2 + 1], (p as u64 * PAGE - first) as u32, "page {p}");
+        }
+
+        // SAFETY: every page in `a` is `< TOTAL_PAGES`.
+        unsafe { empty_directory_pages(dir.as_mut_ptr(), &mut copy_numbers, &mut a, 1) };
+        assert_eq!(a, (10..20).collect::<Vec<u32>>());
+        for p in 20..25usize {
+            assert_eq!(copy_numbers[p], 2, "b's page {p} survives a's emptying");
+            assert_eq!(dir[p * 2 + 1], (p as u64 * PAGE - b_first) as u32);
+        }
+        // Filled again, b claims the pages a gave back.
+        // SAFETY: as above.
+        let more = unsafe {
+            fill_directory_span(dir.as_mut_ptr(), &mut copy_numbers, b_first, 10 * PAGE, 2)
+        };
+        assert_eq!(more, (16..20).collect::<Vec<u32>>());
+        b.extend(more);
+        // SAFETY: as above.
+        unsafe { empty_directory_pages(dir.as_mut_ptr(), &mut copy_numbers, &mut b, 2) };
+        assert!(copy_numbers.iter().all(|&n| n == 0));
+        assert!(dir.iter().all(|&w| w == 0));
+    }
+
+    /// Adjacent spans filled from two threads. `Memory` lives in `MEMORY`'s
+    /// mutex and every fill runs under it, as here: each span's offsets,
+    /// fence and numbers are written by one thread at a time, and the page
+    /// they meet at goes to whichever fills first, once.
+    #[test]
+    fn adjacent_spans_from_two_threads_each_fill_their_pages_once() {
+        const TOTAL_PAGES: usize = 64;
+        struct Dir {
+            words: Vec<u32>,
+            copy_numbers: Vec<CopyNumber>,
+        }
+        for round in 0..200 {
+            let dir = Arc::new(std::sync::Mutex::new(Dir {
+                words: vec![0; TOTAL_PAGES * 2],
+                copy_numbers: vec![0; TOTAL_PAGES],
+            }));
+            let go = Arc::new(std::sync::Barrier::new(2));
+            // Span 1 ends one page into span 2's first page: both reach page 20 whole.
+            let spans = [
+                (1 as CopyNumber, 10 * PAGE, 11 * PAGE),
+                (2, 20 * PAGE, 10 * PAGE),
+            ];
+            let threads: Vec<_> = spans
+                .into_iter()
+                .map(|(n, first, len)| {
+                    let (dir, go) = (dir.clone(), go.clone());
+                    std::thread::spawn(move || {
+                        go.wait();
+                        let mut d = dir.lock().unwrap();
+                        let Dir {
+                            words,
+                            copy_numbers,
+                        } = &mut *d;
+                        // SAFETY: `words` holds `TOTAL_PAGES * 2` u32s.
+                        let pages = unsafe {
+                            fill_directory_span(words.as_mut_ptr(), copy_numbers, first, len, n)
+                        };
+                        (n, first, pages)
+                    })
+                })
+                .collect();
+            let filled: Vec<(CopyNumber, u64, Vec<u32>)> =
+                threads.into_iter().map(|t| t.join().unwrap()).collect();
+            let d = dir.lock().unwrap();
+            let mut claimed = 0;
+            for (n, first, pages) in &filled {
+                for &p in pages {
+                    let p = p as usize;
+                    assert_eq!(d.copy_numbers[p], *n, "round {round}, page {p}");
+                    assert_eq!(d.words[p * 2], u32::from(*n));
+                    assert_eq!(d.words[p * 2 + 1], (p as u64 * PAGE - first) as u32);
+                    claimed += 1;
+                }
+            }
+            // Pages 10..=29, each once; page 20 to one span only.
+            assert_eq!(claimed, 20, "round {round}");
+            assert!((10..30).all(|p| d.copy_numbers[p] != 0));
+        }
     }
 }
