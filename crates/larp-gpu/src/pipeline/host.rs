@@ -881,9 +881,10 @@ impl HostPipeline {
                 },
             )
         };
-        // The same code as bytes for the pipeline's name on disk, borrowed
-        // (a stage's DXIL runs to hundreds of kilobytes).
-        let dxil = |i: usize| code_slice(stages.get(i).and_then(|&(s, _, quad)| translation(s, quad)));
+        // The same code as bytes for the pipeline's name on disk, borrowed from
+        // `stage_dxil` (`Translated::host.dxil` is moved into the evictable DXIL
+        // slot, so reading `host.dxil` directly would hash an empty slice).
+        let dxil = |i: usize| code_slice(stage_dxil.get(i).and_then(Option::as_ref));
         if compute.is_some() {
             let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
                 // SAFETY: a borrowed pointer the description never releases.
@@ -1387,11 +1388,11 @@ fn mesh_pipeline(
     }
 }
 
-/// The bytes of a stage's shader code, borrowed from its translation (none
+/// The bytes of a stage's shader code, borrowed from `stage_dxil` (none
 /// for an absent stage): what [`HostPipeline::new`]'s `code` points the
 /// description at.
-fn code_slice(t: Option<&Translated>) -> &[u8] {
-    t.map_or(&[], |t| &t.host.dxil[..])
+fn code_slice(bytes: Option<&Arc<[u8]>>) -> &[u8] {
+    bytes.map_or(&[], |b| &b[..])
 }
 
 fn root_signature(
@@ -1526,6 +1527,8 @@ mod cache_tests {
             );
         }
         assert!(code_slice(None).is_empty());
+        let arc: Arc<[u8]> = Arc::from(vs.as_slice());
+        assert_eq!(code_slice(Some(&arc)), vs.as_slice());
     }
 
     /// A serialized root signature with `constants` root constants.
