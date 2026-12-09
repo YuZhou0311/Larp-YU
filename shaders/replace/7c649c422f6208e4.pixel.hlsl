@@ -199,8 +199,6 @@ void frag_main()
     float _622 = _620.y;
     float _623 = _620.z;
     float _624 = _620.w;
-    float4 _647 = CB4(0);
-    float _648 = _647.z;
     float4 _665 = CB4(656);
     float4 _685 = CB4(672);
     float4 _705 = CB4(688);
@@ -209,17 +207,11 @@ void frag_main()
     float _727 = _725.y;
     float _728 = _725.z;
     float _729 = _725.w;
-    precise float _28 = _647.w + 1.0f;
     precise float _29 = TEXCOORD.y - _685.w;
     float _737 = saturate(_29);
-    bool _738 = cb.Load(min(cb_base + 1040u, 2147483584u)) != 0u;
     precise float _30 = _726 * _737;
     precise float _31 = saturate(((_726 == 0.0f) || (_737 == 0.0f)) ? 0.0f : _30) - _705.w;
     float _744 = saturate(_31);
-    precise float _32 = _28 - heap_tex2d(min(_9.Load(((_499 + 1024u) >> 5u) << 2u), NULL_SLOT)).SampleLevel(_12, float2(TEXCOORD.x, TEXCOORD.y), 0.0f).x;
-    precise float _33 = 1.0f / _32;
-    precise float _34 = _648 * _33;
-    float _748 = ((_648 == 0.0f) || (_33 == 0.0f)) ? 0.0f : _34;
     float4 _760 = heap_tex2d(min(_9.Load(((_499 + 1216u) >> 5u) << 2u), NULL_SLOT)).Sample(_13, float2(TEXCOORD.x, TEXCOORD.y));
     float _761 = _760.x;
     float _762 = _760.y;
@@ -470,186 +462,6 @@ void frag_main()
     precise float _100 = 0.039999999105930328369140625f + _1412;
     precise float _101 = 1.0f / _100;
     precise float _102 = 0.039999999105930328369140625f * _101;
-    // Element 0 of the buffer at table B +0 (console 0x558 .x, 0x58c .xy: the same element twice) or row 0x3e0
-    // (.z 0x3e8 at 0x564, .w 0x3ec at 0x598), on 0x410 (_738): one read.
-    uint _1453;
-    uint _1498;
-    if (_738)
-    {
-        float4 b0 = heap_buf(min(_9.Load(_502), NULL_SLOT)).Load(0u);
-        _1453 = asuint(b0.x);
-        _1498 = asuint(b0.y);
-    }
-    else
-    {
-        float4 r3e0 = CB4(992);
-        _1453 = asuint(r3e0.z);
-        _1498 = asuint(r3e0.w);
-    }
-    float _1454 = asfloat(_1453);
-    float _1459 = saturate(_1454);
-    uint _1460 = asuint(_1459);
-    float _1499 = asfloat(_1498);
-    float _1504 = saturate(_1499);
-    uint _1505 = asuint(_1504);
-    uint _2153;
-    if (((_1505) | (_1460)) == 0u)
-    {
-        _2153 = asuint(TEXCOORD.z);
-    }
-    else
-    {
-        // Row 0x400 where 0x410 is not 0 (_738), else row 0x380 and dword 0x390: each read at two places of this
-        // branch (0x640, 0x6b8-0x734, 0x7a4, 0x810-0x88c; 0x664-0x678, 0x7d0-0x7f8), once here. The list word of
-        // the 1-D texture at table B +0x1c0 (console 0x6a8), sampled at 0x714 and 0x86c where 0x40c is 0, once.
-        uint _1707 = (((_499 + 448u) >> 5u) << 2u);
-        float4 r400 = 0.0f;
-        float4 r380 = 0.0f;
-        float r390 = 0.0f;
-        uint t1c0 = 0u;
-        if (_738)
-        {
-            r400 = CB4(1024);
-            if (asuint(r400.w) == 0u)
-            {
-                t1c0 = min(_9.Load(_1707), NULL_SLOT);
-            }
-        }
-        else
-        {
-            r380 = CB4(896);
-            r390 = CB1(912);
-        }
-        float4 _1532 = heap_tex2d(min(_9.Load(((_499 + 256u) >> 5u) << 2u), NULL_SLOT)).Sample(_13, float2(TEXCOORD.x, TEXCOORD.y));
-        float _1533 = _1532.x;
-        float _1534 = _1532.y;
-        float _1535 = _1532.z;
-        float3 _1558 = CB4(1072).xyz;
-        float _1559 = _1558.y;
-        float _1561 = _1558.z;
-        precise float _103 = _1392 * _1534;
-        float _1565 = (_1394 || (_1534 == 0.0f)) ? 0.0f : _103;
-        precise float _104 = _1392 * _1533;
-        precise float _105 = _1392 * _1535;
-        precise float _106 = 0.7153999805450439453125f * _1565;
-        float _1575 = mad(0.07209999859333038330078125f, (_1394 || (_1535 == 0.0f)) ? 0.0f : _105, mad(0.2125000059604644775390625f, (_1394 || (_1533 == 0.0f)) ? 0.0f : _104, (_1565 == 0.0f) ? 0.0f : _106));
-        float _1577 = min(_1575, _1559);
-        float _1590 = ((((asuint(_1575) & 2147483647u) > 2139095040u) || ((asuint(_1559) & 2147483647u) > 2139095040u)) || ((asuint(_1561) & 2147483647u) > 2139095040u)) ? min(_1577, _1561) : max(_1577, min(max(_1575, _1559), _1561));
-        uint _1667;
-        if (_738)
-        {
-            float _1653 = r400.x;
-            precise float _110 = 1.0f / max(9.9999999747524270787835121154785e-07f, _1590);
-            precise float _111 = _1653 * _110;
-            _1667 = asuint(log2(((_1653 == 0.0f) || (_110 == 0.0f)) ? 0.0f : _111));
-        }
-        else
-        {
-            float4 _1620 = r380;
-            precise float _107 = _1620.w + _1590;
-            float _1631 = log2(_107);
-            precise float _108 = _1620.z + mad(r390, _1590, -10.0f);
-            precise float _109 = 0.693147182464599609375f * _1631;
-            _1667 = asuint(mad(_1620.y, (_1631 == 0.0f) ? 0.0f : _109, _108));
-        }
-        float4 _1695 = CB4(1008);
-        float _1696 = _1695.x;
-        uint _1697 = asuint(_1696);
-        float _1698 = _1695.y;
-        uint _1699 = asuint(_1698);
-        float _1700 = _1695.z;
-        uint _1701 = asuint(_1700);
-        float _1702 = _1695.w;
-        uint _1703 = asuint(_1702);
-        uint _1832;
-        if (_738)
-        {
-            uint _1805;
-            if (asuint(r400.w) == 0u)
-            {
-                precise float _112 = _1698 - _1696;
-                float _1759 = asfloat(_1667);
-                float _1760 = min(_1759, _1696);
-                precise float _113 = 1.0f / _112;
-                precise float _114 = (((((_1667 & 2147483647u) > 2139095040u) || ((_1697 & 2147483647u) > 2139095040u)) || ((_1699 & 2147483647u) > 2139095040u)) ? min(_1760, _1698) : max(_1760, min(max(_1759, _1696), _1698))) - _1696;
-                precise float _115 = _114 * _113;
-                float4 _1787 = heap_tex1d(t1c0).SampleLevel(_13, ((_114 == 0.0f) || (_113 == 0.0f)) ? 0.0f : _115, 0.0f);
-                float _1788 = _1787.x;
-                float _1790 = min(_1788, _1700);
-                _1805 = asuint(((((asuint(_1788) & 2147483647u) > 2139095040u) || ((_1701 & 2147483647u) > 2139095040u)) || ((_1703 & 2147483647u) > 2139095040u)) ? min(_1790, _1702) : max(_1790, min(max(_1788, _1700), _1702)));
-            }
-            else
-            {
-                _1805 = asuint(r400.z);
-            }
-            _1832 = asuint(mad(r400.y, asfloat(_1805), asfloat(_1667)));
-        }
-        else
-        {
-            _1832 = _1667;
-        }
-        float4 _1860 = CB4(1056);
-        float _1861 = _1860.x;
-        float _1863 = _1860.y;
-        float _1865 = _1860.z;
-        float _1866 = _1860.w;
-        float _1872 = asfloat(_1832);
-        float _1873 = min(_1872, _1861);
-        bool _1881 = (asuint(_1861) & 2147483647u) > 2139095040u;
-        bool _1883 = (asuint(_1863) & 2147483647u) > 2139095040u;
-        float _1886 = ((((_1832 & 2147483647u) > 2139095040u) || _1881) || _1883) ? min(_1873, _1863) : max(_1873, min(max(_1872, _1861), _1863));
-        float _1893 = abs(_1886);
-        precise float _116 = _1866 * _1893;
-        bool _1894 = _1866 == 0.0f;
-        precise float _117 = _1865 + mad((_1894 || (_1893 == 0.0f)) ? 0.0f : _116, asfloat(((0.0f < _1886) || (0.0f > _1886)) ? (1065353216u | (2147483648u & asuint(_1886))) : 0u), _1886);
-        float _1902 = min(_117, _1861);
-        precise float _118 = (((((asuint(_117) & 2147483647u) > 2139095040u) || _1881) || _1883) ? min(_1902, _1863) : max(_1902, min(max(_117, _1861), _1863))) - TEXCOORD_1;
-        float _1912 = mad(_1459, _118, TEXCOORD_1);
-        uint _2108;
-        if (_738)
-        {
-            float _1975 = r400.x;
-            precise float _122 = 1.0f / max(9.9999999747524270787835121154785e-07f, _1412);
-            precise float _123 = _1975 * _122;
-            float _1987 = log2(((_1975 == 0.0f) || (_122 == 0.0f)) ? 0.0f : _123);
-            uint _2082;
-            if (asuint(r400.w) == 0u)
-            {
-                precise float _124 = _1698 - _1696;
-                float _2037 = min(_1987, _1696);
-                precise float _125 = 1.0f / _124;
-                precise float _126 = (((((asuint(_1987) & 2147483647u) > 2139095040u) || ((_1697 & 2147483647u) > 2139095040u)) || ((_1699 & 2147483647u) > 2139095040u)) ? min(_2037, _1698) : max(_2037, min(max(_1987, _1696), _1698))) - _1696;
-                precise float _127 = _126 * _125;
-                float4 _2064 = heap_tex1d(t1c0).SampleLevel(_13, ((_126 == 0.0f) || (_125 == 0.0f)) ? 0.0f : _127, 0.0f);
-                float _2065 = _2064.x;
-                float _2067 = min(_2065, _1700);
-                _2082 = asuint(((((asuint(_2065) & 2147483647u) > 2139095040u) || ((_1701 & 2147483647u) > 2139095040u)) || ((_1703 & 2147483647u) > 2139095040u)) ? min(_2067, _1702) : max(_2067, min(max(_2065, _1700), _1702)));
-            }
-            else
-            {
-                _2082 = asuint(r400.z);
-            }
-            _2108 = asuint(mad(r400.y, asfloat(_2082), _1987));
-        }
-        else
-        {
-            float4 _1941 = r380;
-            precise float _119 = _1941.w + _1412;
-            float _1951 = log2(_119);
-            precise float _120 = 0.693147182464599609375f * _1951;
-            precise float _121 = _1941.z + mad(r390, _1412, -10.0f);
-            _2108 = asuint(mad(_1941.y, (_1951 == 0.0f) ? 0.0f : _120, _121));
-        }
-        float _2109 = asfloat(_2108);
-        float _2110 = min(_2109, _1861);
-        float _2119 = ((((_2108 & 2147483647u) > 2139095040u) || _1881) || _1883) ? min(_2110, _1863) : max(_2110, min(max(_2109, _1861), _1863));
-        float _2131 = abs(_2119);
-        precise float _128 = _1866 * _2131;
-        precise float _129 = _1865 + mad((_1894 || (_2131 == 0.0f)) ? 0.0f : _128, asfloat(((0.0f < _2119) || (0.0f > _2119)) ? (1065353216u | (2147483648u & asuint(_2119))) : 0u), _2119);
-        float _2139 = min(_129, _1861);
-        precise float _130 = (((((asuint(_129) & 2147483647u) > 2139095040u) || _1881) || _1883) ? min(_2139, _1863) : max(_2139, min(max(_129, _1861), _1863))) - _1912;
-        _2153 = asuint(exp2(mad(_1504, _130, _1912)));
-    }
     uint _2334;
     uint _2335;
     uint _2336;
@@ -996,6 +808,13 @@ void frag_main()
         }
         else
         {
+            float4 _647 = CB4(0);
+            float _648 = _647.z;
+            precise float _28 = _647.w + 1.0f;
+            precise float _32 = _28 - heap_tex2d(min(_9.Load(((_499 + 1024u) >> 5u) << 2u), NULL_SLOT)).SampleLevel(_12, float2(TEXCOORD.x, TEXCOORD.y), 0.0f).x;
+            precise float _33 = 1.0f / _32;
+            precise float _34 = _648 * _33;
+            float _748 = ((_648 == 0.0f) || (_33 == 0.0f)) ? 0.0f : _34;
             float4 _3189 = heap_tex3d(min(_9.Load(((_499 + 768u) >> 5u) << 2u), NULL_SLOT)).SampleLevel(_13, float3(mad(0.96969699859619140625f, _3132, 0.01515151560306549072265625f), mad(0.96969699859619140625f, _3134, 0.01515151560306549072265625f), mad(0.96969699859619140625f, _3136, 0.01515151560306549072265625f)), 0.0f);
             float _3223 = asfloat(heap_bab(_3101).Load(20u + _3207));
             float _3231 = asfloat(heap_bab(_3101).Load(24u + _3207));
@@ -1059,6 +878,183 @@ void frag_main()
     }
     else
     {
+        // Local exposure weights sunk into draw-uniform `!_565` (only read by legacy filmic branch below).
+        bool _738 = cb.Load(min(cb_base + 1040u, 2147483584u)) != 0u;
+        uint _1453;
+        uint _1498;
+        if (_738)
+        {
+            float4 b0 = heap_buf(min(_9.Load(_502), NULL_SLOT)).Load(0u);
+            _1453 = asuint(b0.x);
+            _1498 = asuint(b0.y);
+        }
+        else
+        {
+            float4 r3e0 = CB4(992);
+            _1453 = asuint(r3e0.z);
+            _1498 = asuint(r3e0.w);
+        }
+        float _1454 = asfloat(_1453);
+        float _1459 = saturate(_1454);
+        uint _1460 = asuint(_1459);
+        float _1499 = asfloat(_1498);
+        float _1504 = saturate(_1499);
+        uint _1505 = asuint(_1504);
+        uint _2153;
+        if (((_1505) | (_1460)) == 0u)
+        {
+            _2153 = asuint(TEXCOORD.z);
+        }
+        else
+        {
+            uint _1707 = (((_499 + 448u) >> 5u) << 2u);
+            float4 r400 = 0.0f;
+            float4 r380 = 0.0f;
+            float r390 = 0.0f;
+            uint t1c0 = 0u;
+            if (_738)
+            {
+                r400 = CB4(1024);
+                if (asuint(r400.w) == 0u)
+                {
+                    t1c0 = min(_9.Load(_1707), NULL_SLOT);
+                }
+            }
+            else
+            {
+                r380 = CB4(896);
+                r390 = CB1(912);
+            }
+            float4 _1532 = heap_tex2d(min(_9.Load(((_499 + 256u) >> 5u) << 2u), NULL_SLOT)).Sample(_13, float2(TEXCOORD.x, TEXCOORD.y));
+            float _1533 = _1532.x;
+            float _1534 = _1532.y;
+            float _1535 = _1532.z;
+            float3 _1558 = CB4(1072).xyz;
+            float _1559 = _1558.y;
+            float _1561 = _1558.z;
+            precise float _103 = _1392 * _1534;
+            float _1565 = (_1394 || (_1534 == 0.0f)) ? 0.0f : _103;
+            precise float _104 = _1392 * _1533;
+            precise float _105 = _1392 * _1535;
+            precise float _106 = 0.7153999805450439453125f * _1565;
+            float _1575 = mad(0.07209999859333038330078125f, (_1394 || (_1535 == 0.0f)) ? 0.0f : _105, mad(0.2125000059604644775390625f, (_1394 || (_1533 == 0.0f)) ? 0.0f : _104, (_1565 == 0.0f) ? 0.0f : _106));
+            float _1577 = min(_1575, _1559);
+            float _1590 = ((((asuint(_1575) & 2147483647u) > 2139095040u) || ((asuint(_1559) & 2147483647u) > 2139095040u)) || ((asuint(_1561) & 2147483647u) > 2139095040u)) ? min(_1577, _1561) : max(_1577, min(max(_1575, _1559), _1561));
+            uint _1667;
+            if (_738)
+            {
+                float _1653 = r400.x;
+                precise float _110 = 1.0f / max(9.9999999747524270787835121154785e-07f, _1590);
+                precise float _111 = _1653 * _110;
+                _1667 = asuint(log2(((_1653 == 0.0f) || (_110 == 0.0f)) ? 0.0f : _111));
+            }
+            else
+            {
+                float4 _1620 = r380;
+                precise float _107 = _1620.w + _1590;
+                float _1631 = log2(_107);
+                precise float _108 = _1620.z + mad(r390, _1590, -10.0f);
+                precise float _109 = 0.693147182464599609375f * _1631;
+                _1667 = asuint(mad(_1620.y, (_1631 == 0.0f) ? 0.0f : _109, _108));
+            }
+            float4 _1695 = CB4(1008);
+            float _1696 = _1695.x;
+            uint _1697 = asuint(_1696);
+            float _1698 = _1695.y;
+            uint _1699 = asuint(_1698);
+            float _1700 = _1695.z;
+            uint _1701 = asuint(_1700);
+            float _1702 = _1695.w;
+            uint _1703 = asuint(_1702);
+            uint _1832;
+            if (_738)
+            {
+                uint _1805;
+                if (asuint(r400.w) == 0u)
+                {
+                    precise float _112 = _1698 - _1696;
+                    float _1759 = asfloat(_1667);
+                    float _1760 = min(_1759, _1696);
+                    precise float _113 = 1.0f / _112;
+                    precise float _114 = (((((_1667 & 2147483647u) > 2139095040u) || ((_1697 & 2147483647u) > 2139095040u)) || ((_1699 & 2147483647u) > 2139095040u)) ? min(_1760, _1698) : max(_1760, min(max(_1759, _1696), _1698))) - _1696;
+                    precise float _115 = _114 * _113;
+                    float4 _1787 = heap_tex1d(t1c0).SampleLevel(_13, ((_114 == 0.0f) || (_113 == 0.0f)) ? 0.0f : _115, 0.0f);
+                    float _1788 = _1787.x;
+                    float _1790 = min(_1788, _1700);
+                    _1805 = asuint(((((asuint(_1788) & 2147483647u) > 2139095040u) || ((_1701 & 2147483647u) > 2139095040u)) || ((_1703 & 2147483647u) > 2139095040u)) ? min(_1790, _1702) : max(_1790, min(max(_1788, _1700), _1702)));
+                }
+                else
+                {
+                    _1805 = asuint(r400.z);
+                }
+                _1832 = asuint(mad(r400.y, asfloat(_1805), asfloat(_1667)));
+            }
+            else
+            {
+                _1832 = _1667;
+            }
+            float4 _1860 = CB4(1056);
+            float _1861 = _1860.x;
+            float _1863 = _1860.y;
+            float _1865 = _1860.z;
+            float _1866 = _1860.w;
+            float _1872 = asfloat(_1832);
+            float _1873 = min(_1872, _1861);
+            bool _1881 = (asuint(_1861) & 2147483647u) > 2139095040u;
+            bool _1883 = (asuint(_1863) & 2147483647u) > 2139095040u;
+            float _1886 = ((((_1832 & 2147483647u) > 2139095040u) || _1881) || _1883) ? min(_1873, _1863) : max(_1873, min(max(_1872, _1861), _1863));
+            float _1893 = abs(_1886);
+            precise float _116 = _1866 * _1893;
+            bool _1894 = _1866 == 0.0f;
+            precise float _117 = _1865 + mad((_1894 || (_1893 == 0.0f)) ? 0.0f : _116, asfloat(((0.0f < _1886) || (0.0f > _1886)) ? (1065353216u | (2147483648u & asuint(_1886))) : 0u), _1886);
+            float _1902 = min(_117, _1861);
+            precise float _118 = (((((asuint(_117) & 2147483647u) > 2139095040u) || _1881) || _1883) ? min(_1902, _1863) : max(_1902, min(max(_117, _1861), _1863))) - TEXCOORD_1;
+            float _1912 = mad(_1459, _118, TEXCOORD_1);
+            uint _2108;
+            if (_738)
+            {
+                float _1975 = r400.x;
+                precise float _122 = 1.0f / max(9.9999999747524270787835121154785e-07f, _1412);
+                precise float _123 = _1975 * _122;
+                float _1987 = log2(((_1975 == 0.0f) || (_122 == 0.0f)) ? 0.0f : _123);
+                uint _2082;
+                if (asuint(r400.w) == 0u)
+                {
+                    precise float _124 = _1698 - _1696;
+                    float _2037 = min(_1987, _1696);
+                    precise float _125 = 1.0f / _124;
+                    precise float _126 = (((((asuint(_1987) & 2147483647u) > 2139095040u) || ((_1697 & 2147483647u) > 2139095040u)) || ((_1699 & 2147483647u) > 2139095040u)) ? min(_2037, _1698) : max(_2037, min(max(_1987, _1696), _1698))) - _1696;
+                    precise float _127 = _126 * _125;
+                    float4 _2064 = heap_tex1d(t1c0).SampleLevel(_13, ((_126 == 0.0f) || (_125 == 0.0f)) ? 0.0f : _127, 0.0f);
+                    float _2065 = _2064.x;
+                    float _2067 = min(_2065, _1700);
+                    _2082 = asuint(((((asuint(_2065) & 2147483647u) > 2139095040u) || ((_1701 & 2147483647u) > 2139095040u)) || ((_1703 & 2147483647u) > 2139095040u)) ? min(_2067, _1702) : max(_2067, min(max(_2065, _1700), _1702)));
+                }
+                else
+                {
+                    _2082 = asuint(r400.z);
+                }
+                _2108 = asuint(mad(r400.y, asfloat(_2082), _1987));
+            }
+            else
+            {
+                float4 _1941 = r380;
+                precise float _119 = _1941.w + _1412;
+                float _1951 = log2(_119);
+                precise float _120 = 0.693147182464599609375f * _1951;
+                precise float _121 = _1941.z + mad(r390, _1412, -10.0f);
+                _2108 = asuint(mad(_1941.y, (_1951 == 0.0f) ? 0.0f : _120, _121));
+            }
+            float _2109 = asfloat(_2108);
+            float _2110 = min(_2109, _1861);
+            float _2119 = ((((_2108 & 2147483647u) > 2139095040u) || _1881) || _1883) ? min(_2110, _1863) : max(_2110, min(max(_2109, _1861), _1863));
+            float _2131 = abs(_2119);
+            precise float _128 = _1866 * _2131;
+            precise float _129 = _1865 + mad((_1894 || (_2131 == 0.0f)) ? 0.0f : _128, asfloat(((0.0f < _2119) || (0.0f > _2119)) ? (1065353216u | (2147483648u & asuint(_2119))) : 0u), _2119);
+            float _2139 = min(_129, _1861);
+            precise float _130 = (((((asuint(_129) & 2147483647u) > 2139095040u) || _1881) || _1883) ? min(_2139, _1863) : max(_2139, min(max(_129, _1861), _1863))) - _1912;
+            _2153 = asuint(exp2(mad(_1504, _130, _1912)));
+        }
         uint _2345 = min(_9.Load(((_499 + 32u) >> 5u) << 2u), NULL_SLOT);
         float4 _2349 = heap_buf(_2345).Load(0u);
         float _2350 = _2349.x;
@@ -1251,35 +1247,41 @@ void frag_main()
         _3783 = (0.003130800090730190277099609375f > _3742) ? asuint((_3744 || (_3742 == 0.0f)) ? 0.0f : _276) : asuint(mad(exp2((_3749 || (_3743 == 0.0f)) ? 0.0f : _274), _3735, _277));
     }
     float _3784 = asfloat(_3781);
-    precise float _278 = 0.514900028705596923828125f * _3784;
-    precise float _279 = 0.265399992465972900390625f * _3784;
-    precise float _280 = 0.02480000071227550506591796875f * _3784;
-    float4 _3816 = CB4(1104);
-    float _3820 = _3816.w;
     float2 _3830 = CB4(1120).xy;
     float _3833 = asfloat(_3782);
     float4 _3852 = CB4(1152);
     float _3855 = _3852.z;
     float _3856 = _3852.w;
     float _3858 = asfloat(_3783);
-    float _3859 = mad(0.1606999933719635009765625f, _3858, mad(0.324400007724761962890625f, _3833, _278));
-    float _3861 = mad(0.06419999897480010986328125f, _3858, mad(0.67040002346038818359375f, _3833, _279));
-    float _3863 = mad(0.85039997100830078125f, _3858, mad(0.1247999966144561767578125f, _3833, _280));
-    float _3875 = max_zero(_3861);
-    precise float _281 = 1.0f / max(0.00999999977648258209228515625f, _3859);
-    precise float _282 = (max_zero(_3863)) + _3875;
     float _3881 = saturate(mad((_101 == 0.0f) ? 0.0f : _102, _3830.x, _3830.y));
-    float _3884 = mad(mad(_282, _281, 1.0f), 1.33000004291534423828125f, -1.67999994754791259765625f);
-    precise float _283 = _3884 * _3875;
-    float _3888 = ((_3884 == 0.0f) || (_3875 == 0.0f)) ? 0.0f : _283;
-    precise float _284 = _3820 * _3888;
-    float _3892 = ((_3820 == 0.0f) || (_3888 == 0.0f)) ? 0.0f : _284;
-    precise float _285 = (-0.0f) - _3784;
-    precise float _286 = (-0.0f) - _3833;
-    precise float _287 = (-0.0f) - _3858;
-    float _3896 = mad(mad(_3892, _3816.x, _285), _3881, _3784);
-    float _3898 = mad(mad(_3892, _3816.y, _286), _3881, _3833);
-    float _3900 = mad(mad(_3892, _3816.z, _287), _3881, _3858);
+    float _3896 = _3784;
+    float _3898 = _3833;
+    float _3900 = _3858;
+    if (_3881 > 0.0f)
+    {
+        precise float _278 = 0.514900028705596923828125f * _3784;
+        precise float _279 = 0.265399992465972900390625f * _3784;
+        precise float _280 = 0.02480000071227550506591796875f * _3784;
+        float4 _3816 = CB4(1104);
+        float _3820 = _3816.w;
+        float _3859 = mad(0.1606999933719635009765625f, _3858, mad(0.324400007724761962890625f, _3833, _278));
+        float _3861 = mad(0.06419999897480010986328125f, _3858, mad(0.67040002346038818359375f, _3833, _279));
+        float _3863 = mad(0.85039997100830078125f, _3858, mad(0.1247999966144561767578125f, _3833, _280));
+        float _3875 = max_zero(_3861);
+        precise float _281 = 1.0f / max(0.00999999977648258209228515625f, _3859);
+        precise float _282 = (max_zero(_3863)) + _3875;
+        float _3884 = mad(mad(_282, _281, 1.0f), 1.33000004291534423828125f, -1.67999994754791259765625f);
+        precise float _283 = _3884 * _3875;
+        float _3888 = ((_3884 == 0.0f) || (_3875 == 0.0f)) ? 0.0f : _283;
+        precise float _284 = _3820 * _3888;
+        float _3892 = ((_3820 == 0.0f) || (_3888 == 0.0f)) ? 0.0f : _284;
+        precise float _285 = (-0.0f) - _3784;
+        precise float _286 = (-0.0f) - _3833;
+        precise float _287 = (-0.0f) - _3858;
+        _3896 = mad(mad(_3892, _3816.x, _285), _3881, _3784);
+        _3898 = mad(mad(_3892, _3816.y, _286), _3881, _3833);
+        _3900 = mad(mad(_3892, _3816.z, _287), _3881, _3858);
+    }
     uint _3972;
     uint _3973;
     uint _3974;

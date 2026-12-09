@@ -122,13 +122,11 @@ PSOutput main(PSInput input)
     }
 
     const float4 r310 = CB4(784);
-    const float4 r000 = CB4(0);
-    const bool flag_410 = cb.Load(cb_base + 1040u) != 0u;
 
-    // Depth (B +0x400), scene color (B +0x4c0), and overlay premultiplied-alpha composite (B +0x140).
-    const float depth_raw = heap_tex2d(table_slot(tableB, 1024u)).SampleLevel(_12, uv, 0.0f).x;
-    const float linear_depth = r000.z / ((r000.w + 1.0f) - depth_raw);
-
+    // Scene color (B +0x4c0) and overlay premultiplied-alpha composite (B +0x140).
+    // Depth (B +0x400) & CB row 0x000 are deferred to the depth-stratified secondary LUT branch
+    // inside `use_aces` (only reader of `linear_depth`), saving 8.29M full-4K depth samples/frame
+    // whenever secondary depth LUTs are disabled or on the non-ACES path.
     const float3 scene_rgb = heap_tex2d(table_slot(tableB, 1216u)).Sample(_13, uv).xyz;
     const float4 over_rgba = heap_tex2d(table_slot(tableB, 320u)).SampleLevel(_14, uv, 0.0f);
     const float3 base_rgb = mad(1.0f - over_rgba.w, scene_rgb, over_rgba.xyz);
@@ -216,98 +214,6 @@ PSOutput main(PSInput input)
                                0.7153999805450439453125f *    rgb.y));
     const float luma_inv = 0.039999999105930328369140625f / (0.039999999105930328369140625f + luma_exp);
 
-    // Local exposure weights (B +0 typed buffer or row 0x3e0.zw).
-    float2 local_w;
-    if (flag_410)
-    {
-        local_w = heap_buf(table_slot(tableB, 0u)).Load(0u).xy;
-    }
-    else
-    {
-        local_w = CB4(992).zw;
-    }
-    local_w = saturate(local_w);
-
-    float local_exp = input.tc0.z;
-    if ((asuint(local_w.x) | asuint(local_w.y)) != 0u)
-    {
-        float4 r400 = 0.0f;
-        float4 r380 = 0.0f;
-        float  r390 = 0.0f;
-        uint   slot_1c0 = 0u;
-        if (flag_410)
-        {
-            r400 = CB4(1024);
-            if (asuint(r400.w) == 0u)
-                slot_1c0 = table_slot(tableB, 448u);
-        }
-        else
-        {
-            r380 = CB4(896);
-            r390 = CB1(912);
-        }
-
-        const float3 blur_rgb = heap_tex2d(table_slot(tableB, 256u)).Sample(_13, uv).xyz * exposure_mul;
-        const float3 r430 = CB4(1072).xyz;
-        const float blur_luma = mad(0.07209999859333038330078125f, blur_rgb.z,
-                                mad(0.2125000059604644775390625f,  blur_rgb.x,
-                                    0.7153999805450439453125f *    blur_rgb.y));
-        const float blur_clamped = med3f(blur_luma, r430.y, r430.z);
-
-        const float4 r3f0 = CB4(1008);
-        const float4 r420 = CB4(1056);
-
-        float ev_blur;
-        if (flag_410)
-        {
-            ev_blur = log2(r400.x / max(9.9999999747524270787835121154785e-07f, blur_clamped));
-            float adj;
-            if (asuint(r400.w) == 0u)
-            {
-                const float u = (med3f(ev_blur, r3f0.x, r3f0.y) - r3f0.x) / (r3f0.y - r3f0.x);
-                adj = med3f(heap_tex1d(slot_1c0).SampleLevel(_13, u, 0.0f).x, r3f0.z, r3f0.w);
-            }
-            else
-            {
-                adj = r400.z;
-            }
-            ev_blur = mad(r400.y, adj, ev_blur);
-        }
-        else
-        {
-            ev_blur = mad(r380.y, 0.693147182464599609375f * log2(r380.w + blur_clamped),
-                          r380.z + mad(r390, blur_clamped, -10.0f));
-        }
-        const float b0 = med3f(ev_blur, r420.x, r420.y);
-        const float b1 = med3f(r420.z + mad(r420.w * abs(b0), signf(b0), b0), r420.x, r420.y);
-        const float ev_mid = mad(local_w.x, b1 - input.tc1, input.tc1);
-
-        float ev_pix;
-        if (flag_410)
-        {
-            ev_pix = log2(r400.x / max(9.9999999747524270787835121154785e-07f, luma_exp));
-            float adj;
-            if (asuint(r400.w) == 0u)
-            {
-                const float u = (med3f(ev_pix, r3f0.x, r3f0.y) - r3f0.x) / (r3f0.y - r3f0.x);
-                adj = med3f(heap_tex1d(slot_1c0).SampleLevel(_13, u, 0.0f).x, r3f0.z, r3f0.w);
-            }
-            else
-            {
-                adj = r400.z;
-            }
-            ev_pix = mad(r400.y, adj, ev_pix);
-        }
-        else
-        {
-            ev_pix = mad(r380.y, 0.693147182464599609375f * log2(r380.w + luma_exp),
-                         r380.z + mad(r390, luma_exp, -10.0f));
-        }
-        const float p0 = med3f(ev_pix, r420.x, r420.y);
-        const float p1 = med3f(r420.z + mad(r420.w * abs(p0), signf(p0), p0), r420.x, r420.y);
-        local_exp = exp2(mad(local_w.y, p1 - ev_mid, ev_mid));
-    }
-
     // Apply radial vignette tint (row 0x260.xyz).
     if (asuint(r260.w) != 0u)
     {
@@ -392,6 +298,10 @@ PSOutput main(PSInput input)
         ByteAddressBuffer b60 = load_raw_view(table_word(tableB, 96u), b60_base);
         if (int(b60.Load(b60_base)) >= 1)
         {
+            const float4 r000 = CB4(0);
+            const float depth_raw = heap_tex2d(table_slot(tableB, 1024u)).SampleLevel(_12, uv, 0.0f).x;
+            const float linear_depth = r000.z / ((r000.w + 1.0f) - depth_raw);
+
             const float3 lut_uv1 = mad(0.96969699859619140625f, lut_col, 0.01515151560306549072265625f);
             const float3 lut1 = heap_tex3d(table_slot(tableB, 768u)).SampleLevel(_13, lut_uv1, 0.0f).xyz;
             const float4 p0 = asfloat(b60.Load4(b60_base + 16u));
@@ -429,6 +339,100 @@ PSOutput main(PSInput input)
     }
     else
     {
+        // Local exposure weights (B +0 typed buffer or row 0x3e0.zw): sunk into `!use_aces` (draw-uniform)
+        // since `local_exp` is read exclusively by the legacy rational filmic tonemapper below.
+        const bool flag_410 = cb.Load(cb_base + 1040u) != 0u;
+        float2 local_w;
+        if (flag_410)
+        {
+            local_w = heap_buf(table_slot(tableB, 0u)).Load(0u).xy;
+        }
+        else
+        {
+            local_w = CB4(992).zw;
+        }
+        local_w = saturate(local_w);
+
+        float local_exp = input.tc0.z;
+        if ((asuint(local_w.x) | asuint(local_w.y)) != 0u)
+        {
+            float4 r400 = 0.0f;
+            float4 r380 = 0.0f;
+            float  r390 = 0.0f;
+            uint   slot_1c0 = 0u;
+            if (flag_410)
+            {
+                r400 = CB4(1024);
+                if (asuint(r400.w) == 0u)
+                    slot_1c0 = table_slot(tableB, 448u);
+            }
+            else
+            {
+                r380 = CB4(896);
+                r390 = CB1(912);
+            }
+
+            const float3 blur_rgb = heap_tex2d(table_slot(tableB, 256u)).Sample(_13, uv).xyz * exposure_mul;
+            const float3 r430 = CB4(1072).xyz;
+            const float blur_luma = mad(0.07209999859333038330078125f, blur_rgb.z,
+                                    mad(0.2125000059604644775390625f,  blur_rgb.x,
+                                        0.7153999805450439453125f *    blur_rgb.y));
+            const float blur_clamped = med3f(blur_luma, r430.y, r430.z);
+
+            const float4 r3f0 = CB4(1008);
+            const float4 r420 = CB4(1056);
+
+            float ev_blur;
+            if (flag_410)
+            {
+                ev_blur = log2(r400.x / max(9.9999999747524270787835121154785e-07f, blur_clamped));
+                float adj;
+                if (asuint(r400.w) == 0u)
+                {
+                    const float u = (med3f(ev_blur, r3f0.x, r3f0.y) - r3f0.x) / (r3f0.y - r3f0.x);
+                    adj = med3f(heap_tex1d(slot_1c0).SampleLevel(_13, u, 0.0f).x, r3f0.z, r3f0.w);
+                }
+                else
+                {
+                    adj = r400.z;
+                }
+                ev_blur = mad(r400.y, adj, ev_blur);
+            }
+            else
+            {
+                ev_blur = mad(r380.y, 0.693147182464599609375f * log2(r380.w + blur_clamped),
+                              r380.z + mad(r390, blur_clamped, -10.0f));
+            }
+            const float b0 = med3f(ev_blur, r420.x, r420.y);
+            const float b1 = med3f(r420.z + mad(r420.w * abs(b0), signf(b0), b0), r420.x, r420.y);
+            const float ev_mid = mad(local_w.x, b1 - input.tc1, input.tc1);
+
+            float ev_pix;
+            if (flag_410)
+            {
+                ev_pix = log2(r400.x / max(9.9999999747524270787835121154785e-07f, luma_exp));
+                float adj;
+                if (asuint(r400.w) == 0u)
+                {
+                    const float u = (med3f(ev_pix, r3f0.x, r3f0.y) - r3f0.x) / (r3f0.y - r3f0.x);
+                    adj = med3f(heap_tex1d(slot_1c0).SampleLevel(_13, u, 0.0f).x, r3f0.z, r3f0.w);
+                }
+                else
+                {
+                    adj = r400.z;
+                }
+                ev_pix = mad(r400.y, adj, ev_pix);
+            }
+            else
+            {
+                ev_pix = mad(r380.y, 0.693147182464599609375f * log2(r380.w + luma_exp),
+                             r380.z + mad(r390, luma_exp, -10.0f));
+            }
+            const float p0 = med3f(ev_pix, r420.x, r420.y);
+            const float p1 = med3f(r420.z + mad(r420.w * abs(p0), signf(p0), p0), r420.x, r420.y);
+            local_exp = exp2(mad(local_w.y, p1 - ev_mid, ev_mid));
+        }
+
         // Legacy rational filmic tonemapper (B +0x20 typed buffer elements 0 & 1).
         Buffer<float4> tm_buf = heap_buf(table_slot(tableB, 32u));
         const float4 tm0 = tm_buf.Load(0u);
@@ -472,16 +476,19 @@ PSOutput main(PSInput input)
             (graded.z < 0.003130800090730190277099609375f) ? lin_part.z : pow_part.z);
     }
 
-    // Night / scotopic tint (rows 0x450, 0x460).
-    const float4 r450 = CB4(1104);
+    // Night / scotopic tint (rows 0x450, 0x460). Guarded by `scot_w > 0` so daylight pixels skip CB4(1104) + LMS math.
     const float2 r460 = CB4(1120).xy;
     const float4 r480 = CB4(1152);
-    const float scot_r = mad(0.1606999933719635009765625f, graded.z, mad(0.324400007724761962890625f, graded.y, 0.514900028705596923828125f * graded.x));
-    const float scot_g = max_zero(mad(0.06419999897480010986328125f, graded.z, mad(0.67040002346038818359375f, graded.y, 0.265399992465972900390625f * graded.x)));
-    const float scot_b = max_zero(mad(0.85039997100830078125f, graded.z, mad(0.1247999966144561767578125f, graded.y, 0.02480000071227550506591796875f * graded.x)));
     const float scot_w = saturate(mad(luma_inv, r460.x, r460.y));
-    const float scot_s = r450.w * (mad(mad(scot_b + scot_g, 1.0f / max(0.00999999977648258209228515625f, scot_r), 1.0f), 1.33000004291534423828125f, -1.67999994754791259765625f) * scot_g);
-    graded = mad(mad(scot_s, r450.xyz, -graded), scot_w, graded);
+    if (scot_w > 0.0f)
+    {
+        const float4 r450 = CB4(1104);
+        const float scot_r = mad(0.1606999933719635009765625f, graded.z, mad(0.324400007724761962890625f, graded.y, 0.514900028705596923828125f * graded.x));
+        const float scot_g = max_zero(mad(0.06419999897480010986328125f, graded.z, mad(0.67040002346038818359375f, graded.y, 0.265399992465972900390625f * graded.x)));
+        const float scot_b = max_zero(mad(0.85039997100830078125f, graded.z, mad(0.1247999966144561767578125f, graded.y, 0.02480000071227550506591796875f * graded.x)));
+        const float scot_s = r450.w * (mad(mad(scot_b + scot_g, 1.0f / max(0.00999999977648258209228515625f, scot_r), 1.0f), 1.33000004291534423828125f, -1.67999994754791259765625f) * scot_g);
+        graded = mad(mad(scot_s, r450.xyz, -graded), scot_w, graded);
+    }
 
     // Optional warped lens / screen overlay (B +0x420, rows 0x480/0x490).
     if (asuint(r480.w) != 0u)
