@@ -112,9 +112,11 @@ PSOutput main(PSInput input)
     uint idxOff = ud[3].z;
 
     // Interleaved Gradient Noise temporal dither + early Kill #1 (vertex fade)
+    // Coalesce distance-fade params (+1512/+1516) and IGN frame_idx (+1520) into one Load3.
     RawView v_a6e0 = open_raw(tableA, 1760u);
     ByteAddressBuffer b_a6e0 = ResourceDescriptorHeap[v_a6e0.slot];
-    float f_idx = float((raw_load1(b_a6e0, v_a6e0.shift, 1520u) + 9u) & 63u);
+    uint3 a6e0_df_frm = raw_load3(b_a6e0, v_a6e0.shift, 1512u);
+    float f_idx = float((a6e0_df_frm.z + 9u) & 63u);
 
     float px = mad(5.588237762451172f, f_idx, input.pos.x);
     float py = mad(5.588237762451172f, f_idx, input.pos.y);
@@ -135,7 +137,7 @@ PSOutput main(PSInput input)
     // Kill #2 (distance fade) before bindless slot fetch & texture sampling
     if (dist_fade_flag != 0u)
     {
-        float2 dist_params = asfloat(raw_load2(b_a6e0, v_a6e0.shift, 1512u));
+        float2 dist_params = asfloat(a6e0_df_frm.xy);
         float df = saturate((input.pos.w - dist_params.x) * dist_params.y);
         if (dither > df)
             discard;
@@ -189,11 +191,9 @@ PSOutput main(PSInput input)
     float oct_t  = saturate(-oct_nz);
     float oct_nx = ((0.0f <= oct_u) ? -oct_t : oct_t) + oct_u;
     float oct_ny = ((0.0f <= oct_v) ? -oct_t : oct_t) + oct_v;
+    // len2 >= 1/3 for all finite (oct_u, oct_v), so oct_inv is strictly finite in (0, sqrt(3)].
     float oct_inv = rsqrt(mad(oct_nz, oct_nz, mad(oct_nx, oct_nx, oct_ny * oct_ny)));
-    float3 blend_n = float3(
-        mul_legacy(oct_nx, oct_inv),
-        mul_legacy(oct_ny, oct_inv),
-        mul_legacy(oct_nz, oct_inv));
+    float3 blend_n = float3(oct_nx, oct_ny, oct_nz) * oct_inv;
 
     // Reconstruct tangent-space basis (preserve exact f16 quantization of console inputs)
     float3 N_in = f16tof32(f32tof16(input.tc1.xyz));

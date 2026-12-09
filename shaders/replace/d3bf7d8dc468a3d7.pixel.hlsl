@@ -140,6 +140,43 @@ PSOutput main(PSInput input)
     uint   c_98    = c_98_a4.x;
     float  c_9c    = asfloat(c_98_a4.y);
     float2 c_a0a4  = asfloat(c_98_a4.zw);
+    float3 c_84    = asfloat(b_c0.Load3(min(v_c0.shift + 132u, MAX_BYTE))); // +0x84, +0x88, +0x8c
+
+    // Coalesce per-frame distance-fade params (+1512/+1516) and IGN frame_idx (+1520) into one Load3.
+    RawView v_a6e0 = open_raw(tableA, 1760u);
+    ByteAddressBuffer b_a6e0 = ResourceDescriptorHeap[v_a6e0.slot];
+    uint3 a6e0_df_frm = raw_load3(b_a6e0, v_a6e0.shift, 1512u);
+    uint  frame_idx   = a6e0_df_frm.z;
+
+    // Wave-uniform early-out for fully transparent foliage card warps (albedo.w == 0 on all active lanes).
+    if (WaveActiveAllTrue(albedo.w == 0.0f) && isfinite(c_84.z))
+    {
+        int   seed_base = int(10.0f * uv.y);
+        uint  ign_idx0  = (frame_idx + (((uint)seed_base << 4u) | 9u)) & 63u;
+        float f_seed0   = float(ign_idx0);
+        float ign_x0    = mad(asfloat(0x40b2d2d8u), f_seed0, input.pos.x);
+        float ign_y0    = mad(asfloat(0x40b2d2d8u), f_seed0, input.pos.y);
+        float ign0      = frac_rdna(asfloat(0x4253ee82u) * frac_rdna(mad(asfloat(0x3d897143u), ign_x0, asfloat(0x3bbf4590u) * ign_y0)));
+        bool  kill_lane = (ign0 > 0.0f);
+        if (c_98 != 0u)
+        {
+            float2 df0      = asfloat(a6e0_df_frm.xy);
+            float  df_t0    = saturate(df0.y * (input.pos.w - df0.x));
+            float  df_t30   = (df_t0 * df_t0) * df_t0;
+            int    seed_df  = int(df_t30 * float(seed_base));
+            uint   ign_idx1 = (frame_idx + (((uint)seed_df << 4u) | 9u)) & 63u;
+            float  f_seed1  = float(ign_idx1);
+            float  ign_x1   = mad(asfloat(0x40b2d2d8u), f_seed1, input.pos.x);
+            float  ign_y1   = mad(asfloat(0x40b2d2d8u), f_seed1, input.pos.y);
+            float  ign1     = frac_rdna(asfloat(0x4253ee82u) * frac_rdna(mad(asfloat(0x3d897143u), ign_x1, asfloat(0x3bbf4590u) * ign_y1)));
+            kill_lane = kill_lane && (ign1 > 0.0f);
+        }
+        if (WaveActiveAllTrue(kill_lane))
+        {
+            discard;
+            return (PSOutput)0;
+        }
+    }
 
     // Kill #1: grazing-angle Fresnel alpha cutout (deduplicated from two identical uniform branches)
     if (c_a0a4.x != 0.0f || c_9c != 0.0f)
@@ -178,8 +215,6 @@ PSOutput main(PSInput input)
             discard;
     }
 
-    float3 c_84 = asfloat(b_c0.Load3(min(v_c0.shift + 132u, MAX_BYTE))); // +0x84, +0x88, +0x8c
-
     // Object -> volume list lookup: B +0x60[+0x14] -> A +0xb20[obj*48+36] & 0xffff -> A +0x320[id*76]
     RawView v_b60 = open_raw(tableB, 96u);
     ByteAddressBuffer b_b60 = ResourceDescriptorHeap[v_b60.slot];
@@ -196,23 +231,19 @@ PSOutput main(PSInput input)
 
     // Hoisted Distance Fade + IGN + Kill #2 bounds BEFORE 3D Voxel-Bitfield AO, raymarch shadow,
     // and normal/ORM sampling.
-    RawView v_a6e0 = open_raw(tableA, 1760u);
-    ByteAddressBuffer b_a6e0 = ResourceDescriptorHeap[v_a6e0.slot];
-
     int   seed_i    = int(10.0f * uv.y);
     bool  dist_fade = ((vol_list_flags & 2u) == 0u) && (c_98 != 0u);
     float df_t      = 1.0f;
     float df_t3     = 1.0f;
     if (dist_fade)
     {
-        float2 df   = asfloat(raw_load2(b_a6e0, v_a6e0.shift, 1512u));
+        float2 df   = asfloat(a6e0_df_frm.xy);
         df_t        = saturate(df.y * (input.pos.w - df.x));
         float df_t2 = df_t * df_t;
         df_t3       = df_t2 * df_t;
         seed_i      = int(df_t3 * float(seed_i));
     }
 
-    uint  frame_idx = raw_load1(b_a6e0, v_a6e0.shift, 1520u);
     uint  ign_idx   = (frame_idx + (((uint)seed_i << 4u) | 9u)) & 63u;
     float f_seed    = float(ign_idx);
     float ign_x     = mad(asfloat(0x40b2d2d8u), f_seed, input.pos.x);
