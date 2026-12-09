@@ -324,6 +324,9 @@ pub fn w32_barrier_opt() -> bool {
 ///   512 merges contiguous provably non-wrapping scalar `rawBufferLoad.f32`
 ///   calls into wide loads.
 ///   1024 native SM 6.2 16-bit float ops where the host supports them.
+///   2048 dominated cross-block raw SRV load reuse across write- and barrier-free regions.
+///   4096 intra-block backward elision of dead-when-false masked selects (Wave32).
+///   8192 hoists shared uniform heap handles across sibling branches to their LCA.
 ///
 /// Part of the translation: the shader cache keys on it (`larp-gpu`'s
 /// does).

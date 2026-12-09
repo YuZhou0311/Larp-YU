@@ -1064,28 +1064,78 @@ fn read_late(late: &Late, by_drain: bool) {
     }
 }
 
-/// Hands `late` to the texture thread, started at the first one. Without
-/// the thread the drain reads it.
+/// Worker count for background texture detiling: scales conservatively with
+/// host logical CPUs (`(logical / 8 + 1).min(4)`):
+/// - `1..=7` logical CPUs: `1` worker
+/// - `8..=15` logical CPUs (e.g. 6C/12T): `2` workers
+/// - `16..=23` logical CPUs: `3` workers
+/// - `24+` logical CPUs: `4` workers
+const fn texture_worker_count(logical_cpus: usize) -> usize {
+    let scaled = logical_cpus / 8 + 1;
+    if scaled > 4 { 4 } else { scaled }
+}
+
+/// Hands `late` to the background texture worker pool, started at the first
+/// event. Without workers the drain reads it inline.
 fn send_late(late: &Arc<Late>) {
-    static THREAD: OnceLock<Option<Mutex<std::sync::mpsc::Sender<Arc<Late>>>>> = OnceLock::new();
-    let thread = THREAD.get_or_init(|| {
-        let (send, receive) = std::sync::mpsc::channel::<Arc<Late>>();
-        let work = move || {
-            crate::host::frame_thread();
-            for late in receive {
-                read_late(&late, false);
-            }
-        };
-        match std::thread::Builder::new().name("larp-textures".into()).spawn(work) {
-            Ok(_) => Some(Mutex::new(send)),
-            Err(e) => {
-                tracing::warn!("texture events: no texture thread, the drains read the textures' bytes: {e}");
-                None
+    static POOL: OnceLock<Option<Arc<(Mutex<std::collections::VecDeque<Arc<Late>>>, std::sync::Condvar)>>> =
+        OnceLock::new();
+    let pool = POOL.get_or_init(|| {
+        let count = std::thread::available_parallelism()
+            .map_or(2, |n| texture_worker_count(n.get()));
+        let shared = Arc::new((
+            Mutex::new(std::collections::VecDeque::<Arc<Late>>::new()),
+            std::sync::Condvar::new(),
+        ));
+        let mut spawned = 0usize;
+        for i in 0..count {
+            let shared = Arc::clone(&shared);
+            let work = move || {
+                // Only worker 0 inherits `frame_thread()` (`ABOVE_NORMAL`), matching
+                // the single-worker baseline; helper workers stay at normal priority so
+                // they parallelize streaming bursts without preempting title/recording
+                // threads on saturated 6C/12T hosts.
+                if i == 0 {
+                    crate::host::frame_thread();
+                }
+                let (lock, ready) = &*shared;
+                loop {
+                    let next = {
+                        let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        if q.is_empty() {
+                            drop(q);
+                            READ.with(|read| shrink_read_scratch(&mut read.borrow_mut()));
+                            q = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        }
+                        while q.is_empty() {
+                            q = ready.wait(q).unwrap_or_else(|e| e.into_inner());
+                        }
+                        q.pop_front()
+                    };
+                    if let Some(late) = next {
+                        read_late(&late, false);
+                    }
+                }
+            };
+            match std::thread::Builder::new().name(format!("larp-textures-{i}")).spawn(work) {
+                Ok(_) => spawned += 1,
+                Err(e) => {
+                    tracing::warn!(worker = i, "texture events: could not spawn texture worker: {e}");
+                    break;
+                }
             }
         }
+        if spawned > 0 {
+            Some(shared)
+        } else {
+            tracing::warn!("texture events: no texture threads, the drains read the textures' bytes");
+            None
+        }
     });
-    if let Some(send) = thread {
-        let _ = send.lock().unwrap_or_else(|e| e.into_inner()).send(late.clone());
+    if let Some(shared) = pool {
+        let (lock, ready) = &**shared;
+        lock.lock().unwrap_or_else(|e| e.into_inner()).push_back(late.clone());
+        ready.notify_one();
     }
 }
 
@@ -3893,6 +3943,25 @@ pub(crate) struct Drained {
 /// What waits for the submission about to start (`Host::texture_send`):
 /// the uploads in event order, those that waited without bytes read and
 /// detiled now. None if nothing waits.
+/// Work-steals waiting items from the tail while background `larp-textures-*`
+/// workers drain FIFO from the head, then awaits any remaining in-flight items
+/// before returning. Items handled consecutively from the tail in pass 1 are
+/// skipped in pass 2; `take()` still emits all copies in exact FIFO event order.
+fn drain_unread_with<T>(unread: &[T], mut is_waiting: impl FnMut(&T) -> bool, mut visit: impl FnMut(&T)) {
+    let mut handled_from_tail = unread.len();
+    for (idx, item) in unread.iter().enumerate().rev() {
+        if is_waiting(item) {
+            visit(item);
+            if idx + 1 == handled_from_tail {
+                handled_from_tail = idx;
+            }
+        }
+    }
+    for item in &unread[..handled_from_tail] {
+        visit(item);
+    }
+}
+
 pub(crate) fn take() -> Option<Drained> {
     let _zone = larp_tracy::zone!("texture events: take for a submission");
     #[cfg(feature = "diagnostics")]
@@ -3915,8 +3984,13 @@ pub(crate) fn take() -> Option<Drained> {
             let unread = |p: &&Pending| matches!(*p.late.state(), Bytes::Waiting | Bytes::Reading);
             q.uploads.iter().filter(unread).map(|p| p.late.clone()).collect()
         });
-        for late in &unread {
-            read_late(late, true);
+        drain_unread_with(
+            &unread,
+            |late| matches!(*late.state(), Bytes::Waiting),
+            |late| read_late(late, true),
+        );
+        if !unread.is_empty() {
+            READ.with(|read| shrink_read_scratch(&mut read.borrow_mut()));
         }
         let taken = with_queue(|q| {
             if q.uploads.iter().any(|p| matches!(*p.late.state(), Bytes::Waiting | Bytes::Reading)) {

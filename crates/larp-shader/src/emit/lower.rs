@@ -35,6 +35,10 @@ mod halves;
 mod perm;
 #[path = "lower/fp16.rs"]
 mod fp16;
+#[path = "lower/keep_old.rs"]
+mod keep_old;
+#[path = "lower/lds_batch.rs"]
+pub(crate) mod lds_batch;
 
 type Why = &'static str;
 
@@ -896,6 +900,12 @@ struct Lower<'a> {
     lds_left: LdsLeft,
     /// With `split_lds`: the LDS meetings made and those left out, for the log.
     lds_counts: [u32; 2],
+    /// Guarded VGPR writes whose old value no lane can observe (`keep_old::free_writes`).
+    keep_free: HashSet<Value>,
+    /// LDS accesses only one 32-lane half of the console wave makes (`lds_batch::one_half`),
+    /// and the last such synchronized access `(block, inst, half)` in the current block.
+    one_half: HashMap<(usize, usize), u8>,
+    lds_batch: Option<(usize, usize, u8)>,
     /// A console wave64 program run as two host waves of 32 that exchange through LDS: the first
     /// of two exchange dwords, whether the group has no upper half (32 threads or fewer), and per
     /// IR block whether every lane runs it (exchanges need both halves there).
@@ -3703,6 +3713,12 @@ impl<'a> Lower<'a> {
             lds_meet,
             lds_left,
             lds_counts: [0; 2],
+            keep_free: keep_old::free_writes(p, x.st),
+            one_half: match &x.native.io {
+                StageIo::Cs(cs) => lds_batch::one_half(p, x.st, cs.threads),
+                _ => HashMap::new(),
+            },
+            lds_batch: None,
             local: exchange.is_some() && LOCAL_WAVES.get(),
             local_ok: false,
             local_any: LOCAL_ANY.get(),
@@ -4406,6 +4422,7 @@ impl<'a> Lower<'a> {
         for &b in &order {
             self.cur = self.block[b].expect("reachable");
             self.cur_ir = b;
+            self.lds_batch = None;
             let preds: Vec<usize> = p.blocks[b]
                 .preds
                 .iter()
@@ -7014,8 +7031,9 @@ impl<'a> Lower<'a> {
         if free && matches!(reg, Reg::V(_)) {
             self.free.insert(new, x);
         }
+        let keep = !self.keep_free.contains(&new) || self.gone(self.cur_ir).ok().flatten().is_some();
         let x = match (guard, reg) {
-            (Some(g), Reg::V(_)) => {
+            (Some(g), Reg::V(_)) if keep => {
                 let old = self.kept(inst, reg, false);
                 self.s.m.select(self.cur, g, x, old)
             }
@@ -7122,8 +7140,13 @@ impl<'a> Lower<'a> {
                     let x = self.as_int(f);
                     self.free.insert(new, x);
                 }
-                let old = self.kept(inst, reg, true);
-                let picked = self.s.m.select(self.cur, g, f, old);
+                let keep = !self.keep_free.contains(&new) || self.gone(self.cur_ir).ok().flatten().is_some();
+                let picked = if keep {
+                    let old = self.kept(inst, reg, true);
+                    self.s.m.select(self.cur, g, f, old)
+                } else {
+                    f
+                };
                 let x = self.as_int(picked);
                 self.free_on = free;
                 self.vals.insert(new, Val::I32(x));
@@ -8565,15 +8588,32 @@ impl<'a> Lower<'a> {
         } else {
             None
         };
+        let lds_access = matches!(inst.fields, Fields::Ds { .. })
+            && !(name.starts_with("ds_swizzle") || name.contains("permute") || name == "ds_nop");
+        let half = if lds_access { self.one_half.get(&(b, i)).copied() } else { None };
+        let batched = half.is_some_and(|h| matches!(self.lds_batch, Some((pb, pi, ph)) if pb == b && pi < i && ph == h));
+        if !lds_access
+            && matches!(inst.fields, Fields::Buffer { lds: true, .. } | Fields::Flat { lds: true, .. } | Fields::Ds { .. })
+        {
+            self.lds_batch = None;
+        }
         let mut lds_barrier = self.split_lds
-            && matches!(inst.fields, Fields::Ds { .. })
-            && !(name.starts_with("ds_swizzle") || name.contains("permute"))
+            && lds_access
             && self.lds_meet.as_ref().is_none_or(|(all, _)| all[b]);
+        let mut met = false;
         if lds_barrier {
-            // (not before a read where no write lies since they met, `lds_left_out`)
-            let left = self.lds_left.reads.contains(&(b, i));
+            // (not before a read where no write lies since they met, `lds_left_out`,
+            // or a follow-up access from the same wave half in `lds_batch`)
+            let left = self.lds_left.reads.contains(&(b, i)) || batched;
             self.lds_counts[usize::from(left)] += 1;
             lds_barrier = !left;
+            met = true;
+        }
+        if lds_access {
+            self.lds_batch = match half {
+                Some(h) if met => Some((b, i, h)),
+                _ => None,
+            };
         }
         if live.is_none() || lds_barrier {
             self.close_span();
@@ -8615,6 +8655,7 @@ impl<'a> Lower<'a> {
             Fields::Sop { .. } => self.sop(inst),
             Fields::Sopp { .. } if name == "s_barrier" && self.no_barrier.contains(&b) => Ok(()),
             Fields::Sopp { .. } if name == "s_barrier" => {
+                self.lds_batch = None;
                 // Thread-group sync with a shared-memory fence, and a UAV
                 // fence when the program writes UAVs (the waits before an
                 // s_barrier make those writes visible on the console).
@@ -14959,6 +15000,55 @@ impl<'a> Lower<'a> {
                     }
                 }
             }
+            // A point sampler of the console with its truncation bit clear (word 0, bit 27)
+            // rounds the scaled coordinate to its sub-texel grid before it takes the texel;
+            // the host's (D3D's) truncates. A coordinate on a texel's edge but for a float
+            // error then reads the texel after the edge there and the one before it here:
+            // on NVIDIA, u = n * (1 / w) reads texel n - 1 for most n when w is no power of
+            // two. The title's shadow min/max mips read their 2x2 blocks so, at the blocks'
+            // corners (`CS_MinMaxGenerateMipMaps`): the host's levels 4 to 7 took blocks one
+            // texel up and left, and the sun shadow's tile classifier, reading them, called
+            // whole 16x16 tiles of lit ground shadowed. So, at a named level, the coordinates
+            // move up by half a 1/256 step of a texel of that level (D3D's least sub-texel
+            // precision): rounding to that grid, then truncating. Texel centres, and every
+            // coordinate further than that from an edge, read what they read before.
+            if op == 62
+                && !*unorm
+                && kind != 5
+                && shs.len() == 1
+                && let Source::Constant(w) = ss
+                && point_rounds(w)
+            {
+                let (i32t, f32t) = (self.s.t.i32, self.s.t.f32);
+                let dims = self.s.m.named_struct("dx.types.Dimensions", vec![i32t; 4]);
+                let z = self.s.m.i32(0);
+                let d0 = self.s.op(c, "getDimensions", Attr::ReadOnly, dims, 72, &[h, z]);
+                // The level: the named one, whole, within the view's (a sampler without a
+                // mip filter reads level 0).
+                let mip = if name == "image_sample_l" && w[2] >> 26 & 3 != 0 {
+                    let lod = addr_packed(self, coord_base, coords)?;
+                    let lod = to_float(self, lod);
+                    let zero = self.s.m.f32(0);
+                    let one = self.s.m.f32(1.0f32.to_bits());
+                    let levels = self.s.m.extract(c, d0, 3);
+                    let levels = self.s.m.cast(c, Cast::UiToFp, levels, f32t);
+                    let last = self.s.m.bin(c, Bin::Sub, levels, one);
+                    let lod = self.unary(26, lod); // round to nearest
+                    let lod = self.binary(36, lod, last); // minimum
+                    let lod = self.binary(35, lod, zero); // maximum
+                    self.s.m.cast(c, Cast::FpToUi, lod, i32t)
+                } else {
+                    z
+                };
+                let d = self.s.op(c, "getDimensions", Attr::ReadOnly, dims, 72, &[h, mip]);
+                let step = self.s.m.f32((1.0f32 / 512.0).to_bits());
+                for (k, slot) in cs.iter_mut().enumerate().take(spatial) {
+                    let n = self.s.m.extract(c, d, k as u32);
+                    let n = self.s.m.cast(c, Cast::UiToFp, n, f32t);
+                    let by = self.s.m.bin(c, Bin::SDiv, step, n);
+                    *slot = self.s.m.bin(c, Bin::Add, *slot, by);
+                }
+            }
             let mut args = vec![h, sh];
             args.extend(&cs);
             let clamp = if has_cl {
@@ -17161,6 +17251,13 @@ const RCP_CARRIERS: &[&str] = &[
     "v_min_f32",
     "v_max_f32",
 ];
+
+/// Whether the console's immediate sampler of words `w` (`SQ_IMG_SAMP_WORD0-3`) takes a
+/// point sample by rounding its scaled coordinate: point magnification and minification
+/// (word 2, bits 20-23) and its truncation bit (word 0, bit 27) clear.
+fn point_rounds(w: &[u32]) -> bool {
+    w.len() >= 4 && w[0] >> 27 & 1 == 0 && w[2] >> 20 & 0xF == 0
+}
 
 /// [`Lower::rcp_rounded`] on bits: `r` (near `1 / a`) moved to the rounded reciprocal.
 #[cfg(test)]
