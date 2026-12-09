@@ -160,6 +160,11 @@ struct File {
     views: Vec<View>,
     /// Its `.views` file has a `heap` line: it picks structures from the view heap.
     heap: bool,
+    /// Its `.views` file has a `bytes_in_heap` line: every raw/CBV table read
+    /// decodes `larp_shader::emit::BYTES_IN_HEAP` (bit 31 -> `HEAP_VIEW_SLOT`),
+    /// so `draw` does not need to synthesize per-draw `CreateShaderResourceView`
+    /// slots for fed-heap table entries.
+    bytes_in_heap: bool,
     /// Its `.interface` file, for a program that does not translate.
     interface: Option<Interface>,
     /// Same program and interface compiled for the 2M-slot descriptor heap.
@@ -458,10 +463,11 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
             }
             let views = views(&path);
             match views {
-                Ok((views, heap)) => {
+                Ok((views, heap, bytes_in_heap)) => {
                     let file = files.get_mut(&key).expect("checked above");
                     file.views = views;
                     file.heap = heap;
+                    file.bytes_in_heap = bytes_in_heap;
                     Ok(())
                 }
                 Err(why) => {
@@ -519,6 +525,7 @@ fn load_variant(path: &Path, base: &File, label: &str, refused: &mut u64) -> Opt
             variant.views.clone_from(&base.views);
             variant.interface.clone_from(&base.interface);
             variant.heap = base.heap;
+            variant.bytes_in_heap = base.bytes_in_heap;
             Some(variant)
         }
         Err(why) => {
@@ -643,12 +650,14 @@ fn key(name: &str, suffix: &str) -> Option<(String, &'static str, ShaderKind)> {
 /// parameter> <dword>` (decimal; `#` begins a comment), `k` below
 /// `RTAS_VIEWS` and each at most once, the dword a multiple of 8 (a view
 /// descriptor is 32 bytes), optionally followed by the word `positions`
-/// ([`View`]); and a line `heap` for a replacement that also picks
-/// structures from the view heap. Whether it has that line.
-fn views(path: &Path) -> Result<(Vec<View>, bool), String> {
+/// ([`View`]); a line `heap` for a replacement that also picks structures from
+/// the view heap; and a line `bytes_in_heap` for a replacement whose table
+/// reads decode `larp_shader::emit::BYTES_IN_HEAP`.
+fn views(path: &Path) -> Result<(Vec<View>, bool, bool), String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("unreadable: {e}"))?;
     let mut views: Vec<View> = Vec::new();
     let mut heap = false;
+    let mut bytes_in_heap = false;
     for (n, line) in text.lines().enumerate() {
         let line = line.split('#').next().unwrap_or_default().trim();
         if line.is_empty() {
@@ -656,6 +665,10 @@ fn views(path: &Path) -> Result<(Vec<View>, bool), String> {
         }
         if line == "heap" {
             heap = true;
+            continue;
+        }
+        if line == "bytes_in_heap" {
+            bytes_in_heap = true;
             continue;
         }
         let bad =
@@ -685,10 +698,10 @@ fn views(path: &Path) -> Result<(Vec<View>, bool), String> {
         }
         views.push(View { k: k as u8, slot, dword, positions });
     }
-    if views.is_empty() {
+    if views.is_empty() && !bytes_in_heap {
         return Err("it declares no structure view".to_owned());
     }
-    Ok((views, heap))
+    Ok((views, heap, bytes_in_heap))
 }
 
 /// What an `.interface` file declares ([`Interface`]).
@@ -772,6 +785,7 @@ fn load(path: &Path) -> Result<((String, &'static str), File), String> {
         bindings,
         views: Vec::new(),
         heap: false,
+        bytes_in_heap: false,
         interface: None,
         wide: None,
         od: None,
@@ -1224,17 +1238,27 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
     // shown an unsigned twin for it (`crate::halves`).
     host.half_views.clear();
     host.half_accesses = 0;
-    // And it takes every entry of its tables as a view's slot alone: none
-    // is named by its bytes' place for it
-    // (`larp_shader::emit::BYTES_IN_HEAP`).
-    host.slot_views = host
-        .user_data
-        .iter()
-        .filter(|u| u.root == RootType::Table)
-        .map(|u| (u.slot, larp_shader::emit::EVERY_ENTRY))
-        .collect::<std::collections::BTreeSet<_>>()
-        .into_iter()
-        .collect();
+    // Unless the replacement explicitly declares `bytes_in_heap` (meaning every
+    // raw/CBV table read decodes `larp_shader::emit::BYTES_IN_HEAP`) or does not
+    // bind `t252` (`SLOT_TABLES`) at all, conservatively mark every table entry
+    // as taking a view slot alone.
+    let reads_tables = file.bindings.iter().any(|b| {
+        b.kind == 4
+            && b.space == ROOT_CBV_SPACE
+            && (b.lower..=b.upper).contains(&u32::from(larp_shader::emit::SLOT_TABLES))
+    });
+    if file.bytes_in_heap || !reads_tables {
+        host.slot_views.clear();
+    } else {
+        host.slot_views = host
+            .user_data
+            .iter()
+            .filter(|u| u.root == RootType::Table)
+            .map(|u| (u.slot, larp_shader::emit::EVERY_ENTRY))
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+    }
     // (nor are the translation's meetings its)
     host.lds_meetings = [0; 2];
     REPLACED.fetch_add(1, Relaxed);
