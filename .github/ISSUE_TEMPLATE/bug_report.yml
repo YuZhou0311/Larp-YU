@@ -27,7 +27,7 @@ body:
     attributes:
       label: Larp Version & Build Commit
       description: Found in `Larp\BUILD.txt` or the first lines of `play.log`.
-      placeholder: "e.g. v1.2.3-yu.1 (FULL zip) / main efaa933"
+      placeholder: "e.g. v1.3.0-yu.1 (FULL zip) / main b11e124"
     validations:
       required: true
 

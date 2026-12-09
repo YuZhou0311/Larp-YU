@@ -76,7 +76,7 @@ Two possibilities:
 ---
 
 ### 9. Where did the source code come from, and what if I don't trust prebuilt `.exe` files?
-- **Larp-YU** is forked from upstream [`larpcity/larp`](https://github.com/larpcity/larp) (`v1.2.3`, `GPL-3.0-or-later`), which builds upon the original open-source `larp` (`1c2a608`) release.
+- **Larp-YU** is forked from upstream [`larpcity/larp`](https://github.com/larpcity/larp) (`v1.3.0`, `GPL-3.0-or-later`), which builds upon the original open-source `larp` (`1c2a608`) release.
 - Every single line added in **Larp-YU** (`main`) is public and auditable via GitHub commit diffs. If you prefer building from source, install Rust + Visual Studio C++ Build Tools + Windows SDK (`dxc.exe`) and run `cargo build --release -p larp` yourself.
 
 ---
