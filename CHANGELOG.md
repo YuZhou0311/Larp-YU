@@ -4,6 +4,32 @@
 
 ---
 
+## `v1.3.0-yu.2`（4K 无损深度性能优化轮次：编译器核心突破 + 热点 HLSL 替换 + 视图合成 -96% + 内存/同步重构）
+
+- **上游底座**：`larpcity/larp` **`v1.3.0`**（叠加 Larp-YU 全部画质修复与本轮 6 个无损性能优化波次）。
+- **着色器缓存影响**：相对 `v1.3.0-yu.1` 为 **FULL**（因合入多项 `larp-shader` 编译器无损优化 Pass 且在 Wave32 显卡上默认开启 `MeshLs32::Auto`，首次升级会自动重建一次着色器缓存；重建完成后暖启动约 14–16 秒）。
+- **画质承诺**：**100% 画面无损**（不降分辨率、不降阴影/反射/纹理细节、不改 VRS/LOD/景深逻辑；全场景 4K 1:1 截屏人工复核无伪影、零错误、零 RR 回退）。
+
+### 着色器编译器无损深度优化（Wave 1 & Wave 2C）
+- **全函数 SSA 安全布尔因式分解（`factor_bool_selects`）**：在严格指令数收益门控与 De Morgan 变换下消除冗余布尔 `select` 链并生成单指令 `NegSelect`（配 512 组全真值表穷举单测）。高密度闹市头号热点着色器 `19acd330dacc8f32` 的 `select i1` 数量 **`1,538 → 112`（-92.7%）**，总指令数 `-1,327`，GPU 耗时 **`1.585 → 0.687 ms`（-56%）**；`940c2635dc1312f4` 耗时 **`0.694 → 0.344 ms`（-50%）**。
+- **O(N) 区间数据流 `LegacyMul::Safe` 消除 + 22 条 `v_cmp_class` 常量掩码位精确快路径**：基于前向有限值/区间域分析安全移除可证有限乘法上的冗余 `mul_legacy` 分支，并为 `v_cmp_class_f32/f16` 常见常量掩码提供位精确快路径（65,536 全掩码穷举单测）。
+- **Wave32 主机默认开启 `MeshLs32::Auto`（`LARP_MESH_LS32`）**：对可证安全（零 LDS / 零屏障 / 零 UAV 写）且输出 `≤ 8 KiB` 的紧凑 Mesh Shader 默认折叠为单波前 `[32, 1, 1]` 执行（可通过 `LARP_MESH_LS32=0` 关闭）。
+- **Wave 1 编译器 Pass 整合**：引入 `keep_old`、`lds_batch`、`DOM_LOADS`、`MASKED_SELECT`、`HANDLE_HOIST`、`split_i64_pair_eq` 与 `point_rounds` 联合优化。
+
+### 热点 HLSL 无损替换着色器与视图合成 -96%（Wave 2B / 2D / 2E）
+- **新增 / 重构 5 组位精确热点 HLSL 替换（1M + 2M 双堆全编，总计 285 份产物 / 101 组双堆着色器，`refused=0`）**：后处理（`6318f669`）、时域重投影（`7c649c42`，约 -20%）、计算管线（`34fb51b8`，约 -15%）、G-Buffer（`43e24028`，`0.415 → 0.115 ms`）与植被 Voxel-AO（`d3bf7d8dc468a3d7`）。
+- **热点植被像素着色器波前透明早退与 `Load3` 合并**：为 `voxel_foliage_ps.hlsli`（`64ea0f34`/`6539386a`）、`d3bf7d8dc468a3d7` 与 `foliage_dither_gbuffer_ps.hlsli`（`d9fcb8a4`/`43fc2af1`）增加 `WaveActiveAllTrue(albedo.w == 0)` 早退、合并距离淡出与帧号为单次 `Load3` 并清理八面体法线死 `mul_legacy`，植被单批次归一化耗时降低 **14%–34%**。
+- **`.views` 新增 `bytes_in_heap` 声明（`shader_replace.rs`）**：为 12 个逐行审计的热点替换着色器声明缓冲驻堆布局，并跳过未绑定 `t252` 的全表遍历，每帧 `EVERY_ENTRY` 视图合成 **`3,324.4 → 129.9` 次/帧（-96.1%）**。
+
+### GPU 录制、内存同步与显存诊断优化（Wave 1 / 2A / 2C / 2D）
+- **D3D12MA SRWLOCK + `emit_mips_waves` + 2 线程并行解瓦片**：消除分配器锁争用，优化 Mip 预创建批处理与纹理并行解瓦片。
+- **内存同步与拷贝追踪重构（`memory.rs` / `host.rs`）**：合入批量同步 fence、`FastMap` 查表、O(1) `retained_spans` 与 `trim_copy_runs_scratch` 复用，并补齐 `pop_graphics` 去重与 `sessionwatch` 监控。
+- **Draw 热路径去原子锁（`pipeline.rs` / `draw.rs` / `list.rs`）**：冷路径 `is_skipped()` 防护 + TLS 批量 `DRAWN`/`DISPATCHED` 原子计数（`COUNT_BATCH=64`）。
+- **显存超预算 13 池诊断（`hostmem.rs`）**：首次触及 WDDM 显存预算时自动在日志输出 13 个显存池细分占比，便于排查 12 GB 显卡高负载换出。
+- **实测性能提升（RTX 5070 12 GB，4K 性能档 + DLSS RR + 太阳/局部阴影 Ultra）**：`CardTimes` 显卡渲染队列耗时实测降低 **4.5–5.4 ms**（闹市 `40.82 → 36.25 ms`、海岸 `36.37 → 30.93 ms`）；闹市酒吧漫游均帧 **`29.07 → 30.61 FPS`（FG `58.1 → 61.2`，+5.3%）**，冲刺甩镜同绘制量区间均帧 **`29.32 → 30.27 FPS`**、1% Low **`16.8 → 20.5 FPS`（+3.7 FPS）**、帧间隔抖动 d95 `-8.2 ms`。
+
+---
+
 ## `v1.3.0-yu.1`（基于上游 `v1.3.0` 底座 + DLSS 光线重构/光追深度修复 + 景深开关）
 
 - **上游底座**：`larpcity/larp` **`v1.3.0`**（完整合并方案 B 全部性能、画质、输入与稳定性更新），叠加 Larp-YU 全部自研优化。

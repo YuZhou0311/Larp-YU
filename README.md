@@ -14,19 +14,20 @@
 
 ---
 
-## 核心特性与增强亮点（`v1.3.0-yu.1`）
+## 核心特性与增强亮点（`v1.3.0-yu.2`）
 
-相较于上游 `v1.3.0` 底座，**Larp-YU** 完整融合上游 `v1.3.0` 性能/画面/稳定性更新，并叠加 270+ 项自研图形画质修复、完整 DLSS 光线重构、景深实时开关、异步帧生成与底层渲染提速：
+相较于上游 `v1.3.0` 底座，**Larp-YU** 完整融合上游 `v1.3.0` 性能/画面/稳定性更新，并叠加 280+ 项自研图形画质修复、完整 DLSS 光线重构、景深实时开关、异步帧生成与 4K 全无损深度渲染提速：
 
 | 模块 | 核心改进 |
 |---|---|
+| **4K 无损编译器与 GPU 深度提速（`v1.3.0-yu.2` 新增）** | 新增全函数 SSA 安全布尔因式分解（热点 `19acd330` 提速 56%、`940c2635` 提速 50%）、O(N) 有限值区间 `LegacyMul::Safe` 消除、22 条 `v_cmp_class` 位精确快路径、Wave32 默认 `MeshLs32::Auto` 紧凑网格折叠；`.views` 新增 `bytes_in_heap` 使每帧视图合成降低 **96.1%**；合并 D3D12MA SRWLOCK、批量同步 fence、O(1) 拷贝跨度追踪、2 线程并行解瓦片与 TLS 批量绘制计数；实测 4K 性能档 + RR + Ultra 阴影显卡渲染队列降低 **4.5–5.4 ms**，闹市稳 **30.6+ FPS（FG 61+）**。 |
 | **DLSS 光线重构 & 全分辨率光追反射/阴影修复** | 深度修复 DLSS Ray Reconstruction（`nvngx_dlssd.dll` v310.9+ `Preset F`）：开启 RR 时默认绕过游戏反射空间滤波与双边模糊（彻底根治 `reflection_quality = ultra` 的 16 轮模糊彩虹噪点，且以仅 ~0.1 ms 代价解锁真全分辨率 4× 反射），新增监听 `4031c6c05fa7ec48` 捕获完整全分辨率 `SpecularHitDistance`，修正 `1088→1080` 纵向对齐、天空/未命中 `65504.0`（`HALF_MAX`）与天空粗糙度 `1.0`；修正 `rt_directional_shadows` 与 `rt_lod_light_shadows` 的 `When::Reset` 生效时机。 |
 | **远景景深实时开关（`LARP_DOF` / `F10`）** | 新增景深（Depth of Field）实时开关，可在 `F10 → 帧 → 模糊效果` 中即时关闭远景发糊与闪烁（或通过 `LARP_DOF=0` 控制），无需重启。 |
 | **浅水 / 泡沫闪烁根治（`water_disturber_sync`）** | 针对 Update 线程（`MasterGraph`）与 `phase 17` 浅水渲染子线程之间的 3 处无锁竞态，通过 4 调用点串行化锁 + Swap epoch 去重/补发机制，彻底消除小泳池/按摩浴缸泡沫高频闪灭与跨帧错位（默认开启，可通过 `LARP_WATER_DISTURBER_SYNC=0` 关闭）。 |
 | **上游 `v1.3.0` 核心合入** | 合入 SSR 4×4 修复（`#3251`）、分块阴影 LanePairs（`#2586`）、着色器降级提速（`#2233`）、作用域着色器缓存（`#3099/#3683/#3875/#3755`）、温热管线清单（`#2007/#2667`）、静态采样器代数管理（`#2206`）、提交外增量阶段清扫（`#3986`）、单遍别名查找（`#1926`）、4× DirectStorage（`#3951`）、Streamline FG 相机与 30 分钟越界崩溃修复（`#3838/#3844/#4031`）、键鼠/手柄修复与 `play.log` 诊断头。 |
 | **异步计算帧生成 & 低延迟节奏控制** | 支持独立 Async Compute 队列重叠执行 DLSS-G（`LARP_FG_ASYNC_GEN`）、独立高优先级 Present 队列、三缓冲 `FLIP_DISCARD` 交换链，默认 2 帧在途低延迟节奏控制（`LARP_FG_LOW_LATENCY`）避免万级 Draw Call 场景 GPU 饥饿；过场黑边阶段自动清理 UAV 保持帧生成持续生效。 |
 | **Wave P1–P3 CPU / GPU / 显存提速** | 默认开启 `texture_at` 每线程 TLS 缓存、AVX2 安全拷贝、零分配矩形绘制、Pro Audio 音频线程优先级、非提交线程 Mip 预创建、WDDM 分级显存常驻优先级、CoW BLAS、`HostList`/上传区池化、SM 6.2 原生 FP16 降级、宏观块解瓦片 LUT 与 Blob 缓存稳定哈希修复。 |
-| **267 份定制 HLSL 替换着色器** | 内置预编译双堆（1M + 2M）替换着色器，涵盖无共享原子争用曝光直方图、植被/G-Buffer 早丢弃与 Voxel-AO 边界前置优化、后处理优化、水体 NaN 保护与阴影 LanePairs 优化。 |
+| **285 份定制 HLSL 替换产物（101 组双堆着色器）** | 内置预编译双堆（1M + 2M）替换着色器与审计 `.views` 侧车文件，涵盖无共享原子争用曝光直方图、波前透明早退植被/G-Buffer 与 Voxel-AO 边界前置、后处理、时域重投影、水体 NaN 保护与阴影 LanePairs 优化。 |
 | **开箱即用与多语言体验** | 内置 10 国语言 UI（支持简体中文 / 繁体中文）、Raw Input 1:1 直控键鼠与大地图鼠标操作、原生 DualSense/DS4 振动/灯条/自适应扳机、`F9` 性能面板、`F10` 实时画质与按键菜单、`nv-profile` 一键配置 NVIDIA 着色器堆。 |
 
 ---
@@ -35,7 +36,7 @@
 
 | 文档 | 内容说明 |
 |---|---|
-| **[更新日志 (CHANGELOG)](CHANGELOG.md)** | `v1.3.0-yu.1` 相对上游 `v1.3.0` 与上一版本的完整技术变更清单 |
+| **[更新日志 (CHANGELOG)](CHANGELOG.md)** | `v1.3.0-yu.2` 相对上游 `v1.3.0` 与上一版本的完整技术变更清单 |
 | **[安装、快速启动与存档迁移](docs/setup-and-quickstart.md)** | 目录结构、`nv-profile` 配置、显存档位推荐、笔记本核显修复与存档迁移 |
 | **[发布包选择与缓存策略](docs/releases.md)** | `FULL` 与 `UPDATE` 发布包区别、着色器缓存兼容说明与 SHA-256 校验 |
 | **[故障排查与退出码速查](docs/troubleshooting-and-crashes.md)** | `0x887A0005`、`-1073740791`、`-2147483645` 等常见报错的定位与修复 |
@@ -48,8 +49,8 @@
 ## Windows 5 步快速上手
 
 > **下载说明：** 请前往 [**Releases**](https://github.com/YuZhou0311/Larp-YU/releases/latest) 下载编译好的 Windows 发布包（**不要**点击 GitHub 自动生成的 Source code zip）：
-> - **首次安装**：下载 **`larp-yu-v1.3.0-yu.1-windows-x64-FULL.zip`**（完整即用目录，含 `bin\larp.exe`、267 个 `bin\shader-replace\` 替换着色器、`bin\D3D12\` Agility SDK、`bin\dlss\`、`bin\fsr\` 及全部启动脚本）。
-> - **已有目录升级**：下载 **`larp-yu-v1.3.0-yu.1-windows-x64-UPDATE.zip`**，覆盖解压到现有 `Larp\` 目录即可，不会覆盖存档（`data\`）与配置。
+> - **首次安装**：下载 **`larp-yu-v1.3.0-yu.2-windows-x64-FULL.zip`**（完整即用目录，含 `bin\larp.exe`、285 个 `bin\shader-replace\` 双堆替换产物、`bin\D3D12\` Agility SDK、`bin\dlss\`、`bin\fsr\` 及全部启动脚本）。
+> - **已有目录升级**：下载 **`larp-yu-v1.3.0-yu.2-windows-x64-UPDATE.zip`**，覆盖解压到现有 `Larp\` 目录即可，不会覆盖存档（`data\`）与配置。
 
 1. **解压发布包**：将 `FULL` 压缩包解压至任意非中文/无特殊符号的独立目录（**不要**直接解压到游戏目录内部），得到 `Larp\` 目录。
 2. **绑定 Xbox Series 版本游戏文件目录**：双击 `Larp\configure.cmd`，选择你本地已解包的 **Xbox Series 版本游戏文件** 所在文件夹，脚本会自动生成 `game-dir.txt`。
@@ -99,6 +100,7 @@
 | `LARP_TITLE_DENOISERS` | RR 启用时默认绕过反射模糊 | 开启 DLSS RR 时默认绕过反射空间滤波与双边模糊（保留时域历史并经 `4031c6c05fa7ec48` 绑定全分辨率 `SpecularHitDistance`，彻底消除 `reflection_quality = ultra` 彩虹噪点）；设为 `1` 可恢复原生模糊，设为 `0` 同时关闭时域历史 |
 | `LARP_FG_ASYNC_GEN` | `1`（开启） | 独立 Async Compute 队列重叠执行 DLSS-G 帧生成 |
 | `LARP_FG_LOW_LATENCY` | `2`（2 帧在途） | 控制帧生成 GPU 在途帧数节奏，平衡低延迟与高 Draw Call 场景 GPU 利用率 |
+| `LARP_MESH_LS32` | `auto`（Wave32 默认开启） | 对可证安全的紧凑 Mesh Shader（`≤ 8 KiB`）自动折叠为单波前 `[32, 1, 1]` 执行，设为 `0` 可禁用 |
 | `LARP_TEXTURE_AT_CACHE` | `1`（开启） | 每线程 `texture_at` 查找缓存，大幅降低渲染录制线程锁争用 |
 
 完整列表请见 [docs/environment-variables.md](docs/environment-variables.md)。
