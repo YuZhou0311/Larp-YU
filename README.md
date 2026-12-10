@@ -82,6 +82,12 @@
 | **8–10 GB**（RTX 3070 / 4060 / 4060 Ti 8G 等） | **`series-s.cmd`** | `stream_budget = 2000` ~ `2500` | DLSS Balanced、Texture Detail `Default` / `-1` |
 | **6 GB** | **`series-s.cmd`** | `stream_budget = 1500` | DLSS Performance、Texture Detail `-2` |
 
+### 实测性能参考（作者硬件环境）
+
+- **测试平台**：AMD Ryzen 5 7500F / NVIDIA GeForce RTX 5070（12 GB）/ 32 GB RAM / Windows 11
+- **实测表现**：在 **关闭光线重建（RR Off）**、**Series X 模式默认画质设置**、**2K（2560×1440）质量档（DLSS Quality）** 下整体运行**非常流畅**，原生帧率基本稳定在 **30 FPS+**（开启 2x 帧生成可达 **60+ FPS**）。
+- **配置差异提示**：以上结论仅代表上述测试硬件环境的实际表现；**硬件配置低于该平台的设备（如更低算力 GPU、8–10 GB 及以下显存或更低规格 CPU）帧率与流畅度可能会有所下降**，请结合上表酌情降低超分档位、分辨率或改用 `series-s.cmd`。
+
 ### 常用热键
 
 | 快捷键 | 功能 |
