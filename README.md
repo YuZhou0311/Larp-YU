@@ -171,6 +171,8 @@ Copy-Item -Recurse -Force target\shader-replace\* <你的Larp目录>\bin\shader-
 本项目遵循 **GPL-3.0-or-later** 开源协议（详见 [LICENSE](LICENSE)），并向以下上游开源项目与社区贡献者致谢：
 
 - **[larpcity/larp](https://github.com/larpcity/larp)**（上游 `v1.3.0` 底座及众多社区 PR 作者，`GPL-3.0-or-later`）
+- **worldsmith by worldsmithh**（`GPL-3.0-or-later`，`Streamline` `HUDLess` 通道与 `xess-cuda` 集成思路参考）
+- **dlssg_for_sm86 (`xess-cuda`)** by `sdli1995`（`MIT`，可选外部运行组件，搭配官方 NVIDIA Streamline 运行库）
 - **CNF 原始 `larp`（`1c2a608`）**（`GPL-3.0-or-later`）
 - **VIctory**、**Darner**（`GPL-3.0-or-later`）及 **XCL**（`GPL-2.0-only` 行为参考）
 - 所有参与 GPU/D3D12 调试、着色器优化、光线重构测试与硬件验证的开源社区贡献者。

@@ -16456,6 +16456,13 @@ impl Host {
         // Streamline's frame generation (`crate::slfg`): the swap chain is
         // its own and generates at our present; larp's own stays out.
         let streamline = crate::slfg::live();
+        let sl_hudless = if streamline {
+            let copy = crate::hudless::presented(&shown.texture);
+            let _ = crate::hudless::take_bars(shown.texture.as_raw() as usize, [own.0, own.1]);
+            copy.filter(|_| over.is_empty()).map(|c| (c, [own.0, own.1]))
+        } else {
+            None
+        };
         if !streamline
             && crate::dlssfg::present(self, &p.swap_chain, shown, &laid, [own.0, own.1], [width, height], format, read_now)
         {
@@ -16760,7 +16767,7 @@ impl Host {
                 let _zone = larp_tracy::zone!("swap chain Present");
                 let called = std::time::Instant::now();
                 if streamline {
-                    crate::slfg::before_present(crate::reflex::presenting(), [width, height]);
+                    crate::slfg::before_present(crate::reflex::presenting(), [width, height], sl_hudless);
                 }
                 presented(p.swap_chain.Present(0, present_flags()));
                 if streamline {
@@ -17192,7 +17199,7 @@ impl Host {
     }
 
     /// Converts the UMD version returned by DXGI to NVIDIA's public driver version.
-    fn nvidia_driver_version_from_umd(umd: u64) -> u32 {
+    pub(crate) fn nvidia_driver_version_from_umd(umd: u64) -> u32 {
         let build = ((umd >> 16) & 0xffff) as u32;
         let revision = (umd & 0xffff) as u32;
         (build % 10) * 10_000 + revision

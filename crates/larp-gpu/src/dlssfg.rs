@@ -152,10 +152,18 @@ pub enum Generator {
     Mvfg,
     /// DittoSR's, through its runtime, on the same path as AMD's.
     Ditto,
+    /// XeSS-FG CUDA (`dlssg_for_sm86` / `xess-cuda`) through Streamline.
+    Xess,
 }
 
 impl Generator {
-    const ALL: [Generator; 4] = [Generator::Dlss, Generator::Fsr, Generator::Mvfg, Generator::Ditto];
+    const ALL: [Generator; 5] = [
+        Generator::Dlss,
+        Generator::Fsr,
+        Generator::Mvfg,
+        Generator::Ditto,
+        Generator::Xess,
+    ];
 
     fn index(self) -> usize {
         self as usize
@@ -167,6 +175,7 @@ impl Generator {
             Generator::Fsr => "FSR",
             Generator::Mvfg => "MVFG",
             Generator::Ditto => "DittoSR",
+            Generator::Xess => "xess-cuda",
         }
     }
 
@@ -178,6 +187,7 @@ impl Generator {
             Generator::Fsr => "layer: FSR frame generation",
             Generator::Mvfg => "layer: MVFG frame generation",
             Generator::Ditto => "layer: DittoSR frame generation",
+            Generator::Xess => "layer: xess-cuda frame generation",
         }
     }
 
@@ -194,14 +204,14 @@ impl Generator {
 static ASKED: AtomicU32 = AtomicU32::new(0);
 
 /// The generator last given to [`ask_generator`]: 1 DLSS, 2 FSR, 3 MVFG,
-/// 4 DittoSR, 0 the default.
+/// 4 DittoSR, 5 xess-cuda, 0 the default.
 static ASKED_GENERATOR: AtomicU32 = AtomicU32::new(0);
 
 /// [`prepare`]'s findings by generator: the raw hardware/driver most frames
 /// each generates to one of the title's, or why it is not there.
 /// (`crate::mfg::effective_max_generated` is applied dynamically so late
 /// `nvngx_dlssg.dll` loads on Ada/Blackwell are never frozen at 2x.)
-static OFFERED: [OnceLock<Result<u32, String>>; 4] = [const { OnceLock::new() }; 4];
+static OFFERED: [OnceLock<Result<u32, String>>; 5] = [const { OnceLock::new() }; 5];
 
 /// The versions of FSR frame generation AMD's runtime offers on the card,
 /// newest first; and the one it runs for the last context made.
@@ -209,7 +219,7 @@ static FSR_VERSIONS: OnceLock<Vec<String>> = OnceLock::new();
 static FSR_RUNS: Mutex<Option<String>> = Mutex::new(None);
 
 /// Why a generator was given up for the run, once it was.
-static GAVE_UP: [OnceLock<String>; 4] = [const { OnceLock::new() }; 4];
+static GAVE_UP: [OnceLock<String>; 5] = [const { OnceLock::new() }; 5];
 
 /// Frame generation does without [`prepare`] only where the layer does not
 /// answer the title's upscaler.
@@ -223,11 +233,18 @@ const NO_CAMERA_HOOK: &str = "no hook for this build (the title's viewport recor
 /// is not there (no `fsr\` or `dlss\` folder, as with an UPDATE package
 /// extracted alone), that is what is said: it is what the user can mend.
 fn not_prepared(generator: Generator) -> String {
+    if generator == Generator::Xess {
+        return crate::xefg::cuda::status_reason()
+            .map_or_else(
+                || "restart after selecting xess-cuda to load xess-cuda".to_owned(),
+                str::to_owned,
+            );
+    }
     let upscaler = match generator {
         Generator::Dlss => Some(crate::dlss::DLSS),
         Generator::Fsr => Some(crate::dlss::FSR),
         Generator::Ditto => Some(crate::dlss::DITTO),
-        Generator::Mvfg => None,
+        Generator::Mvfg | Generator::Xess => None,
     };
     no_upscaler(upscaler.and_then(crate::dlss::why_missing))
 }
@@ -258,17 +275,28 @@ fn offered_by(generator: Generator) -> Result<u32, String> {
     })
 }
 
+/// The generator explicitly selected by `ask_generator`, or `None` when left at `default`.
+pub(crate) fn selected_generator() -> Option<Generator> {
+    match ASKED_GENERATOR.load(Relaxed) {
+        1 => Some(Generator::Dlss),
+        2 => Some(Generator::Fsr),
+        3 => Some(Generator::Mvfg),
+        4 => Some(Generator::Ditto),
+        5 => Some(Generator::Xess),
+        _ => None,
+    }
+}
+
 /// The generator [`ask_generator`] named; unless it named one, DLSS where it
 /// can generate, else FSR where it can.
 fn chosen() -> Generator {
-    match ASKED_GENERATOR.load(Relaxed) {
-        1 => Generator::Dlss,
-        2 => Generator::Fsr,
-        3 => Generator::Mvfg,
-        4 => Generator::Ditto,
-        _ if !can(Generator::Dlss) && can(Generator::Fsr) => Generator::Fsr,
-        _ => Generator::Dlss,
-    }
+    selected_generator().unwrap_or_else(|| {
+        if !can(Generator::Dlss) && can(Generator::Fsr) {
+            Generator::Fsr
+        } else {
+            Generator::Dlss
+        }
+    })
 }
 
 /// The generator that generates when frames are asked for, and the most
@@ -296,13 +324,13 @@ pub fn ask(count: u32) -> u32 {
     wanted().1
 }
 
-/// Asks for a generator (1 DLSS, 2 FSR, 3 MVFG, 4 DittoSR; `None`: the
+/// Asks for a generator (1 DLSS, 2 FSR, 3 MVFG, 4 DittoSR, 5 xess-cuda; `None`: the
 /// default, DLSS where it can generate, else FSR), from any thread at any
 /// time; taken at the title's next present.
 pub fn ask_generator(which: Option<u32>) {
     ASKED_GENERATOR.store(
         match which {
-            Some(n @ (1..=4)) => n,
+            Some(n @ (1..=5)) => n,
             _ => 0,
         },
         Relaxed,
@@ -314,6 +342,16 @@ pub fn ask_generator(which: Option<u32>) {
 pub fn status() -> String {
     let asked = asked();
     if asked == 0 {
+        if selected_generator() == Some(Generator::Xess) {
+            return if crate::xefg::cuda::active() {
+                "xess-cuda ready (turn on Frame generation to enable).".to_owned()
+            } else {
+                crate::xefg::cuda::status_reason().map_or_else(
+                    || "xess-cuda: restart after selecting xess-cuda (and turn on Frame generation).".to_owned(),
+                    |why| format!("xess-cuda unavailable: {why}."),
+                )
+            };
+        }
         return String::new();
     }
     if let Some(said) = crate::slfg::status() {
@@ -337,6 +375,7 @@ pub fn status() -> String {
             Generator::Fsr => larp_core::i18n::format("status.fg_fsr_active", &[&count, &(count + 1), &fsr_version()]),
             Generator::Mvfg => larp_core::i18n::format("status.fg_mvfg_active", &[&count, &(count + 1)]),
             Generator::Ditto => larp_core::i18n::format("status.fg_ditto_active", &[&count, &(count + 1)]),
+            Generator::Xess => format!("xess-cuda generates {count} to each frame ({}x).", count + 1),
         }
     };
     if asked > most {
@@ -434,6 +473,7 @@ pub fn prepare() -> Vec<String> {
             Generator::Fsr => available_fsr(),
             Generator::Mvfg => available_mvfg(),
             Generator::Ditto => available_ditto(),
+            Generator::Xess => available_xess(),
         });
         let found = offered_by(generator);
         let name = generator.name();
@@ -442,7 +482,7 @@ pub fn prepare() -> Vec<String> {
                 "frame generation by {name} available: at most {most} generated to each frame of the title ({}x){}",
                 most + 1,
                 match generator {
-                    Generator::Dlss | Generator::Mvfg | Generator::Ditto => String::new(),
+                    Generator::Dlss | Generator::Mvfg | Generator::Ditto | Generator::Xess => String::new(),
                     Generator::Fsr => format!("; versions {}", FSR_VERSIONS.get().map_or(String::new(), |v| v.join(", "))),
                 }
             ),
@@ -791,6 +831,28 @@ fn available_ditto() -> Result<u32, String> {
         return Err(NO_CAMERA_HOOK.to_owned());
     }
     Ok(FSR_MOST)
+}
+
+/// The most frames `xess-cuda` generates through Streamline,
+/// or why it is not active in this run.
+fn available_xess() -> Result<u32, String> {
+    if !crate::xefg::cuda::active() {
+        return Err(
+            crate::xefg::cuda::status_reason().map_or_else(
+                || "restart after selecting xess-cuda to load xess-cuda".to_owned(),
+                str::to_owned,
+            ),
+        );
+    }
+    if CAMERA_SOURCE.get().is_none() {
+        return Err(NO_CAMERA_HOOK.to_owned());
+    }
+    if !crate::slfg::live() {
+        return Err(
+            crate::slfg::status().unwrap_or_else(|| "Streamline did not start for xess-cuda".to_owned()),
+        );
+    }
+    Ok(3)
 }
 
 /// What the layer's answer to the title's upscaler dispatch (DLSS's or
@@ -2273,6 +2335,7 @@ fn make_feature(list: &ID3D12GraphicsCommandList, made: Made) -> Option<Feature>
                 None
             }
         },
+        Generator::Xess => None,
     };
     memory("right after the frame generation feature is made");
     let of = of?;
@@ -2619,7 +2682,7 @@ mod give_up_tests {
 
     #[test]
     fn nothing_to_try_is_said_for_the_other_generators_and_no_file_is_read() {
-        for generator in [Generator::Fsr, Generator::Mvfg, Generator::Ditto] {
+        for generator in [Generator::Fsr, Generator::Mvfg, Generator::Ditto, Generator::Xess] {
             assert_eq!(
                 to_try(generator, true, || panic!("the version was asked for")),
                 None,
@@ -2853,7 +2916,7 @@ pub(crate) fn present(
             _ => inputs.render,
         },
         flags: match generator {
-            Generator::Dlss | Generator::Mvfg => 0,
+            Generator::Dlss | Generator::Mvfg | Generator::Xess => 0,
             Generator::Fsr | Generator::Ditto => {
                 crate::fsrfg::flags(inputs.depth_inverted, inputs.vectors_jittered, inputs.vectors_at_output, format)
             }
@@ -3437,7 +3500,7 @@ pub(crate) fn report(frames: f64) {
     }
     let take = |v: &AtomicU64| v.swap(0, Relaxed) as f64;
     let per_second = |v: f64| if seconds > 0.0 { v / seconds } else { 0.0 };
-    let [dlss, fsr, mvfg, ditto] = Generator::ALL.map(|g| g.index());
+    let [dlss, fsr, mvfg, ditto, _xess] = Generator::ALL.map(|g| g.index());
     for (name, index) in [("MVFG", mvfg), ("DittoSR", ditto)] {
         tracing::debug!(
             "  frame generation by {name}: per second {:.1} frames generated; per frame of the title {:.2} failed; \
@@ -4168,6 +4231,7 @@ mod card_time_tests {
             "layer: FSR frame generation",
             "layer: MVFG frame generation",
             "layer: DittoSR frame generation",
+            "layer: xess-cuda frame generation",
             "layer: frame generation's copies of the title's picture",
             "layer: frame generation's pictures into the window",
         ];

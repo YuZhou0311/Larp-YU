@@ -140,7 +140,8 @@ fn session(t: u32) -> u32 {
 pub(super) fn generation() -> (u32, &'static str, bool, bool) {
     if crate::slfg::live() {
         let n = crate::slfg::shown_per_frame();
-        return if n > 1 { (n, "DLSS", false, true) } else { (0, "", false, true) };
+        let name = if crate::xefg::cuda::active() { "xess-cuda" } else { "DLSS" };
+        return if n > 1 { (n, name, false, true) } else { (0, "", false, true) };
     }
     match crate::dlssfg::running() {
         Some(g) => (

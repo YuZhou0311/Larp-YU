@@ -418,12 +418,43 @@ pub fn load_mods() {
     });
 }
 
-/// Loads MFG Unlocker, `winmm.dll` (a proxy beside `larp.exe`, else Windows'
-/// own), and `mods\`, in that order. `host` (from `host_name::apply`,
-/// called before anything else that can load a mod) is dropped, and the main
-/// module's real name back, when they are loaded.
+/// Preloads `xess-cuda\version.dll` when `xess-cuda` was chosen
+/// before startup, preferring Streamline over NGX and skipping external
+/// `mfg\` proxies so they cannot collide on `_nvngx.dll`.
+fn load_xess_cuda() -> bool {
+    if !larp_hle::xefg::cuda::requested_at_start() {
+        return false;
+    }
+    match larp_hle::xefg::cuda::preload() {
+        Ok(path) => {
+            larp_hle::slfg::prefer();
+            tracing::info!(
+                path = %path.display(),
+                "xess-cuda: community proxy loaded before Streamline"
+            );
+            println!(
+                "framegen       xess-cuda: {} (Streamline proxy active)",
+                path.display()
+            );
+            true
+        }
+        Err(why) => {
+            tracing::warn!(reason = %why, "xess-cuda: not loaded");
+            eprintln!("xess-cuda not loaded ({why}); falling back.");
+            false
+        }
+    }
+}
+
+/// Loads `xess-cuda` (when `xess-cuda` is chosen) or MFG Unlocker, `winmm.dll`
+/// (a proxy beside `larp.exe`, else Windows' own), and `mods\`, in that order.
+/// `host` (from `host_name::apply`, called before anything else that can
+/// load a mod) is dropped, and the main module's real name back, when they
+/// are loaded.
 pub fn load_all(host: crate::host_name::Guard) {
-    load_mfg();
+    if !load_xess_cuda() {
+        load_mfg();
+    }
     load_winmm(host.shown_as());
     load_mods();
     drop(host);

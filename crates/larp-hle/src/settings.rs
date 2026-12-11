@@ -271,6 +271,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "2" => Some(2.0),
             "3" => Some(3.0),
             "4" if s.target == Target::FrameGenerator => Some(4.0),
+            "5" if s.target == Target::FrameGenerator => Some(5.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
         // A strength from 0 to 1, or off.
@@ -1197,6 +1198,18 @@ mod tests {
         assert_eq!(parsed_dims("2160p"), Some((3840, 2160)));
         assert_eq!(parse(res, "default"), Some(None));
         assert_eq!(parse(res, "800x600"), None);
+    }
+
+    #[test]
+    fn frame_generator_accepts_xess_cuda_name_and_index() {
+        let fg = SETTINGS
+            .iter()
+            .find(|s| s.key == "frame_generator")
+            .expect("frame_generator setting exists");
+        assert_eq!(parse(fg, "xess-cuda").flatten().map(|i| fg.choices[i].value), Some(5.0));
+        assert_eq!(parse(fg, "XeSS-CUDA").flatten().map(|i| fg.choices[i].value), Some(5.0));
+        assert_eq!(parse(fg, "5").flatten().map(|i| fg.choices[i].value), Some(5.0));
+        assert_eq!(parse(fg, "xess"), None);
     }
 
     #[test]

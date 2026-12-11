@@ -789,6 +789,19 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
     let title = larp_hle::runtime::Title::from_manifest(&manifest);
     let Ok(storage) = cfg.data_subdir(&format!("{:08X}/storage", title.id)) else { return (stream, card) };
     let settings = storage.with_file_name("settings.ini");
+    let fg_env = std::env::var_os("LARP_FRAME_GENERATOR")
+        .and_then(|v| v.into_string().ok())
+        .filter(|v| !v.trim().is_empty());
+    let want_xess_cuda = match fg_env.as_deref() {
+        Some(v) => larp_gpu::xefg::cuda::is_xess_cuda_value(v),
+        None => larp_hle::settings::layer_value(&settings, "frame_generator")
+            .as_deref()
+            .is_some_and(larp_gpu::xefg::cuda::is_xess_cuda_value),
+    };
+    larp_gpu::xefg::cuda::set_requested_at_start(want_xess_cuda);
+    if fg_env.is_none() && want_xess_cuda {
+        println!("settings       menu: frame_generator=xess-cuda (xess-cuda at startup)");
+    }
     let value = |key: &str| larp_hle::settings::menu_value(&settings, key);
     let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 14] = [
         ("controls", "LARP_CONTROLS", |v| match v {

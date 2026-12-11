@@ -58,6 +58,10 @@ pub(crate) const HERO_COMPOSITE: [&str; 2] = ["7affbd5bbaa830f3", "7c649c422f620
 /// switched off with `LARP_FG_HUDLESS=0` (the escape hatch if the composite
 /// detection ever misbehaves on a machine: frame generation then works
 /// exactly as it did before this capture existed).
+fn is_wanted(off: bool, generated_each: u32, slfg_live: bool, asked_count: u32) -> bool {
+    !off && (generated_each != 0 || (slfg_live && asked_count != 0))
+}
+
 #[inline]
 pub(crate) fn wanted() -> bool {
     static OFF: AtomicBool = AtomicBool::new(false);
@@ -71,7 +75,12 @@ pub(crate) fn wanted() -> bool {
             tracing::info!("hudless: LARP_FG_HUDLESS=0, interface capture off");
         }
     }
-    !OFF.load(Ordering::Relaxed) && crate::dlssfg::generated_each() != 0
+    is_wanted(
+        OFF.load(Ordering::Relaxed),
+        crate::dlssfg::generated_each(),
+        crate::slfg::live(),
+        crate::dlssfg::asked_count(),
+    )
 }
 
 /// The host textures of the last presents (their addresses): the textures
@@ -1199,5 +1208,14 @@ mod tests {
         // Old ring remains intact for 1280x720 captures.
         let frame3 = capture_submit_present(&mut ring, &mut alloc, 4, target, [1280, 720], 4, 4).unwrap();
         assert_ne!(frame3.texture.key, frame1.texture.key);
+    }
+
+    #[test]
+    fn wanted_activates_for_active_ngx_or_live_streamline_fg() {
+        assert!(!is_wanted(true, 1, true, 1));
+        assert!(!is_wanted(false, 0, false, 1));
+        assert!(!is_wanted(false, 0, true, 0));
+        assert!(is_wanted(false, 1, false, 0));
+        assert!(is_wanted(false, 0, true, 1));
     }
 }

@@ -254,7 +254,11 @@ pub(crate) fn init() {
         match load_and_init() {
             Ok(()) => {}
             Err(why) => {
-                tracing::warn!("Streamline frame generation (LARP_FG_BACKEND=streamline): {why}; larp's own present stays");
+                if crate::xefg::cuda::active() {
+                    tracing::warn!("xess-cuda / Streamline: {why}; larp's own present stays");
+                } else {
+                    tracing::warn!("Streamline frame generation (LARP_FG_BACKEND=streamline): {why}; larp's own present stays");
+                }
                 let _ = WHY_NOT.set(why);
             }
         }
@@ -878,6 +882,7 @@ static FG_PER: AtomicU32 = AtomicU32::new(1);
 static FG_STATUS: AtomicU32 = AtomicU32::new(0);
 static TAGGED: AtomicU64 = AtomicU64::new(0);
 static UNTAGGED: AtomicU64 = AtomicU64::new(0);
+static HUDLESS_TAGGED: AtomicU64 = AtomicU64::new(0);
 static SHOWN: AtomicU64 = AtomicU64::new(0);
 static PRESENTS: AtomicU64 = AtomicU64::new(0);
 
@@ -885,7 +890,11 @@ static PRESENTS: AtomicU64 = AtomicU64::new(0);
 /// `size` (the back buffer's): the frame's constants and tags, and frame
 /// generation switched as the layer's setting asks. Call only on a swap
 /// chain that is Streamline's ([`live`]).
-pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
+pub(crate) fn before_present(
+    frame: u64,
+    size: [u32; 2],
+    hudless: Option<(crate::hudless::HudlessCopy, [u32; 2])>,
+) {
     if !live() {
         return;
     }
@@ -912,6 +921,7 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
     };
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
     let sizes = inputs.as_ref().map(|f| [f.render, f.vectors_size, size]);
+    let mut hudless_tagged = false;
     let tagged = inputs.as_ref().is_some_and(|f| {
         if let Some(host) = crate::host::host() {
             host.order_frame_generation();
@@ -931,10 +941,18 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
         }
         let mut depth = abi::Resource::texture(f.depth.as_raw(), INPUT_STATE);
         let mut vectors = abi::Resource::texture(f.vectors.as_raw(), INPUT_STATE);
-        let tags = [
-            abi::ResourceTag::new(&mut depth, abi::BUFFER_DEPTH, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(f.render)),
-            abi::ResourceTag::new(&mut vectors, abi::BUFFER_MOTION_VECTORS, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(f.vectors_size)),
-        ];
+        let mut hudless_res = hudless
+            .as_ref()
+            .map(|(h, _)| abi::Resource::texture(h.texture.as_raw(), D3D12_RESOURCE_STATE_COPY_DEST.0 as u32));
+        let mut tags = Vec::with_capacity(3);
+        tags.push(abi::ResourceTag::new(&mut depth, abi::BUFFER_DEPTH, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(f.render)));
+        tags.push(abi::ResourceTag::new(&mut vectors, abi::BUFFER_MOTION_VECTORS, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(f.vectors_size)));
+        if let (Some((_, h_size)), Some(res)) = (hudless.as_ref(), hudless_res.as_mut()) {
+            tags.push(abi::ResourceTag::new(res, abi::BUFFER_HUDLESS_COLOR, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(*h_size)));
+            hudless_tagged = true;
+        } else {
+            tags.push(abi::ResourceTag::new(std::ptr::null_mut(), abi::BUFFER_HUDLESS_COLOR, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(size)));
+        }
         // SAFETY: tags of live textures of ours in their state of rest;
         // the lists that wrote them were submitted before this present.
         let code = unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, std::ptr::null_mut()) };
@@ -948,6 +966,8 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
             motion_vectors = ?f.vectors_size,
             back_buffer = ?size,
             camera = f.has_camera(),
+            hudless = hudless_tagged,
+            engine = if crate::xefg::cuda::active() { crate::xefg::cuda::engine_name() } else { "DLSS-G" },
             near = constants.camera_near,
             far = constants.camera_far,
             fov = constants.camera_fov,
@@ -960,17 +980,19 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
     });
     if !tagged {
         state.last_tagged = None;
+    } else if hudless_tagged {
+        HUDLESS_TAGGED.fetch_add(1, Relaxed);
     }
     if !tagged && state.on {
         // A menu, load or rejected input invalidates the previous tags.
-        let tags = [abi::BUFFER_DEPTH, abi::BUFFER_MOTION_VECTORS]
+        let tags = [abi::BUFFER_DEPTH, abi::BUFFER_MOTION_VECTORS, abi::BUFFER_HUDLESS_COLOR]
             .map(|kind| abi::ResourceTag::new(std::ptr::null_mut(), kind, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(size)));
         // SAFETY: null tags.
         unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, std::ptr::null_mut()) };
     }
     if tagged { &TAGGED } else { &UNTAGGED }.fetch_add(1, Relaxed);
     if let Some(f) = inputs {
-        state.kept.push(f.keep);
+        state.kept.push(Box::new((f.keep, hudless)));
         if state.kept.len() > 4 {
             state.kept.remove(0);
         }
@@ -985,8 +1007,11 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
     let Some(set_options) = functions.dlssg_set_options else { return };
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
     let on = on && wanted != 0;
+    let xess_cuda = crate::xefg::cuda::active();
     if on && state.native_most == 0 {
-        crate::mfg::try_unlock_loaded_providers();
+        if !xess_cuda {
+            crate::mfg::try_unlock_loaded_providers();
+        }
         let mut options = abi::DlssgOptions::new(abi::DLSSG_ON);
         options.num_back_buffers = buffers();
         options.color_width = size[0];
@@ -994,12 +1019,18 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
         let mut s = abi::DlssgState::default();
         // SAFETY: a structure to fill, options informing the estimate.
         let code = functions.dlssg_get_state.map_or(-1, |get| unsafe { get(&viewport, &mut s, &options) });
-        crate::mfg::try_unlock_loaded_providers();
+        if !xess_cuda {
+            crate::mfg::try_unlock_loaded_providers();
+        }
         let native_most = if dlssg_state_ok(code) { s.num_frames_to_generate_max.clamp(1, 5) } else { 1 };
         state.native_most = native_most;
-        state.most = crate::mfg::effective_max_generated(native_most).clamp(1, 5);
-        tracing::info!(most = state.most, native_most, code, "Streamline: DLSS Frame Generation: most frames generated to each on this card");
-    } else if on && state.native_most != 0 && !state.stepped_down {
+        state.most = if xess_cuda {
+            native_most
+        } else {
+            crate::mfg::effective_max_generated(native_most).clamp(1, 5)
+        };
+        tracing::info!(most = state.most, native_most, code, xess_cuda, "Streamline: DLSS Frame Generation: most frames generated to each on this card");
+    } else if on && state.native_most != 0 && !state.stepped_down && !xess_cuda {
         let refreshed = crate::mfg::effective_max_generated(state.native_most).clamp(1, 5);
         if refreshed != state.most {
             state.most = refreshed;
@@ -1010,7 +1041,7 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
     if !rearm && on == state.on && generated == state.generated {
         return;
     }
-    if on {
+    if on && !xess_cuda {
         crate::mfg::try_unlock_loaded_providers();
     }
     let try_set = |enable: bool, gen_count: u32| -> i32 {
@@ -1038,12 +1069,12 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
     let code = try_set(on, generated);
     tracing::info!(on, times = if on { generated + 1 } else { 1 }, code, result = abi::result_name(code), "Streamline: DLSS Frame Generation switched");
     if code == abi::RESULT_OK || code == abi::RESULT_WARN_OUT_OF_VRAM {
-        if on && !was_on {
+        if on && !was_on && !xess_cuda {
             crate::mfg::try_unlock_loaded_providers();
         }
         state.on = on;
         state.generated = generated;
-        if on && !crate::mfg::gate_patched() {
+        if on && !xess_cuda && !crate::mfg::gate_patched() {
             crate::mfg::try_unlock_loaded_providers();
             let unlocked = crate::mfg::effective_max_generated(state.native_most.max(1)).clamp(1, 5);
             if unlocked > state.most {
@@ -1163,21 +1194,41 @@ pub(crate) fn status() -> Option<String> {
     if !backend_streamline() {
         return None;
     }
+    let xess_cuda = crate::xefg::cuda::active();
+    let label = if xess_cuda {
+        "xess-cuda through Streamline"
+    } else {
+        "DLSS-G through Streamline"
+    };
+    let selected = crate::dlssfg::selected_generator();
     if let Some(why) = WHY_NOT.get() {
-        return Some(format!("Streamline: {why}."));
+        let prefix = if xess_cuda { "xess-cuda / Streamline" } else { "Streamline" };
+        return Some(format!("{prefix}: {why}."));
     }
     if !live() {
-        return Some("Streamline: not in (see the log).".to_owned());
+        return Some(format!("{label}: not in (see the log)."));
     }
     let state = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let mut said = match state.as_ref() {
-        Some(s) if s.on => format!("DLSS-G through Streamline: {}x (shown {}x).", s.generated + 1, FG_PER.load(Relaxed)),
-        _ => "DLSS-G through Streamline: off (on at the next frame with the upscaler's inputs).".to_owned(),
+        Some(s) if s.on => format!("{label}: {}x (shown {}x).", s.generated + 1, FG_PER.load(Relaxed)),
+        _ => format!("{label}: off (on at the next frame with the upscaler's inputs)."),
     };
     drop(state);
-    if let Some(note) = crate::mfg::status_note() {
-        said.push(' ');
-        said.push_str(&note);
+    if xess_cuda {
+        if matches!(
+            selected,
+            Some(g) if !matches!(g, crate::dlssfg::Generator::Xess | crate::dlssfg::Generator::Dlss)
+        ) {
+            said.push_str(" Restart to switch away from xess-cuda.");
+        }
+    } else {
+        if selected == Some(crate::dlssfg::Generator::Xess) {
+            said.push_str(" Restart after selecting xess-cuda to load xess-cuda.");
+        }
+        if let Some(note) = crate::mfg::status_note() {
+            said.push(' ');
+            said.push_str(&note);
+        }
     }
     Some(said)
 }
@@ -1193,9 +1244,11 @@ pub(crate) fn line(frames: f64) {
         return;
     }
     tracing::debug!(
-        "  Streamline frame generation: {presents} presents ({:.2} per title frame), {} tagged, {} without inputs, {} frames shown by DLSS-G, status {:#x}",
+        "  Streamline frame generation ({}): {presents} presents ({:.2} per title frame), {} tagged ({} hudless), {} without inputs, {} frames shown, status {:#x}",
+        if crate::xefg::cuda::active() { "xess-cuda" } else { "DLSS-G" },
         presents as f64 / frames.max(1.0),
         TAGGED.swap(0, Relaxed),
+        HUDLESS_TAGGED.swap(0, Relaxed),
         UNTAGGED.swap(0, Relaxed),
         SHOWN.swap(0, Relaxed),
         FG_STATUS.load(Relaxed),
