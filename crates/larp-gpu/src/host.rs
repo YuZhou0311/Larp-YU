@@ -585,6 +585,7 @@ impl Spans {
 
 mod copy_stream;
 mod dependencies;
+pub(crate) mod timeline;
 
 /// The copies `copies` in the order they were taken, as the copy
 /// queue's runs: indices into `copies`, in order. The same bytes are the
@@ -8695,6 +8696,7 @@ impl Host {
             fail(format_args!("the copy queue's fence could not be signalled ({e})"));
         }
         self.copy_sent.store(value, Ordering::Release);
+        timeline::push("signal", timeline::COPY, [value, 0, 0, 0]);
         COPY_COUNTS[COPY_SIGNAL_COUNT].fetch_add(1, Ordering::Relaxed);
         COPIES_UNSIGNALLED.store(false, Ordering::Relaxed);
     }
@@ -8881,6 +8883,7 @@ impl Host {
                 fail(format_args!("the copy queue's fence could not be signalled ({e})"));
             }
             self.copy_sent.store(value, Ordering::Release);
+            timeline::push("signal", timeline::COPY, [value, 0, 0, 0]);
             COPY_COUNTS[COPY_SIGNAL_COUNT].fetch_add(1, Ordering::Relaxed);
         }
         let value = self.copy_sent.load(Ordering::Acquire);
@@ -8891,7 +8894,11 @@ impl Host {
         waited[queue] = value;
         COPY_WAITS[0].fetch_add(1, Ordering::Relaxed);
         // SAFETY: a plain query.
-        if unsafe { self.copy_fence.GetCompletedValue() } >= value {
+        let completed = unsafe { self.copy_fence.GetCompletedValue() };
+        if completed == u64::MAX {
+            fail(format_args!("device removed while checking the copy fence"));
+        }
+        if completed >= value {
             return;
         }
         // SAFETY: our queue and the copy queue's fence, at a value whose
@@ -8900,6 +8907,7 @@ impl Host {
             fail(format_args!("a host queue could not be told to wait for the copy queue ({e})"));
         }
         COPY_WAITS[1].fetch_add(1, Ordering::Relaxed);
+        timeline::push("wait", queue, [timeline::COPY as u64, value, completed, 0]);
         crate::cardzones::behind(queue, crate::cardzones::WAIT_COPY);
     }
 
@@ -8962,9 +8970,18 @@ impl Host {
         let _zone = larp_tracy::zone!("texture_send");
         // The mip handles' first: a handle's slots are made again after its
         // texture's copies, under the same holds.
+        let start = timeline::on().then(std::time::Instant::now);
         self.mips_send(number);
+        let mips = start.map(|_| std::time::Instant::now());
         if let Some(drained) = crate::texevents::take() {
             self.texture_drain(number, drained);
+        }
+        if let (Some(begin), Some(end)) = (start, mips) {
+            let mip_us = end.duration_since(begin).as_micros() as u64;
+            let drain_us = end.elapsed().as_micros() as u64;
+            if mip_us + drain_us >= 10 {
+                timeline::push("textures", timeline::CPU, [number, mip_us, drain_us, 0]);
+            }
         }
         let due = crate::texevents::due();
         if !due.is_empty() {
@@ -10695,8 +10712,16 @@ impl Host {
     /// queue after it returns is behind the wait.
     fn order(&self, queue: usize, value: u64, why: usize) -> bool {
         let mut waited = self.waited.lock().unwrap_or_else(|e| e.into_inner());
+        if value <= waited[queue] {
+            return false;
+        }
+        let other = crate::queues::other(queue);
         // SAFETY: a plain query.
-        if value <= waited[queue] || unsafe { self.fences[crate::queues::other(queue)].GetCompletedValue() } >= value {
+        let completed = unsafe { self.fences[other].GetCompletedValue() };
+        if completed == u64::MAX {
+            fail(format_args!("device removed while checking queue {other}'s fence"));
+        }
+        if completed >= value {
             return false;
         }
         // SAFETY: our queue and the other queue's fence, at a value whose
@@ -10706,6 +10731,7 @@ impl Host {
         }
         waited[queue] = value;
         crate::queues::waited(queue, why);
+        timeline::push("wait", queue, [other as u64, value, completed, why as u64]);
         crate::cardzones::behind(queue, crate::cardzones::WAIT_OTHER);
         // For the card's clock: the queue stands at this wait once what
         // was sent to it so far has run, until the other reaches `value`.
@@ -10738,6 +10764,7 @@ impl Host {
         // SAFETY: our queue and its fence.
         unsafe { self.queues[queue].Signal(&self.fences[queue], value) }?;
         self.signalled[queue].store(value, Ordering::Release);
+        timeline::push("signal", queue, [value, 0, 0, 0]);
         Ok(value)
     }
 
@@ -11366,6 +11393,7 @@ impl Host {
         crate::submitzones::to(crate::submitzones::Place::Sweep);
         self.sweep(late);
         crate::submitzones::to(crate::submitzones::Place::Lock);
+        let lock_begin = timeline::on().then(std::time::Instant::now);
         #[cfg(feature = "diagnostics")]
         let called = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
@@ -11375,6 +11403,7 @@ impl Host {
         // One submission at a time from preparation to copy-back: snapshots
         // and the ranges shaders write are per host copy, not per submission.
         let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        let lock_end = lock_begin.map(|_| std::time::Instant::now());
         #[cfg(feature = "diagnostics")]
         let locked = std::time::Instant::now();
         crate::submitzones::to(crate::submitzones::Place::Plan);
@@ -11418,6 +11447,10 @@ impl Host {
         // The title's freed view slots whose lists have finished go back to its pool.
         crate::slotfree::send();
         let this_submission = STARTED.fetch_add(1, Ordering::AcqRel) + 1;
+        if let (Some(begin), Some(end)) = (lock_begin, lock_end) {
+            timeline::push("submit", queue, [this_submission, runs.len() as u64,
+                end.duration_since(begin).as_micros() as u64, end.elapsed().as_micros() as u64]);
+        }
         // The graphics queue's work of this submission (its sends, and its
         // lists if they run there) goes behind a compute flight the title's
         // value waits before it wait for. Otherwise it waits for compute
@@ -11831,6 +11864,7 @@ impl Host {
                 // thread queued it: the lists may read what any of them
                 // copies.
                 self.behind_copies(queue);
+                timeline::push("execute", queue, [this_submission, lists.len() as u64, ends.len() as u64, submitted[queue]]);
                 self.send_groups(&mut submitted, queue, &lists, &ends)
             });
             self.card_sent(queue);
@@ -11887,6 +11921,7 @@ impl Host {
                 layers: crate::cardzones::layers_sent(runs.len(), queue),
                 sent_at: crate::cardzones::sent_at(),
             };
+            timeline::push("sent", queue, [this_submission, fence, sent.sent_at.submission, self.copy_sent.load(Ordering::Relaxed)]);
             working(was_working);
             return Some((submitted, sent));
         }
@@ -15552,7 +15587,7 @@ fn present_delay(
 }
 
 impl Presenter {
-    fn defer_flip(&mut self, fence: &ID3D12Fence, value: u64, read_now: bool) -> bool {
+    fn defer_flip(&mut self, fence: &ID3D12Fence, value: u64, read_now: bool, frame: u64) -> bool {
         let Some(worker) = self.flip.as_mut() else { return false };
         let last = self.meter.presented;
         flip::deadline(
@@ -15564,7 +15599,7 @@ impl Presenter {
             !crate::reflex::off(),
         )
         .zip(last)
-        .is_some_and(|(due, last)| worker.submit(&self.swap_chain, fence, value, due, last))
+        .is_some_and(|(due, last)| worker.submit(&self.swap_chain, fence, value, due, last, frame))
     }
 }
 
@@ -15582,6 +15617,7 @@ mod flip {
     }
 
     struct Job {
+        frame: u64,
         chain: IDXGISwapChain3,
         fence: ID3D12Fence,
         value: u64,
@@ -15634,10 +15670,11 @@ mod flip {
         }
 
         pub(super) fn submit(
-            &mut self, chain: &IDXGISwapChain3, fence: &ID3D12Fence, value: u64, due: Instant, previous: Instant,
+            &mut self, chain: &IDXGISwapChain3, fence: &ID3D12Fence, value: u64, due: Instant, previous: Instant, frame: u64,
         ) -> bool {
             debug_assert!(!self.pending);
-            let job = Job { chain: chain.clone(), fence: fence.clone(), value, queued: Instant::now(), due, previous };
+            let job = Job { frame, chain: chain.clone(), fence: fence.clone(), value, queued: Instant::now(), due, previous };
+            timeline::push("queued", timeline::CPU, [frame, value, job.queued.saturating_duration_since(previous).as_micros() as u64, 0]);
             self.pending = self.send.send(job).is_ok();
             self.pending
         }
@@ -15668,13 +15705,22 @@ mod flip {
         let mut last_call = None;
         while let Ok(mut job) = jobs.recv() {
             job.due = adjust(job.due, job.previous, last_call);
+            let frame = job.frame;
+            let received = Instant::now();
             // SAFETY: the job keeps the signalled fence alive until after Present.
-            let ok = unsafe {
-                job.fence.GetCompletedValue() >= job.value
-                    || (job.fence.SetEventOnCompletion(job.value, event).is_ok()
-                        && WaitForSingleObject(event, 2000) == windows::Win32::Foundation::WAIT_OBJECT_0)
+            let completed = unsafe { job.fence.GetCompletedValue() };
+            let target = job.value;
+            if completed == u64::MAX {
+                fail(format_args!("present worker detected device removal"));
+            }
+            timeline::push("received", timeline::CPU, [frame, target, completed, 0]);
+            // SAFETY: the event belongs to this worker and job owns the fence.
+            let ok = completed >= target || unsafe {
+                job.fence.SetEventOnCompletion(target, event).is_ok()
+                    && WaitForSingleObject(event, 2000) == windows::Win32::Foundation::WAIT_OBJECT_0
             };
             let ready = Instant::now();
+            timeline::push("ready", timeline::CPU, [frame, target, ok as u64, 0]);
             let wait = job.due.saturating_duration_since(ready);
             if let Some(sleep) = wait.checked_sub(Duration::from_micros(1250)) {
                 std::thread::sleep(sleep);
@@ -15683,6 +15729,7 @@ mod flip {
                 std::hint::spin_loop();
             }
             let start = Instant::now();
+            timeline::push("dxgi", timeline::CPU, [frame, 0, 0, 0]);
             // SAFETY: the producer holds off all other swap chain operations
             // until this job releases its reference and returns its timestamp.
             let result = unsafe { job.chain.Present(0, present_flags()) };
@@ -15707,6 +15754,9 @@ mod flip {
             crate::overlay::perf::frame();
             let elapsed = at.duration_since(job.queued);
             let interval = at.duration_since(job.previous);
+            let dispatch_us = received.duration_since(job.queued).as_micros() as u64;
+            let fence_us = ready.duration_since(received).as_micros() as u64;
+            timeline::push("flip", timeline::CPU, [frame, interval.as_micros() as u64, dispatch_us, fence_us]);
             drop(job);
             if !ok {
                 // Stop accepting jobs before acknowledging this one. Otherwise
@@ -15721,8 +15771,9 @@ mod flip {
             }
             // After replying, attribute a long present to this frame. The
             // 150-frame maxima can belong to four different frames.
-            if interval >= Duration::from_millis(100) {
+            if interval >= Duration::from_millis(50) {
                 tracing::info!(
+                    frame, target, completed, dispatch_us, fence_us,
                     interval_us = interval.as_micros() as u64,
                     queued_late_us = samples[0].as_micros() as u64,
                     fence_late_us = samples[1].as_micros() as u64,
@@ -16771,6 +16822,17 @@ impl Host {
         frame: u64,
     ) -> Option<bool> {
         let _zone = larp_tracy::zone!("present: copy and Present");
+        if timeline::on() {
+            timeline::push("present", timeline::CPU, [frame, STARTED.load(Ordering::Relaxed), finished(), 0]);
+            if frame % 32 == 0 && crate::cardzones::times() {
+                for q in 0..2 {
+                    timeline::push("calibrating", q, [frame, 0, 0, 0]);
+                    if let Some((ticks, hz)) = self.queue_clock(q) {
+                        timeline::push("clock", q, [frame, ticks, hz, 0]);
+                    }
+                }
+            }
+        }
         let texture = &shown.texture;
         // SAFETY: a live resource.
         let desc = unsafe { texture.GetDesc() };
@@ -16823,7 +16885,10 @@ impl Host {
             && let Some(worker) = &mut p.flip
         {
             match worker.finish() {
-                Ok(Some(at)) => p.meter.frame_at(p.hwnd, at),
+                Ok(Some(at)) => {
+                    timeline::push("ack", timeline::CPU, [frame, at.elapsed().as_micros() as u64, 0, 0]);
+                    p.meter.frame_at(p.hwnd, at)
+                }
                 Ok(None) => {}
                 Err(_) => {
                     tracing::warn!("present worker stopped without acknowledging a flip");
@@ -17207,7 +17272,7 @@ impl Host {
                 if let Some((buffer, footprint)) = capture {
                     crate::capture::save_read_back(frame, &buffer, &footprint);
                 }
-                if !p.defer_flip(&self.present_sync_fence, v2, read_now) {
+                if !p.defer_flip(&self.present_sync_fence, v2, read_now, frame) {
                     p.meter.pace_present();
                     let _zone = larp_tracy::zone!("swap chain Present");
                     presented(p.swap_chain.Present(0, present_flags()));
@@ -17248,7 +17313,7 @@ impl Host {
             // With the swap chain on GRAPHICS, the copy already has a signal
             // from send_lists. No extra queue handoff or CPU wait is needed.
             // Keep recycling the list against FINISHED, never the raw fence.
-            if flown != 0 && p.defer_flip(&self.fences[crate::queues::GRAPHICS], copy_fence, read_now) {
+            if flown != 0 && p.defer_flip(&self.fences[crate::queues::GRAPHICS], copy_fence, read_now, frame) {
                 #[cfg(feature = "diagnostics")]
                 return Some(probe.is_some_and(|b| crate::capture::black(&b)));
                 #[cfg(not(feature = "diagnostics"))]

@@ -675,7 +675,7 @@ fn behind_name(behind: u8) -> &'static str {
 /// the queue ahead of them (`WAIT_` bits).
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Sending {
-    submission: u64,
+    pub(crate) submission: u64,
     clock: u64,
     behind: u8,
 }
@@ -840,6 +840,7 @@ fn landed_on(queue: usize, zones: &OnList, sent: Sending) {
             READ_BACKS[queue].lock().unwrap_or_else(|e| e.into_inner()).add(t[m.closed].saturating_sub(end));
             end = end.max(t[m.closed]);
         }
+        crate::host::timeline::push("gpu", queue, [sent.submission, t[0], end, sent.behind as u64]);
         SPANS[queue].lock().unwrap_or_else(|e| e.into_inner()).spans.push(Span {
             start: t[0],
             end,
