@@ -585,6 +585,7 @@ impl Spans {
 
 mod copy_stream;
 mod dependencies;
+mod access_graph;
 pub(crate) mod timeline;
 
 /// The copies `copies` in the order they were taken, as the copy
@@ -5845,6 +5846,8 @@ struct TexUse {
 /// by a computed index is not in it.
 #[derive(Default)]
 struct Touch {
+    // Observational only. A projected conflict cannot authorize a shorter wait.
+    groups: Option<Box<access_graph::TextureGroups>>,
     textures: FastMap<usize, TexUse>,
     /// By host copy (its pointer): title address ranges, sorted and joined.
     reads: FastMap<usize, Vec<(usize, usize)>>,
@@ -5871,13 +5874,25 @@ impl Touch {
     /// what its own work did, `noted`; `from`, its host queue's fence value
     /// signalled last before its lists.
     fn of(runs: &[&HostList], card: Option<&CardPlan>, noted: &PreludeNotes, from: u64) -> Touch {
+        Self::grouped(runs, card, noted, from, &[])
+    }
+
+    fn grouped(runs: &[&HostList], card: Option<&CardPlan>, noted: &PreludeNotes, from: u64, groups: &[usize]) -> Touch {
         use std::sync::Arc;
         let mut t = Touch { from, ..Touch::default() };
+        if access_graph::enabled() && groups.len() == runs.len() {
+            t.groups = Some(Box::default());
+        }
         let add = |to: &mut FastMap<usize, Vec<(usize, usize)>>, shadow: usize, from: usize, end: usize| {
             to.entry(shadow).or_default().push((from, end));
         };
-        for list in runs {
+        for (i, list) in runs.iter().enumerate() {
             for (&key, n) in list.named.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+                if let Some(trace) = &mut t.groups {
+                    // Both overlapping flights retain the HostTexture. The Arc address
+                    // identifies a live generation within that overlap only.
+                    trace.record(n._copy.texture.as_raw() as usize, key as u64, n.write, groups[i]);
+                }
                 t.textures.entry(key).or_insert(TexUse { write: false, bracket: false }).write |= n.write;
             }
             {
@@ -6057,15 +6072,18 @@ fn across(
     floor: u64,
 ) -> (u64, Option<(u64, [u32; 2])>) {
     let mut shared = 0;
+    let mut last_pair = None;
     let mut pairs = [0u64; 3];
     let (mut latest, mut found) = (0, [0u32; 2]);
     for &(fence, other) in flights {
         let Some(other) = other else {
             shared = fence;
+            last_pair = None;
             continue;
         };
         let s = meet(t, other);
         if s.order {
+            last_pair = Some((other, shared, s.textures));
             shared = fence;
         }
         for (n, on) in pairs.iter_mut().zip([s.textures, s.ranges, s.held]) {
@@ -6088,6 +6106,11 @@ fn across(
             latest = fence;
             found[0] = n;
         }
+    }
+    if let Some((other, previous, true)) = last_pair
+        && access_graph::enabled()
+    {
+        access_graph::observe(queue, other, t, shared, previous.max(floor).max(waited).max(latest));
     }
     (shared, (latest > 0).then_some((latest, found)))
 }
@@ -11810,10 +11833,10 @@ impl Host {
         // work while they may run; the lists behind the other queue's
         // flights they need. (Every signal of a host queue is made under the
         // submission lock: the next on `queue` is this submission's first.)
-        let touch = if late {
+        let mut touch = if late {
             let from = submitted[queue];
             if own {
-                let t = Box::new(Touch::of(runs, card.as_ref(), &noted, from));
+                let t = Box::new(Touch::grouped(runs, card.as_ref(), &noted, from, &groups_of));
                 if queue == crate::queues::GRAPHICS {
                     self.graphics_lists(&t, floor);
                 } else {
@@ -11822,7 +11845,7 @@ impl Host {
                 Some(FlightTouch::Ready(t))
             } else if queue == crate::queues::GRAPHICS {
                 if self.has_flights(crate::queues::COMPUTE, floor) {
-                    let t = Box::new(Touch::of(runs, card.as_ref(), &noted, from));
+                    let t = Box::new(Touch::grouped(runs, card.as_ref(), &noted, from, &groups_of));
                     self.graphics_lists(&t, floor);
                     Some(FlightTouch::Ready(t))
                 } else {
@@ -11833,7 +11856,7 @@ impl Host {
                     })
                 }
             } else if self.has_flights(crate::queues::GRAPHICS, floor) {
-                let t = Box::new(Touch::of(runs, card.as_ref(), &noted, from));
+                let t = Box::new(Touch::grouped(runs, card.as_ref(), &noted, from, &groups_of));
                 self.compute_lists(&t, after[crate::queues::GRAPHICS], floor, setup);
                 Some(FlightTouch::Ready(t))
             } else {
@@ -11873,6 +11896,9 @@ impl Host {
                 Ok(sent) => sent,
                 Err(e) => fail(format_args!("a submission sent ahead could not be followed by a signal ({e})")),
             };
+            if let Some(FlightTouch::Ready(t)) = &mut touch && let Some(groups) = &mut t.groups {
+                groups.finish(&marks);
+            }
             let mut closed: Vec<Closed> = Vec::new();
             let mut backs: Vec<(usize, usize)> = Vec::new();
             let mut writes: Vec<(usize, crate::queue::Written, usize, u64)> = Vec::new();

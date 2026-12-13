@@ -88,6 +88,8 @@ use windows::core::Interface;
 
 use crate::host::HostList;
 
+mod audit;
+
 // D3D12_BARRIER_SYNC bits.
 pub(crate) const SYNC_NONE: u32 = 0;
 pub(crate) const SYNC_ALL: u32 = 0x1;
@@ -848,6 +850,7 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
     read.says.clear();
     read.twins.clear();
     read.refused = 0;
+    let mut single_buffer = None;
     #[cfg(feature = "diagnostics")]
     {
         read.told.clear();
@@ -883,6 +886,7 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
                     };
                     #[cfg(feature = "diagnostics")]
                     stats::add(stats::BUFFER_ENTRIES, u64::from(group.count));
+                    single_buffer = audit::single(count, records);
                     for r in records {
                         let g = Global { sync: r.sync, access: r.access };
                         #[cfg(feature = "diagnostics")]
@@ -922,6 +926,9 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
                 }
             }
         }
+    }
+    if audit::enabled() {
+        audit::observe(single_buffer, read);
     }
     #[cfg(feature = "diagnostics")]
     {

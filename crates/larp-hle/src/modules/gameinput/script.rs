@@ -201,6 +201,20 @@ struct Scripted {
     triggers: [Option<f32>; 2],
 }
 
+// An isolated benchmark may finish through the title's normal suspend path.
+// Require an explicit opt-in and an entire control batch, never a route comment.
+fn finish_trial(batch: &str, opt_in: bool) -> bool {
+    opt_in && batch.lines().eq(["# suspend-test", "# end"])
+}
+
+#[test]
+fn only_a_complete_opted_in_test_can_suspend() {
+    assert!(finish_trial("# suspend-test\r\n# end\r\n", true));
+    assert!(!finish_trial("# suspend-test\n# end", false));
+    assert!(!finish_trial("# suspend-test", true));
+    assert!(!finish_trial("1s press X\n# suspend-test\n# end", true));
+}
+
 /// A local test route can be replaced between waypoints. Only complete
 /// batches are accepted, so a partial write cannot leave a stick held.
 struct LiveScript {
@@ -220,6 +234,10 @@ impl LiveScript {
             return None;
         }
         self.last = text;
+        if finish_trial(&self.last, std::env::var("LARP_TEST_SUSPEND").as_deref() == Ok("1")) {
+            super::super::lifecycle::end_title("scripted trial complete", Box::new(|| {}));
+            return None;
+        }
         match parse(&self.last) {
             Ok(steps) => Some(steps),
             Err((line, e)) => {
