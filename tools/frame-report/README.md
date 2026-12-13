@@ -135,3 +135,44 @@ from each batch's end time. Treat sub-frame alignment as approximate.
 Hardware counters, script inputs and screenshots must still be inspected
 before treating two samples as comparable. A test that misses its frame
 target stays in the CSV.
+
+### Comparing host queue routing
+
+`queue_report.py` adds queue observations to each validated segment. Use
+Python 3.10 or later. Explicitly set `LARP_SUBRENDER_WORKERS`, `LARP_ONE_QUEUE`
+and `LARP_FG_PRESENT_QUEUE=0`. Leave `LARP_GPU_TIMING` unset, including for
+the detailed runs. For the first pass set `LARP_CARD_TIMES=1` and allow at
+least two complete five-second reports. Repeat without it for performance.
+The tool checks the 4K branch's G-buffer signature, initial real hit-distance
+binding and guide target configuration and rejects logged SR fallbacks.
+One startup message cannot verify every frame's guide contents.
+
+```powershell
+python -B tools/frame-report/queue_report.py --gpu-utc-offset 8 .\Q7 .\Q5 .\Q5S
+```
+
+Omit the offset for runs without GPU samples. With it, place a single
+GPU's unmodified `nvidia-smi` output in each run's `gpu.csv`. Use
+`--format=csv,noheader,nounits -lms 500` and the following query order.
+
+```text
+timestamp,power.draw,power.limit,utilization.gpu,utilization.memory,clocks.current.graphics,clocks.current.memory,temperature.gpu,memory.used
+```
+
+`g_` and `c_` refer to two DIRECT queues. The latter carries guest compute
+submissions. Only consecutive report boundaries inside the input segment
+are used. Card windows are frame weighted. COPY summaries have no frame
+count and are averaged per report. Empty fields have insufficient evidence.
+The tag on a sent gap names a preceding wait and does not assign a cause.
+The probe estimate overlaps other gap fields. See the
+[experiment notes](../../docs/4k-queue-experiments.zh-CN.md) for limits.
+
+For a build with the diagnostics feature, add `--diagnostic-counts` when
+both `larp_gpu::queues` and `larp_gpu::barriers` have debug logging enabled.
+Queue waits, bottom-of-pipe writes, and title barriers are sampled separately.
+Each must have at least one complete window per segment. The extra fields are
+averages of per-frame counts, weighted equally per complete report. The
+global count precedes coalescing. A wait attributed to one reason can
+also enforce other dependencies. Early and end matches refer to guest
+value waits resolved by an in-flight write. They are not additional GPU
+wait commands and do not say how much time a signal saved.

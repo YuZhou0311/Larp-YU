@@ -2,6 +2,8 @@
 
 2026-12-13 · Larp-YU / Windows D3D12 / RTX 5070 · [第一轮实测与交付](4k-dispatch-results.zh-CN.md) · [第二轮定位与下一项改动](4k-phase-profile.zh-CN.md)
 
+2026-12-14 更新 · [渲染管线下一阶段优化方案](4k-render-pipeline-next.zh-CN.md) · [队列实验、慢帧与上游对照](4k-queue-experiments.zh-CN.md)
+
 **本轮进展见 [Guides 后续开发与验收](4k-execution.zh-CN.md)。** 首轮交付了 RR 相机快照和预热清单改进。两对植被联合编译保留为实验选项，静态表项复用已撤回。第二轮完成阶段和着色器归因。后续在 Guides 深度匹配修复的基础上，按下列条件实测四步开发和五条架构路线，分别列出代码、默认状态和仍未解决的问题。
 
 | 开发顺序 | 要交付的代码 | 主要收益 | 开工依据 |

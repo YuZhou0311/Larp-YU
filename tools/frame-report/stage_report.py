@@ -60,8 +60,13 @@ def measure(folder):
     lines = (folder / "err.log").read_text(encoding="utf-8-sig", errors="replace").splitlines()
     env = dict(line.split(None, 1) for line in (folder / "env.txt").read_text(encoding="utf-8-sig").splitlines()
                if len(line.split(None, 1)) == 2)
-    validate(lines, env)
     points = segments(lines, (folder / "route.txt").read_text(encoding="utf-8-sig"))
+    yield from measure_segments(folder, lines, env, points)
+
+
+def measure_segments(folder, lines, env, points, fields=FIELDS):
+    """Compute Present statistics from one snapshot of a trial's logs."""
+    validate(lines, env)
     data = []
     for row in report.windows(lines):
         values = row.get("_intervals", [])
@@ -79,7 +84,7 @@ def measure(folder):
         stats = report.summarize([{**sample[0][-1], "frames": len(values), "_intervals": values}])["present"]
         yield dict(run=folder.name, segment=tag, card_times=env.get("LARP_CARD_TIMES", "0"),
                    frame_start=frame, n=len(values), duration_s=round(sec, 3),
-                   **{key: stats[key] for key in FIELDS}, first_use=env.get("LARP_PSO_GUIDE", "off"),
+                   **{key: stats[key] for key in fields}, first_use=env.get("LARP_PSO_GUIDE", "off"),
                    slots=env.get("LARP_STATIC_SLOTS", "0"), present_queue=env.get("LARP_FG_PRESENT_QUEUE", "0"))
 
 
