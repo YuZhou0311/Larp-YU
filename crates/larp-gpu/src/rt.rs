@@ -563,6 +563,8 @@ fn allocate(len: u64, triangles: u64, array: bool) -> Option<Arc<Range>> {
     r
 }
 
+mod repeats;
+
 /// The triangles of a geometry as the host builds it (D3D12's primitive indices run below it).
 fn triangles_of(d: &D3D12_RAYTRACING_GEOMETRY_DESC) -> u32 {
     // SAFETY: triangle descriptions (`geometry` makes only those).
@@ -3993,6 +3995,11 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     }
     if descs.is_empty() {
         return passes;
+    }
+    if repeats::enabled() {
+        for (desc, k, _) in &descs {
+            repeats::record(&jobs[*k], desc.Inputs.Flags.0 as u32, rehydrate);
+        }
     }
     // The layer's scratch, for a rehydrate call's builds.
     SCRATCH_MOST.fetch_max(scratch_len, Ordering::Relaxed);

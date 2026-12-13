@@ -117,3 +117,21 @@ and camera before attributing a result to movement. Exclude capture
 readbacks and menus from active sections. Report collisions, interrupted
 routes and changes in viewpoint. Avoid combining unrelated sections
 when calculating the slowest continuous interval.
+
+### Short 4K RR comparisons
+
+Run `python stage_report.py path/to/first path/to/second > comparison.csv`.
+Each folder holds the full `err.log`, a whitespace-separated environment
+snapshot in `env.txt`, and `route.txt` with the issued batches from the live
+input script in order. Begin each batch with `# <timestamp>` using a zoned
+ISO timestamp and end it with `# end`. Add one `# segment still 12` line to
+measure 12 seconds from receipt. Give each measured segment its own name.
+Keep at least one full reporting window after the final segment.
+
+The tool checks the Series X test profile's rendering settings, route
+receipt, coverage and clean shutdown. Verify the console choice separately
+in the run command. The timestamps of individual intervals are reconstructed
+from each batch's end time. Treat sub-frame alignment as approximate.
+Hardware counters, script inputs and screenshots must still be inspected
+before treating two samples as comparable. A test that misses its frame
+target stays in the CSV.

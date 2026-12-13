@@ -455,6 +455,9 @@ pub(crate) struct TablePlan {
     /// The entries it names, a bit each (entry k: bit k % 64 of word
     /// k / 64): what a bind tests a list's owed entries against.
     pub(crate) named_bits: Vec<u64>,
+    /// Slot-only accesses known entirely from this translation. No heap
+    /// addresses, descriptor contents or resource identities are cached.
+    pub(crate) static_slots: Option<Vec<u64>>,
     /// The views it picks by a root constant (`root_indexed_views`).
     pub(crate) indexed: Vec<larp_shader::resource::RootIndexedView>,
     /// The entries the shader moves halves through (`half_views`), in order,
@@ -473,6 +476,8 @@ pub(crate) struct TablePlan {
     #[cfg(feature = "diagnostics")]
     pub(crate) constant_reads: Vec<(u32, u32, u32)>,
 }
+
+mod slot_plan;
 
 impl Plan {
     fn of(t: &Translated) -> Plan {
@@ -521,26 +526,29 @@ impl Plan {
                 let mut halves: Vec<u32> = half_dwords.iter().map(|d| d / 8).collect();
                 halves.sort_unstable();
                 halves.dedup();
+                let every_slot = host.slot_views.contains(&(slot, larp_shader::emit::EVERY_ENTRY));
+                let indexed: Vec<_> = host.root_indexed_views.iter().filter(|v| v.table_slot == slot).copied().collect();
+                let mut slot_bits = Vec::new();
+                for v in host.slot_views.iter().filter(|v| v.0 == slot && v.1 != larp_shader::emit::EVERY_ENTRY) {
+                    let at = v.1 as usize / 64;
+                    if slot_bits.len() <= at {
+                        slot_bits.resize(at + 1, 0u64);
+                    }
+                    slot_bits[at] |= 1 << (v.1 % 64);
+                }
+                let static_slots = (indexed.is_empty() && (every_slot || !slot_bits.is_empty()) && slot_plan::enabled())
+                    .then(|| slot_plan::make(&named_bits, &halves, &slot_bits, every_slot));
                 TablePlan {
                     slot,
                     used,
                     named,
                     named_bits,
-                    indexed: host.root_indexed_views.iter().filter(|v| v.table_slot == slot).copied().collect(),
+                    indexed,
+                    static_slots,
                     halves,
                     half_dwords,
-                    slot_bits: {
-                        let mut bits = Vec::new();
-                        for v in host.slot_views.iter().filter(|v| v.0 == slot && v.1 != larp_shader::emit::EVERY_ENTRY) {
-                            let at = v.1 as usize / 64;
-                            if bits.len() <= at {
-                                bits.resize(at + 1, 0u64);
-                            }
-                            bits[at] |= 1 << (v.1 % 64);
-                        }
-                        bits
-                    },
-                    every_slot: host.slot_views.contains(&(slot, larp_shader::emit::EVERY_ENTRY)),
+                    slot_bits,
+                    every_slot,
                     #[cfg(feature = "diagnostics")]
                     constant_reads: host
                         .constant_reads

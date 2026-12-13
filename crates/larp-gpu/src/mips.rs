@@ -1165,6 +1165,7 @@ pub fn landed(into: Destination, ok: bool) {
 
 /// `D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT`.
 const PLACEMENT: u64 = 512;
+mod linear;
 
 /// What a buffer's detiling made.
 struct Detiled {
@@ -1379,6 +1380,7 @@ fn detile(
     let mut detile_parts = Vec::new();
     let slices: BTreeSet<u32> = parts.iter().map(|p| p.1).collect();
 
+    let use_linear = slices.len() == 1 && linear::enabled();
     for slice in slices {
         // (The title's slice in the layout as it is; the one slice of a
         // relocated one.)
@@ -1397,7 +1399,12 @@ fn detile(
         detile_parts.extend(these.iter().map(|&&(mip, _, _, footprint, rows, _)| {
             crate::texture::Part { mip: mip - shift, slice: in_layout, footprint, rows }
         }));
-        if !crate::texture::detile_into(r, bytes, data, &detile_parts) {
+        let cached = if use_linear {
+            linear::try_upload(r, bytes, data, &detile_parts, total, these.iter().map(|p| (p.2, p.5)))
+        } else {
+            None
+        };
+        if !cached.unwrap_or_else(|| crate::texture::detile_into(r, bytes, data, &detile_parts)) {
             add(NOT_DETILED, 1);
             continue;
         }

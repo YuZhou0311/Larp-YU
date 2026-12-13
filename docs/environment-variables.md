@@ -19,6 +19,19 @@
 
 The bundled `series-s.cmd` / `series-x.cmd` launchers clear inherited `LARP_*` variables in `Larp\bin\launch.ps1`. To override a variable through those launchers, add it **after the cleanup block** in that script. When invoking `larp.exe run` directly, shell variables are inherited.
 
+### 4K rendering experiments
+
+These options are off by default. See the [execution notes](4k-execution.zh-CN.md) for measured scope and rollback.
+
+| Variable | Values | Effect |
+|---|---|---|
+| `LARP_PSO_GUIDE` | `record`, `priority` | Save up to 32,768 first-use hints at suspension alongside the device's PSO blobs. Priority mode also uses the previous trip to rank background graphics work. A missing or damaged file leaves the original ordering in effect. |
+| `LARP_LINEAR_MIPS` | `1` | Try a process-local 32 MiB FIFO for single-slice detiled upload data. Requires an exact footprint and layout match and hashes the source on every eligible request. |
+| `LARP_ZLIB_BATCH_PROBE` | `1` | Count adjacent eligible zlib requests within a submission. Does not combine them. |
+| `LARP_STATIC_SLOTS` | `1` | Precompute slot-only read masks on translation for tables with no dynamic index. Binding still resolves current data and resource ownership. |
+| `LARP_TEXTURE_GRAPH` | `1` | With `LARP_CARD_TIMES=1`, audit texture access edges in command lists that include the trees phase. Skip overflowed lists. No scheduling changes. |
+| `LARP_BLAS_PROBE` | `1` | Count candidate static BLAS input signatures in bounded windows. No change to acceleration structures. |
+
 ### Input, Mouse & DualSense
 | Variable | Values | Default | Description |
 |---|---|---|---|

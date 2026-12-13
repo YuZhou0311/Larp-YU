@@ -584,6 +584,7 @@ impl Spans {
 }
 
 mod copy_stream;
+mod dependencies;
 
 /// The copies `copies` in the order they were taken, as the copy
 /// queue's runs: indices into `copies`, in order. The same bytes are the
@@ -3348,6 +3349,7 @@ pub(crate) struct HostList {
     /// texture the list names alive until it is reset, even if the title
     /// releases the resource first.
     named: Mutex<FastMap<usize, Named>>,
+    graph: Option<Box<Mutex<dependencies::Trace>>>,
     /// The layouts the list's title barriers leave their textures in, in
     /// recorded order: host copy, subresource range, host layout. Applied
     /// to the textures when the list is submitted
@@ -8200,6 +8202,7 @@ impl Host {
                 held_lately: Default::default(),
                 scratch: Mutex::default(),
                 named: Mutex::default(),
+                graph: dependencies::new(),
                 entries: Mutex::default(),
                 away: Mutex::default(),
                 has_away: std::sync::atomic::AtomicBool::new(false),
@@ -12658,6 +12661,9 @@ impl HostList {
         crate::texlevels::reset(std::ptr::from_ref(self) as usize);
         crate::query::reset(self);
         self.zones.reset();
+        if let Some(graph) = &self.graph {
+            graph.lock().unwrap_or_else(|e| e.into_inner()).finish();
+        }
         self.named.lock().unwrap_or_else(|e| e.into_inner()).reuse();
         self.entries.lock().unwrap_or_else(|e| e.into_inner()).reuse();
         self.away.lock().unwrap_or_else(|e| e.into_inner()).reuse();
@@ -12740,6 +12746,9 @@ impl HostList {
         // which its host copy's flags do not allow, writes its twin.)
         let write = wanted & WRITE_STATES != 0;
         let class = use_class(wanted);
+        if let Some(graph) = &self.graph {
+            graph.lock().unwrap_or_else(|e| e.into_inner()).event(std::sync::Arc::as_ptr(copy) as usize, write);
+        }
         let (before, _new) = {
             let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
             let n = named.entry(std::sync::Arc::as_ptr(copy) as usize).or_insert_with(|| Named::of(copy));
@@ -12812,6 +12821,12 @@ impl HostList {
             named.entry(std::sync::Arc::as_ptr(copy) as usize).or_insert_with(|| Named::of(copy)).write |= written;
         }
         self.entries.lock().unwrap_or_else(|e| e.into_inner()).push((copy.clone(), sub, layout));
+    }
+
+    pub(crate) fn graph_boundary(&self) {
+        if let Some(graph) = &self.graph {
+            graph.lock().unwrap_or_else(|e| e.into_inner()).event(0, false);
+        }
     }
 
     /// Batched [`Self::stated`]: notes all barriers from a single `title_groups`
@@ -15691,6 +15706,7 @@ mod flip {
             presented(result);
             crate::overlay::perf::frame();
             let elapsed = at.duration_since(job.queued);
+            let interval = at.duration_since(job.previous);
             drop(job);
             if !ok {
                 // Stop accepting jobs before acknowledging this one. Otherwise
@@ -15702,6 +15718,18 @@ mod flip {
             }
             if reply.send(at).is_err() {
                 break;
+            }
+            // After replying, attribute a long present to this frame. The
+            // 150-frame maxima can belong to four different frames.
+            if interval >= Duration::from_millis(100) {
+                tracing::info!(
+                    interval_us = interval.as_micros() as u64,
+                    queued_late_us = samples[0].as_micros() as u64,
+                    fence_late_us = samples[1].as_micros() as u64,
+                    pacing_late_us = samples[2].as_micros() as u64,
+                    dxgi_us = samples[3].as_micros() as u64,
+                    "async present: slow frame"
+                );
             }
             total += elapsed;
             held += start.duration_since(ready);

@@ -175,6 +175,10 @@ pub fn title_records(what: Option<&'static str>) -> Option<&'static str> {
     SCOPE.replace(what)
 }
 
+pub(crate) fn scope() -> Option<&'static str> {
+    SCOPE.get()
+}
+
 /// The timestamps of a list and where they are read.
 struct Stamps {
     heap: ID3D12QueryHeap,

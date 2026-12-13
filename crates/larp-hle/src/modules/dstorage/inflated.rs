@@ -75,6 +75,39 @@ struct Cache {
     data: Mutex<Data>,
 }
 
+// Count only adjacent, eligible reads. Even a match is just an upper bound:
+// cancellation and destination overlap checks can still split a pair.
+fn adjacent(keys: impl Iterator<Item = Option<Key>>) -> (u64, u64) {
+    let (mut prev, mut reads, mut pairs) = (None, 0, 0);
+    for key in keys {
+        reads += u64::from(key.is_some());
+        pairs += u64::from(key.is_some() && key == prev);
+        prev = key;
+    }
+    (reads, pairs)
+}
+
+pub(super) fn observe_batch(commands: &[super::Command]) {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var("LARP_ZLIB_BATCH_PROBE").as_deref() == Ok("1")) {
+        return;
+    }
+    let (reads, pairs) = adjacent(commands.iter().map(|command| {
+        let super::Command::Read(r, _) = command else { return None };
+        if r.options != ZLIB || r.source.is_null() {
+            return None;
+        }
+        Key::new(super::file_id(r)?.opened, r.options, r.offset, r.source_size, r.destination_size)
+    }));
+    static READS: AtomicU64 = AtomicU64::new(0);
+    static PAIRS: AtomicU64 = AtomicU64::new(0);
+    let before = READS.fetch_add(reads, Relaxed);
+    let total = PAIRS.fetch_add(pairs, Relaxed) + pairs;
+    if before / 8192 != (before + reads) / 8192 || pairs > 0 {
+        tracing::info!(reads = before + reads, pairs = total, "dstorage: adjacent zlib candidates");
+    }
+}
+
 fn budget_mb(text: Option<&str>) -> Option<usize> {
     let n: usize = text?.trim().parse().ok()?;
     (16..=1024).contains(&n).then_some(n)
@@ -212,6 +245,14 @@ impl Cache {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn adjacent_only_in_the_same_run_of_eligible_reads() {
+        let a = Key::new(1, ZLIB, 0, 64, 128);
+        let b = Key::new(2, ZLIB, 0, 64, 128);
+        assert_eq!(adjacent([a, None, a, b, b, None, None, b].into_iter()), (5, 1));
+        assert_eq!(adjacent([a].into_iter()), (1, 0));
+    }
 
     #[test]
     fn exact_eviction_recycles_storage_only_after_readers_leave() {

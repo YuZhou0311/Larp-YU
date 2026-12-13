@@ -1573,7 +1573,7 @@ const SINGLES_AT_ONCE: u32 = 16;
 
 /// The most entries a table's list has: a selected entry past it (an index
 /// from a root constant) is not written.
-const LIST_MOST: u32 = 1 << 14;
+pub(crate) const LIST_MOST: u32 = 1 << 14;
 
 /// How many of the entries of `table`, a handle that lies in `heap`
 /// ([`crate::descriptor::Heap::index`]), lie in the heap: the first so
@@ -6239,6 +6239,11 @@ impl State {
                         .bytes
                         .iter()
                         .filter(|&&k| {
+                            if let Some(mask) = &table_plan.static_slots {
+                                static LOG: std::sync::Once = std::sync::Once::new();
+                                LOG.call_once(|| tracing::info!("draw: using static descriptor slot masks"));
+                                return mask.get(k as usize / 64).is_some_and(|w| w & 1 << (k % 64) != 0);
+                            }
                             let slot = table_plan.slot_bits.get(k as usize / 64).is_some_and(|w| w & 1 << (k % 64) != 0);
                             (table_plan.every_slot || slot) && reads.has(u32::from(k))
                         })

@@ -38,6 +38,8 @@ use std::time::{Duration, Instant};
 use super::Shader;
 use super::host::{GraphicsState, HostPipeline};
 
+pub(super) mod guide;
+
 /// What a host pipeline is made from, and the host pipeline once made.
 pub(crate) struct Pending {
     shaders: Vec<Arc<Shader>>,
@@ -52,6 +54,7 @@ pub(crate) struct Pending {
     key: String,
     /// The frame a draw or dispatch first asked for it in ([`first_ask`]).
     asked: AtomicU64,
+    usage: Option<Box<guide::Usage>>,
     /// It was made with nothing asking for it and released
     /// ([`Pending::make`]): the title's creation of it queues it no more
     /// ([`queue`]), the first draw or dispatch with it does.
@@ -87,6 +90,7 @@ impl Pending {
             made: OnceLock::new(),
             key,
             asked: AtomicU64::new(u64::MAX),
+            usage: guide::enabled().then(Box::default),
             warmed: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
@@ -107,6 +111,7 @@ impl Pending {
             made: OnceLock::new(),
             key: quad_key(&base.key),
             asked: AtomicU64::new(u64::MAX),
+            usage: guide::enabled().then(Box::default),
             warmed: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
@@ -141,6 +146,7 @@ impl Pending {
         }
         // Only prewarm a linked pair during the initial loading phases. Never
         // load new shader assets on a draw, or alter a quad-mask pipeline.
+        let began = self.usage.as_ref().map(|s| (s, Instant::now()));
         let linked = if self.base.is_none()
             && !PHASES_DONE.load(Ordering::Relaxed)
             && GAMEPLAY_FRAMES.load(Ordering::Relaxed) == 0
@@ -241,6 +247,9 @@ impl Pending {
             done.notify_all();
             return;
         };
+        if let Some((s, t)) = began {
+            s.made(t);
+        }
         if made.is_none() || !self.release_if_unasked(keep_resident) {
             let kept = if compute { &KEPT_COMPUTE } else { &KEPT_FOR_DRAWS };
             let prev = kept.fetch_add(u64::from(made.is_some()), Ordering::Relaxed);
@@ -818,6 +827,7 @@ pub(crate) fn waiting() -> u64 {
 /// queues it on first use.
 pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     let frame = crate::frame::current();
+    let _wait = p.usage.as_ref().and_then(|s| s.ask(p.made.get().is_none()));
     if p.asked.load(Ordering::Relaxed) == u64::MAX
         && p.asked.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed).is_ok()
     {
@@ -1633,6 +1643,7 @@ fn listed() {
         // Before any listed pipeline is queued: those it names are then
         // passed over undescribed (`Pending::make`).
         super::manifest::load();
+        guide::load();
         let with_variant = super::created::quads();
         let [mut queued, mut variants] = [0u64; 2];
         // What is read here is also what the first save of the list needs
@@ -1973,6 +1984,7 @@ struct Queue {
     /// lane in the order queued: largest shaders first took a quarter
     /// longer, 2,164 s against 1,731 s for the whole set made anew.)
     compute_queued: VecDeque<Arc<Pending>>,
+    guided: VecDeque<(guide::Rank, Arc<Pending>)>,
     queued: VecDeque<Arc<Pending>>,
     requested: VecDeque<Arc<Pending>>,
     /// Every shader a popped pipeline had ([`Pending::stage_keys`]): the
@@ -1987,6 +1999,7 @@ impl Queue {
     const fn new() -> Self {
         Self {
             compute_queued: VecDeque::new(),
+            guided: VecDeque::new(),
             queued: VecDeque::new(),
             requested: VecDeque::new(),
             started: std::collections::BTreeSet::new(),
@@ -2011,6 +2024,8 @@ impl Queue {
             self.requested.push_back(p.clone());
         } else if p.computes() {
             self.compute_queued.push_back(p.clone());
+        } else if let Some(rank) = guide::rank(&p.key) {
+            self.guided.push_back((rank, p.clone()));
         } else {
             self.queued.push_back(p.clone());
         }
@@ -2045,6 +2060,19 @@ impl Queue {
     /// worker is compiling for the first time, within [`GRAPHICS_SCAN`] of
     /// the front; else the front one.
     fn pop_graphics(&mut self) -> Option<Arc<Pending>> {
+        // Only change background graphics order, respecting claims, active
+        // shader compiles and the original bounded lookahead.
+        while self.guided.front().is_some_and(|(_, p)| p.queue_state.load(Ordering::Relaxed) != QUEUED) {
+            self.guided.pop_front();
+        }
+        if !self.guided.is_empty() {
+            let at = self.guided.iter().take(GRAPHICS_SCAN).enumerate()
+                .filter(|(_, (_, p))| p.queue_state.load(Ordering::Relaxed) == QUEUED
+                    && !p.stage_keys().any(|k| self.compiling.iter().any(|&(_, c)| c == k)))
+                .min_by_key(|(_, (rank, _))| *rank)
+                .map_or(0, |(i, _)| i);
+            return self.guided.remove(at).map(|(_, p)| p);
+        }
         while self.queued.front().is_some_and(|p| p.queue_state.load(Ordering::Relaxed) != QUEUED) {
             self.queued.pop_front();
         }
