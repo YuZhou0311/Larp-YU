@@ -1784,7 +1784,7 @@ pub(crate) fn migrate_stale_pool_textures(before: u64) -> (usize, u64) {
                 .as_ref()
                 .map_or(std::ptr::null(), |c| std::ptr::from_ref(c).cast::<c_void>());
             // `at = 0` allocates a committed texture outside any alias pool heap.
-            let Some((new_tex, casts)) =
+            let Some((new_tex, casts, _)) =
                 host_texture(&r.desc, crate::barriers::LAYOUT_COPY_DEST, clear, Some(&r.host.casts), 0)
             else {
                 continue;
@@ -1877,7 +1877,7 @@ fn hosted_with_twin(this: This, make: bool, need_twin: bool) -> Option<Made> {
             Backing::Address(at) if !r.host.placed.load(Relaxed) => at as usize,
             _ => 0,
         };
-        let Some((texture, casts)) = host_texture(&r.desc, layout, clear, Some(&r.host.casts), at) else {
+        let Some((texture, casts, _)) = host_texture(&r.desc, layout, clear, Some(&r.host.casts), at) else {
             r.host.refused.store(true, Relaxed);
             return None;
         };
@@ -2469,7 +2469,15 @@ pub(crate) fn held_texture(address: usize) -> Option<Held> {
     }
     let all = textures();
     let this = address as This;
-    (all.contains(&address) && object::add_ref_alive(this)).then_some(Held(this))
+    // A cached G-buffer address may have been released. Constructing Held
+    // eagerly would release a reference we never acquired on a miss.
+    (all.contains(&address) && object::add_ref_alive(this)).then(|| Held(this))
+}
+
+#[test]
+fn held_texture_ignores_unregistered_addresses() {
+    assert!(held_texture(0).is_none());
+    assert!(held_texture(usize::MAX).is_none());
 }
 
 /// A title texture's host side. Set `need_twin` for a use that may
@@ -2566,13 +2574,15 @@ fn host_desc(desc: &ResourceDesc) -> ResourceDesc {
 /// `at`: the address of a title's object at an address (0: none): one in
 /// the alias pool is placed in the pool's heap where its host copies share
 /// memory (`crate::poolheap`), else and otherwise committed.
+/// The third result is the allocation size for a streamed placement
+/// (`title` absent), zero for title objects whose accounting is separate.
 fn host_texture(
     desc: &ResourceDesc,
     state: u32,
     clear: *const c_void,
     title: Option<&[u32]>,
     at: usize,
-) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, Box<[u32]>)> {
+) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, Box<[u32]>, u64)> {
     // (The description it is made with: [`host_desc`].)
     use windows::Win32::Graphics::Direct3D12::*;
     if desc.dimension == BUFFER {
@@ -2622,10 +2632,10 @@ fn host_texture(
     let Some(title) = title else {
         let _zone = larp_tracy::zone!("host texture: placed in a heap");
         let state = D3D12_RESOURCE_STATES(crate::host::legal_for(d.flags, crate::host::texture_state(state)) as i32);
-        let texture = crate::texheap::texture(host, (&raw const d).cast(), state)?;
+        let (texture, bytes) = crate::texheap::texture(host, (&raw const d).cast(), state)?;
         name(&texture, false);
         crate::host::note_texture(what, &texture);
-        return Some((texture, Box::default()));
+        return Some((texture, Box::default(), bytes));
     };
     let device = host.device10()?;
     let mut casts = crate::formatviews::casts_for(d.format, d.flags, d.sample_count, title);
@@ -2735,7 +2745,7 @@ fn host_texture(
             }
             name(&t, !casts.is_empty());
             crate::host::note_texture(what, &t);
-            Some((t, casts.into_boxed_slice()))
+            Some((t, casts.into_boxed_slice(), 0))
         }
         made => {
             tracing::warn!(error = ?made.err(), desc = ?d, layout = state, "no host texture");
@@ -3427,11 +3437,11 @@ pub(crate) fn placed_host_desc(desc: &[u32; 14]) -> Option<windows::Win32::Graph
 
 /// A host texture for a texture the title placed in memory, with the
 /// resource description `desc` (words), made in the copy destination state.
-pub(crate) fn placed_host_texture(desc: &[u32; 14]) -> Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
+pub(crate) fn placed_host_texture(desc: &[u32; 14]) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, u64)> {
     const COPY_DEST: u32 = 0x400;
     // SAFETY: 56 bytes in the description's layout.
     let d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
-    host_texture(&d, COPY_DEST, std::ptr::null(), None, 0).map(|(t, _)| t)
+    host_texture(&d, COPY_DEST, std::ptr::null(), None, 0).map(|(t, _, bytes)| (t, bytes))
 }
 
 /// Textures the title placed in its own memory and views without a

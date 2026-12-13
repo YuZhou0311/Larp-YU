@@ -717,12 +717,13 @@ fn squeeze_of(width: u32, height: u32) -> (u32, u32) {
 }
 
 pub(crate) use copy::record;
+pub(crate) use blend::preload as preload_blend;
 
 /// A painted picture blended over the back buffer by each pixel's alpha:
 /// one triangle whose pixel shader reads the picture from an upload
 /// buffer (after Darner's see-through pass, host/overlay.rs).
 mod blend {
-    use std::sync::{Mutex, OnceLock};
+    use std::sync::OnceLock;
 
     use windows::Win32::Foundation::RECT;
     use windows::Win32::Graphics::Direct3D12::*;
@@ -767,11 +768,30 @@ float4 shade(float4 at : SV_Position) : SV_Target {
 }
 "#;
 
+    const FORMATS: [DXGI_FORMAT; 4] = [
+        DXGI_FORMAT_R8G8B8A8_UNORM,
+        DXGI_FORMAT_B8G8R8A8_UNORM,
+        DXGI_FORMAT_R10G10B10A2_UNORM,
+        DXGI_FORMAT_R16G16B16A16_FLOAT,
+    ];
+
+    #[test]
+    fn every_supported_swap_format_has_one_preload_slot() {
+        for f in FORMATS {
+            assert_eq!(crate::host::swap_format(f), Some(f));
+        }
+        for raw in 0..=255 {
+            if let Some(f) = crate::host::swap_format(DXGI_FORMAT(raw)) {
+                assert_eq!(FORMATS.iter().filter(|&&key| key == f).count(), 1);
+            }
+        }
+    }
+
     struct Pass {
         root: ID3D12RootSignature,
         vs: Vec<u8>,
         ps: Vec<u8>,
-        made: Mutex<Vec<(i32, Option<ID3D12PipelineState>)>>,
+        made: [OnceLock<Option<ID3D12PipelineState>>; FORMATS.len()],
     }
     // SAFETY: D3D12 objects are free-threaded.
     unsafe impl Send for Pass {}
@@ -786,7 +806,7 @@ float4 shade(float4 at : SV_Position) : SV_Target {
                 let ps = crate::host::compile(SOURCE, s!("shade"), s!("ps_5_1"))?;
                 // SAFETY: the root signature is inside the pixel shader.
                 let root: ID3D12RootSignature = unsafe { host.device.CreateRootSignature(0, &ps[..])? };
-                Ok(Pass { root, vs, ps, made: Mutex::default() })
+                Ok(Pass { root, vs, ps, made: Default::default() })
             };
             made().inspect_err(|e| tracing::warn!(error = %e, "overlay: no blend pass, the menu is drawn solid")).ok()
         })
@@ -794,10 +814,15 @@ float4 shade(float4 at : SV_Position) : SV_Target {
     }
 
     fn pipeline(host: &Host, pass: &Pass, format: DXGI_FORMAT) -> Option<ID3D12PipelineState> {
-        let mut made = pass.made.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((_, p)) = made.iter().find(|m| m.0 == format.0) {
+        let slot = &pass.made[FORMATS.iter().position(|&f| f == format)?];
+        if let Some(p) = slot.get() {
             return p.clone();
         }
+        let pso = make(host, pass, format);
+        slot.get_or_init(|| pso).clone()
+    }
+
+    fn make(host: &Host, pass: &Pass, format: DXGI_FORMAT) -> Option<ID3D12PipelineState> {
         let code = |bytes: &[u8]| D3D12_SHADER_BYTECODE { pShaderBytecode: bytes.as_ptr().cast(), BytecodeLength: bytes.len() };
         let mut blend = D3D12_BLEND_DESC::default();
         blend.RenderTarget[0] = D3D12_RENDER_TARGET_BLEND_DESC {
@@ -814,7 +839,7 @@ float4 shade(float4 at : SV_Position) : SV_Target {
         let mut formats = [DXGI_FORMAT(0); 8];
         formats[0] = format;
         // SAFETY: the description points at live data and never releases its pointer.
-        let p = unsafe {
+        unsafe {
             let desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
                 pRootSignature: std::mem::transmute_copy(&pass.root),
                 VS: code(&pass.vs[..]),
@@ -836,19 +861,38 @@ float4 shade(float4 at : SV_Position) : SV_Target {
             host.device.CreateGraphicsPipelineState::<ID3D12PipelineState>(&desc)
         }
         .inspect_err(|e| tracing::warn!(error = %e, format = format.0, "overlay: no blend pipeline for this format"))
-        .ok();
-        made.push((format.0, p.clone()));
-        p
+        .ok()
     }
 
-    fn takes(format: DXGI_FORMAT) -> bool {
-        [DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT]
-            .contains(&format)
+    /// The first translucent picture can arrive several minutes into play.
+    /// A driver lookup here blocked the submitting thread for 6.7 s. Do
+    /// that work alongside the listed pipelines instead. A failed preload
+    /// is retried on use. Don't lock other formats out during driver calls.
+    pub(crate) fn preload() {
+        let Some(host) = crate::host::host() else { return };
+        let start = std::time::Instant::now();
+        let Some(pass) = pass(host) else { return };
+        for (format, slot) in FORMATS.into_iter().zip(&pass.made) {
+            if slot.get().is_none()
+                && let Some(pso) = make(host, pass, format)
+            {
+                let _ = slot.set(Some(pso));
+            }
+        }
+        let ready = pass.made.iter().filter(|s| matches!(s.get(), Some(Some(_)))).count();
+        tracing::info!(ready, ms = start.elapsed().as_millis() as u64, "overlay: blend pipelines preloaded");
     }
 
     /// Whether a picture can be blended over a back buffer of `format`.
     pub(super) fn ready(host: &Host, format: DXGI_FORMAT) -> bool {
-        takes(format) && pass(host).is_some_and(|p| pipeline(host, p, format).is_some())
+        let Some(index) = FORMATS.iter().position(|&f| f == format) else { return false };
+        let Some(p) = pass(host) else { return false };
+        static FIRST: [std::sync::Once; FORMATS.len()] = [const { std::sync::Once::new() }; FORMATS.len()];
+        FIRST[index].call_once(|| {
+            let cached = matches!(p.made[index].get(), Some(Some(_)));
+            tracing::info!(format = format.0, cached, "overlay: first use of blend pipeline");
+        });
+        pipeline(host, p, format).is_some()
     }
 
     /// Records `picture` (RGBA rows `pitch` bytes apart, `size` pixels)
@@ -865,7 +909,7 @@ float4 shade(float4 at : SV_Position) : SV_Target {
         at: (u32, u32),
         size: (u32, u32),
     ) -> bool {
-        if !takes(format) || at.0 >= width || at.1 >= height {
+        if !FORMATS.contains(&format) || at.0 >= width || at.1 >= height {
             return false;
         }
         let Some(pass) = pass(host) else { return false };

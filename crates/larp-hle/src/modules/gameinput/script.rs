@@ -190,6 +190,7 @@ mod parse_tests {
 /// The host's input with the script's pad on host slot 0.
 struct Scripted {
     host: Box<dyn Source>,
+    live: Option<LiveScript>,
     started: Instant,
     /// Steps still to happen, in file order.
     pending: Vec<Step>,
@@ -200,11 +201,53 @@ struct Scripted {
     triggers: [Option<f32>; 2],
 }
 
+/// A local test route can be replaced between waypoints. Only complete
+/// batches are accepted, so a partial write cannot leave a stick held.
+struct LiveScript {
+    path: std::path::PathBuf,
+    next: Instant,
+    last: String,
+}
+
+impl LiveScript {
+    fn poll(&mut self, now: Instant) -> Option<Vec<Step>> {
+        if now < self.next {
+            return None;
+        }
+        self.next = now + Duration::from_millis(100);
+        let text = std::fs::read_to_string(&self.path).ok()?;
+        if text == self.last || text.lines().next_back()?.trim() != "# end" {
+            return None;
+        }
+        self.last = text;
+        match parse(&self.last) {
+            Ok(steps) => Some(steps),
+            Err((line, e)) => {
+                tracing::warn!(line, "live input: rejected batch: {e}");
+                None
+            }
+        }
+    }
+}
+
 impl Scripted {
+    fn replace(&mut self, steps: Vec<Step>, now: Instant) {
+        self.started = now;
+        self.pending = steps;
+        self.buttons = 0;
+        self.releases.clear();
+        self.sticks = [None; 2];
+        self.triggers = [None; 2];
+    }
+
     /// Brings the script up to now: releases first, so a press made in this
     /// poll is seen down by at least one reading.
     fn advance(&mut self) {
         let now = Instant::now();
+        if let Some(steps) = self.live.as_mut().and_then(|live| live.poll(now)) {
+            tracing::info!(steps = steps.len(), frame = larp_gpu::frame::current(), "live input: new route");
+            self.replace(steps, now);
+        }
         let buttons = &mut self.buttons;
         self.releases.retain(|&(at, bit)| {
             let due = at <= now;
@@ -354,6 +397,11 @@ pub(super) fn wrap(host: Box<dyn Source>) -> Box<dyn Source> {
             );
             Box::new(Scripted {
                 host,
+                live: std::env::var_os("LARP_INPUT_LIVE").filter(|p| !p.is_empty()).map(|path| LiveScript {
+                    path: path.into(),
+                    next: Instant::now(),
+                    last: String::new(),
+                }),
                 started,
                 pending: steps,
                 buttons: 0,
@@ -390,6 +438,7 @@ mod tests {
     fn scripted(text: &str) -> Scripted {
         Scripted {
             host: Box::new(NoPad),
+            live: None,
             started: Instant::now(),
             pending: parse(text).unwrap(),
             buttons: 0,
@@ -397,6 +446,46 @@ mod tests {
             sticks: [None; 2],
             triggers: [None; 2],
         }
+    }
+
+    #[test]
+    fn live_input_requires_a_complete_changed_batch() {
+        let path = std::env::temp_dir().join(format!("larp-live-{}-route.txt", std::process::id()));
+        let file = std::fs::File::create_new(&path).unwrap();
+        drop(file);
+        let mut now = Instant::now();
+        let mut live = LiveScript { path: path.clone(), next: now, last: String::new() };
+        std::fs::write(&path, "0s down A\n").unwrap();
+        assert!(live.poll(now).is_none());
+        std::fs::write(&path, "0s down A\n1s up A\n# end\r\n").unwrap();
+        assert!(live.poll(now).is_none());
+        now += Duration::from_secs(1);
+        assert_eq!(live.poll(now).unwrap(), parse("0s down A\n1s up A").unwrap());
+        now += Duration::from_secs(1);
+        assert!(live.poll(now).is_none());
+        std::fs::write(&path, "0s bad\n# end\n").unwrap();
+        now += Duration::from_secs(1);
+        assert!(live.poll(now).is_none());
+        std::fs::write(&path, "# end\n").unwrap();
+        now += Duration::from_secs(1);
+        assert!(live.poll(now).unwrap().is_empty());
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn replacing_a_route_releases_inputs_and_cancels_old_steps() {
+        let mut s = scripted("0s press B 5000\n0s stick l 1 0\n0s trigger r 1\n3s down A");
+        s.advance();
+        assert_eq!(s.buttons, B);
+        let now = Instant::now();
+        s.replace(parse("0s down X\n10s up X").unwrap(), now);
+        s.advance();
+        assert_eq!(s.buttons, X);
+        assert!(s.releases.is_empty());
+        assert_eq!(s.sticks, [None; 2]);
+        assert_eq!(s.triggers, [None; 2]);
+        assert_eq!(s.pending.len(), 1);
+        assert_eq!(s.started, now);
     }
 
     #[test]

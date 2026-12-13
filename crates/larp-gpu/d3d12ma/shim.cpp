@@ -153,6 +153,34 @@ static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DE
     return hr;
 }
 
+// Cache only the device's replies about one immutable description, never a
+// resource or a heap offset. The host uses one allocator and device for the
+// life of the process. Include both in the key and hold no COM references.
+// Many mip upgrades on a streaming worker repeat a few shapes. The cache is
+// direct mapped: collisions cost a query, never an incorrect placement.
+static bool same_shape(const D3D12_RESOURCE_DESC& a, const D3D12_RESOURCE_DESC& b) {
+    return a.Dimension == b.Dimension && a.Alignment == b.Alignment &&
+           a.Width == b.Width && a.Height == b.Height && a.DepthOrArraySize == b.DepthOrArraySize &&
+           a.MipLevels == b.MipLevels && a.Format == b.Format &&
+           a.SampleDesc.Count == b.SampleDesc.Count && a.SampleDesc.Quality == b.SampleDesc.Quality &&
+           a.Layout == b.Layout && a.Flags == b.Flags;
+}
+struct ShapeInfo {
+    const Heaps* owner;
+    ID3D12Device* device;
+    D3D12_RESOURCE_DESC desc;
+    D3D12_RESOURCE_ALLOCATION_INFO whole;
+    D3D12_RESOURCE_ALLOCATION_INFO preferred;
+    bool use_small;
+};
+static UINT bucket(const D3D12_RESOURCE_DESC& d) {
+    UINT h = static_cast<UINT>(d.Width);
+    h = h * 0x9e3779b1u + d.Height;
+    h = h * 0x9e3779b1u + d.MipLevels + (static_cast<UINT>(d.DepthOrArraySize) << 16);
+    h = h * 0x9e3779b1u + static_cast<UINT>(d.Format);
+    return (h * 0x9e3779b1u) >> 24;
+}
+
 // A texture of `asked` in `state`, placed in a piece of a heap; `bytes` is the piece's size. With
 // `grow` its pool may make a heap for it; without, it is placed in the heaps there are, and only
 // where none has room is a heap made all the same (`how` 1: the texture is needed). A texture
@@ -166,10 +194,24 @@ extern "C" HRESULT larp_d3d12ma_texture(Heaps* heaps, ID3D12Device* device, cons
     *how = 0;
     *saved = 0;
     D3D12_RESOURCE_DESC desc = *asked;
-    const D3D12_RESOURCE_ALLOCATION_INFO whole = device->GetResourceAllocationInfo(0, 1, &desc);
-    if (whole.SizeInBytes == UINT64_MAX) return E_INVALIDARG;
-    D3D12_RESOURCE_ALLOCATION_INFO info = whole;
-    if (on_4k(device, &desc, &info)) {
+    static thread_local ShapeInfo cache[256] = {};
+    ShapeInfo& entry = cache[bucket(desc)];
+    const bool hit = entry.owner == heaps && entry.device == device && same_shape(desc, entry.desc);
+    D3D12_RESOURCE_ALLOCATION_INFO whole, info;
+    bool use_small;
+    if (hit) {
+        whole = entry.whole;
+        info = entry.preferred;
+        use_small = entry.use_small;
+        if (use_small) desc.Alignment = D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT;
+    } else {
+        whole = device->GetResourceAllocationInfo(0, 1, &desc);
+        if (whole.SizeInBytes == UINT64_MAX) return E_INVALIDARG;
+        info = whole;
+        use_small = on_4k(device, &desc, &info);
+        entry = { heaps, device, *asked, whole, info, use_small };
+    }
+    if (use_small) {
         *bytes = info.SizeInBytes;
         if (SUCCEEDED(place(heaps, device, &desc, &info, true, state, grow, texture, how))) {
             *how += 4;

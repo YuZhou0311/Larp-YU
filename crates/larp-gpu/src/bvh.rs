@@ -56,13 +56,29 @@ pub(crate) fn packed_indices(ib: u64) -> u64 {
     // A piece's address is not memory: its system copy is read
     // (`crate::pieces`).
     let ib = crate::pieces::readable(ib, 12, crate::pieces::Reader::PackedIndices);
-    let (Some(d0), Some(d1)) = (read::<u32>(ib), read::<u32>(ib + 4)) else {
+    packed_size(ib, crate::rt::read_builder_bytes)
+}
+
+fn packed_size(ib: u64, mut copy: impl FnMut(u64, &mut [u8]) -> bool) -> u64 {
+    let mut header = [0; 8];
+    if ib == 0 || ib.checked_add(12).is_none() || !copy(ib, &mut header) {
         return 0;
+    }
+    let d0 = u32::from_le_bytes(header[..4].try_into().unwrap());
+    let d1 = u32::from_le_bytes(header[4..].try_into().unwrap());
+    let len = (d0 as usize & 0x1ffff) * 16;
+    // Small block directories need no heap allocation. Larger ones
+    // still use the full scan, including records past the old 4K cap.
+    let mut local = [0u8; 1024];
+    let mut large;
+    let records = if len <= local.len() {
+        &mut local[..len]
+    } else {
+        large = vec![0u8; len];
+        &mut large[..]
     };
-    let blocks = u64::from(d0 & 0x1FFFF);
-    let mut records = vec![0u8; (blocks * 16) as usize];
-    if records.is_empty() || crate::host::read_into((ib + 12) as *const u8, &mut records) {
-        packed_indices_len(d0, d1, &records)
+    if records.is_empty() || copy(ib + 12, records) {
+        packed_indices_len(d0, d1, records)
     } else {
         // The records could not be read: the furthest placement falls back
         // to the format's maximum.
@@ -333,7 +349,7 @@ pub(crate) fn timing_line(by: &[(String, (u64, u64, u64))], frames: f64) {
 
 #[cfg(test)]
 mod tests {
-    use super::packed_indices_len;
+    use super::{packed_indices_len, packed_size};
 
     /// A 16-byte block record: `x` and `y` as the loaders read them.
     fn record(x: u32, y: u32) -> [u8; 16] {
@@ -341,6 +357,38 @@ mod tests {
         r[0..4].copy_from_slice(&x.to_le_bytes());
         r[4..8].copy_from_slice(&y.to_le_bytes());
         r
+    }
+
+    #[test]
+    fn packed_size_reads_header_once_and_uses_last_record_for_both_sizes() {
+        for count in [1u32, 64, 65, 5000] {
+            let mut reads = Vec::new();
+            let got = packed_size(0x1000, |at, buf| {
+                reads.push((at, buf.len()));
+                if at == 0x1000 {
+                    buf[..4].copy_from_slice(&(0xf0000000 | count).to_le_bytes());
+                    buf[4..].copy_from_slice(&37u32.to_le_bytes());
+                } else {
+                    let last = buf.len() - 16;
+                    buf[last..].copy_from_slice(&record(0, 3175));
+                }
+                true
+            });
+            assert_eq!(reads, [(0x1000, 8), (0x100c, count as usize * 16)]);
+            assert_eq!(got, 12 + u64::from(count) * 16 + 37 * 4 + 3175 * 2 + 260);
+        }
+    }
+
+    #[test]
+    fn packed_size_ignores_partial_faults_and_falls_back_on_unreadable_records() {
+        assert_eq!(packed_size(0, |_, _| panic!()), 0);
+        assert_eq!(packed_size(u64::MAX - 8, |_, _| panic!()), 0);
+        assert_eq!(packed_size(1234, |_, _| false), 0);
+        let got = packed_size(16, |at, buf| {
+            buf[0] = 1;
+            at == 16
+        });
+        assert_eq!(got, packed_indices_len(1, 0, &[]));
     }
 
     /// A packed index buffer the old 4096-record cap handled correctly: every

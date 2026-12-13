@@ -236,8 +236,18 @@ pub(crate) fn frame_drew(frame: u64, drawn: u64) {
     }
 }
 
+fn manual() -> bool {
+    static MANUAL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *MANUAL.get_or_init(|| larp_core::switch::on("LARP_CAPTURE_MANUAL"))
+}
+
 /// Whether frame `n` is saved.
 pub(crate) fn wanted(n: u64) -> bool {
+    // No automatic readbacks during a timed route. Keep explicit requests
+    // available for visual checks immediately before and after each leg.
+    if manual() {
+        return folder().is_some() && listed(n);
+    }
     // Before the world, with `LARP_CAPTURE_WORLD`: every 16th frame too
     // (small pictures of menus, loading screens and title cards).
     let before_world = world_on() && n.is_multiple_of(16) && WORLD.load(std::sync::atomic::Ordering::Relaxed) == u64::MAX;
@@ -420,8 +430,46 @@ fn read_back_of(
     }
 }
 
-/// Saves a frame read back by [`read_back`] (8-bit color only).
+/// The caller already waited for this copy's fence. Only the private
+/// readback buffer goes to the worker. No references to a swap chain
+/// buffer or mapped rows outlive their owner. Bound the queue so manual
+/// capture bursts cannot pin an arbitrary number of readback heaps.
 pub(crate) fn save_read_back(
+    frame: u64,
+    buffer: &ID3D12Resource,
+    footprint: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+) {
+    use std::sync::mpsc::{SyncSender, sync_channel};
+    type Job = (u64, ID3D12Resource, D3D12_PLACED_SUBRESOURCE_FOOTPRINT);
+    static QUEUE: std::sync::OnceLock<Option<SyncSender<Job>>> = std::sync::OnceLock::new();
+    if manual()
+        && let Some(queue) = QUEUE.get_or_init(|| {
+            let (send, recv) = sync_channel::<Job>(1);
+            std::thread::Builder::new().name("capture-rows".into()).spawn(move || {
+                while let Ok((frame, buffer, footprint)) = recv.recv() {
+                    save_rows(frame, &buffer, &footprint);
+                }
+            }).ok()?;
+            Some(send)
+        })
+        && queue.try_send((frame, buffer.clone(), *footprint)).is_ok()
+    {
+        return;
+    }
+    // Preserve each request if the thread could not start or is behind.
+    save_rows(frame, buffer, footprint);
+}
+
+fn row_span(width: u32, height: u32, pitch: u32) -> Option<usize> {
+    let row = (width as usize).checked_mul(4)?;
+    let pitch = pitch as usize;
+    if row == 0 || row > pitch {
+        return None;
+    }
+    (height as usize).checked_sub(1)?.checked_mul(pitch)?.checked_add(row)
+}
+
+fn save_rows(
     frame: u64,
     buffer: &ID3D12Resource,
     footprint: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
@@ -435,18 +483,35 @@ pub(crate) fn save_read_back(
             return;
         }
     };
+    // Padding after the last row need not belong to the allocation.
+    let Some(len) = row_span(f.Width, f.Height, f.RowPitch) else { return };
+    let Ok(start) = usize::try_from(footprint.Offset) else { return };
+    let Some(end) = start.checked_add(len) else { return };
     let mut data = std::ptr::null_mut();
-    // SAFETY: the copy finished (every submission is waited for); the
-    // mapping spans the footprint's rows.
+    // SAFETY: this completed, private buffer is alive through Unmap. Map
+    // returns the base of the allocation even for a nonzero read range.
     unsafe {
-        if buffer.Map(0, None, Some(&mut data)).is_err() {
+        if end > isize::MAX as usize || end as u64 > buffer.GetDesc().Width {
             return;
         }
-        let len = f.RowPitch as usize * f.Height as usize;
-        let rows = std::slice::from_raw_parts(data.cast::<u8>(), len);
+        let range = D3D12_RANGE { Begin: start, End: end };
+        if buffer.Map(0, Some(&range), Some(&mut data)).is_err() {
+            return;
+        }
+        let rows = std::slice::from_raw_parts(data.cast::<u8>().add(start), len);
         save(frame, f.Width, f.Height, f.RowPitch as usize, bgra, rows);
-        buffer.Unmap(0, None);
+        buffer.Unmap(0, Some(&D3D12_RANGE::default()));
     }
+}
+
+#[test]
+fn capture_maps_only_written_rows() {
+    assert_eq!(row_span(3840, 2160, 15360), Some(3840 * 2160 * 4));
+    assert_eq!(row_span(3, 2, 256), Some(256 + 12));
+    assert_eq!(row_span(1, 1, 256), Some(4));
+    assert_eq!(row_span(1, 0, 256), None);
+    assert_eq!(row_span(0, 1, 256), None);
+    assert_eq!(row_span(65, 1, 256), None);
 }
 
 #[cfg(feature = "diagnostics")]

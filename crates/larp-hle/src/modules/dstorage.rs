@@ -35,6 +35,7 @@ use larp_formats::bcpack::{self, Tables};
 use larp_gpu::mips::Destination;
 
 mod destinations;
+mod inflated;
 mod stats;
 mod store;
 
@@ -1234,6 +1235,9 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         })
         .map(|()| Served::Plain)
         .map_err(|hr| fail(hr, "copying"));
+    }
+    if let Some(result) = inflated::read(request, into) {
+        return result.map(|()| Served::Decoded);
     }
     let tables = if bc != 0 { Some(bcpack_tables()?) } else { None };
     // The store: a BCPack request from a file it holds is written from

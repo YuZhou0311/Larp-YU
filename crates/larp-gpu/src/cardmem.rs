@@ -389,21 +389,35 @@ pub(crate) fn is_small_card() -> bool {
     figures().is_some_and(|f| f.budget < SHARE_UNDER)
 }
 
+/// Pool sharing and buffer placement have different break-even points.
+/// On a 12 GB card use the room from sharing for buffers read by shaders
+/// only when requested. A constrained budget or FG retains the old cap.
+fn placement_limit(f: Figures, extra: bool, generation: bool) -> u64 {
+    let pct = if f.budget >= SHARE_UNDER {
+        80
+    } else if generation {
+        45
+    } else if extra && f.budget >= 9 << 30 {
+        return (f.budget / 100 * 80).min(f.target().saturating_sub(f.reserve()));
+    } else {
+        55
+    };
+    f.budget / 100 * pct
+}
+
 /// Whether a copy of title memory of `bytes` may be made in the card's
-/// memory instead of the PC's (`crate::shadow`, `Pool::Bind`): with it the
-/// use stays under the budget share for placeable buffers (80% on >= 10 GB
-/// cards, 55% on smaller cards, or 45% while DLSS frame generation is
-/// active so textures and 4K/FG targets keep room).
+/// memory instead of the PC's (`crate::shadow`, `Pool::Bind`).
 /// With no figures, it may. What was allowed since the frame's look is
 /// counted atomically with the use.
 pub(crate) fn may_place(bytes: u64) -> bool {
     let Some(f) = figures() else { return true };
-    let pct = if f.budget < SHARE_UNDER {
-        if crate::dlssfg::asked_count() > 0 { 45 } else { 55 }
-    } else {
-        80
-    };
-    let limit = f.budget / 100 * pct;
+    static EXTRA: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        larp_core::switch::on("LARP_CARD_BUFFER_HEADROOM")
+            && !crate::host::on_wine()
+            && crate::host::host().is_some_and(|h| h.is_discrete_nvidia())
+    });
+    let extra = *EXTRA && share_pool();
+    let limit = placement_limit(f, extra, f.budget < SHARE_UNDER && crate::dlssfg::asked_count() > 0);
     PLACED_SINCE
         .fetch_update(Relaxed, Relaxed, |placed| {
             let next = placed.saturating_add(bytes);
@@ -520,6 +534,19 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn placement_keeps_reserves_and_obeys_effective_budget() {
+        let fig = |budget| Figures { budget, system: 16 << 30, used: 0 };
+        for gib in [8u64, 9, 10, 11, 13, 14, 16] {
+            let f = fig(gib << 30);
+            let limit = |pct| f.budget / 100 * pct;
+            assert_eq!(placement_limit(f, true, true), limit(if gib < 14 { 45 } else { 80 }));
+            assert_eq!(placement_limit(f, false, false), limit(if gib < 14 { 55 } else { 80 }));
+            assert_eq!(placement_limit(f, true, false), limit(if gib < 9 { 55 } else { 80 }));
+            assert!(placement_limit(f, true, false) + f.reserve() <= f.target());
+        }
+    }
 
     #[test]
     fn local_look_snapshot_requires_same_frame_revision_and_fresh_timestamp() {

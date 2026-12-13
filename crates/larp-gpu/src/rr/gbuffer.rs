@@ -8,6 +8,8 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
 use std::sync::{Mutex, OnceLock};
 
+use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
+
 use super::Map;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -32,34 +34,44 @@ pub(crate) struct Bound {
     pub slots: [usize; MAX_SLOTS],
     pub slot_count: usize,
     pub size: [u32; 2],
+    // Title DSV identity, compared to the title depth input before translation.
+    // Never dereference a cached depth address.
+    depth_resource: usize,
 }
 
 impl Bound {
     pub(crate) fn slot(&self, index: usize) -> Option<usize> {
-        (index < self.slot_count && index < MAX_SLOTS).then_some(self.slots[index])
+        self.slots.get(index).copied().filter(|_| index < self.slot_count)
     }
 }
 
-const MAX_CACHED_SIZES: usize = 8;
+const MAX_CACHED_BINDINGS: usize = 8;
 
-struct SizeCache {
-    entries: [Option<Bound>; MAX_CACHED_SIZES],
+struct BindingCache {
+    entries: [Option<Bound>; MAX_CACHED_BINDINGS],
 }
 
-impl Default for SizeCache {
+impl Default for BindingCache {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl SizeCache {
+impl BindingCache {
     const fn new() -> Self {
-        Self { entries: [None; MAX_CACHED_SIZES] }
+        Self { entries: [None; MAX_CACHED_BINDINGS] }
     }
 
     fn record(&mut self, bound: Bound) {
-        if let Some(existing) = self.entries.iter_mut().flatten().find(|e| e.size == bound.size) {
-            *existing = bound;
+        // The auxiliary pass has the same size and RTV formats as the scene.
+        // Its targets return to UNDEFINED before upscaling. Keep the two
+        // sets distinct even when workers finish recording in reverse order.
+        if let Some(existing) = self.entries.iter_mut().flatten().find(|e| {
+            e.size == bound.size && e.depth_resource == bound.depth_resource
+        }) {
+            if (bound.dispatch_epoch, bound.frame) >= (existing.dispatch_epoch, existing.frame) {
+                *existing = bound;
+            }
             return;
         }
         if let Some(empty) = self.entries.iter_mut().find(|e| e.is_none()) {
@@ -77,16 +89,15 @@ impl SizeCache {
         }
     }
 
-    fn latest_for_epoch(&self, render: [u32; 2], epoch: u64) -> Option<Bound> {
+    fn for_dispatch(&self, render: [u32; 2], title_render: [u32; 2], depth: usize, epoch: u64) -> Option<Bound> {
+        // Both the cropped and padded grids must match the current view.
+        // A recent binding is still usable when recording straddles an epoch.
         self.entries
             .iter()
             .flatten()
+            .filter(|b| b.depth_resource == depth && (b.size == render || b.size == title_render))
+            .max_by_key(|b| (b.dispatch_epoch == epoch, b.frame, b.dispatch_epoch, b.size == render))
             .copied()
-            .find(|b| b.size == render && b.dispatch_epoch == epoch)
-    }
-
-    fn latest_for(&self, render: [u32; 2]) -> Option<Bound> {
-        self.entries.iter().flatten().copied().find(|b| b.size == render)
     }
 
     fn latest(&self) -> Option<Bound> {
@@ -98,7 +109,7 @@ impl SizeCache {
     }
 }
 
-static LATEST: Mutex<SizeCache> = Mutex::new(SizeCache::new());
+static LATEST: Mutex<BindingCache> = Mutex::new(BindingCache::new());
 static DISPATCH_EPOCH: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn dispatch_epoch() -> u64 {
@@ -113,12 +124,8 @@ pub(crate) fn latest() -> Option<Bound> {
     LATEST.lock().unwrap_or_else(|e| e.into_inner()).latest()
 }
 
-pub(crate) fn latest_for(render: [u32; 2]) -> Option<Bound> {
-    LATEST.lock().unwrap_or_else(|e| e.into_inner()).latest_for(render)
-}
-
-pub(crate) fn latest_for_epoch(render: [u32; 2], epoch: u64) -> Option<Bound> {
-    LATEST.lock().unwrap_or_else(|e| e.into_inner()).latest_for_epoch(render, epoch)
+pub(crate) fn for_dispatch(render: [u32; 2], title_render: [u32; 2], depth: usize) -> Option<Bound> {
+    LATEST.lock().unwrap_or_else(|e| e.into_inner()).for_dispatch(render, title_render, depth, dispatch_epoch())
 }
 
 pub(crate) fn pass_key(formats: &[u32]) -> String {
@@ -126,8 +133,9 @@ pub(crate) fn pass_key(formats: &[u32]) -> String {
     format!("pass:{}", formats.join("/"))
 }
 
-pub(crate) fn active() -> bool {
-    super::asked() || probe_frames().is_some()
+pub(crate) fn watches(count: usize, has_depth: bool) -> bool {
+    probe_frames().is_some()
+        || (has_depth && super::asked() && matches!(super::map(), Some(Ok(map)) if map.pass.len() == count))
 }
 
 fn probe_frames() -> Option<u64> {
@@ -257,24 +265,31 @@ fn record_probe(frame: u64, slots: &[Slot], depth_resource: usize, depth_format:
     }
 }
 
-/// Inspects an `OMSetRenderTargets` binding with `(resource_address, rtv_view_format)` per slot.
-pub(crate) fn bound(slots: &[(usize, u32)], depth_resource: usize, depth_format: u32) {
-    let want_rr = super::asked() && matches!(super::map(), Some(Ok(_)));
+/// A missing RTV still occupies its position. Zero format on a live
+/// target is determined from its underlying resource, so defer that test.
+fn possible<T>(pass: &[u32], slots: &[Option<(usize, u32, T)>], depth: usize) -> bool {
+    depth != 0
+        && slots.len() == pass.len()
+        && slots.iter().zip(pass).all(|(slot, &expected)| match slot {
+            None => expected == 0,
+            Some((_, fmt, _)) => *fmt == 0 || *fmt == expected,
+        })
+}
+
+/// Borrow the host RTVs already resolved by the caller. Only title addresses
+/// survive this call. The consumer still pins and validates them at dispatch.
+pub(crate) fn bound(slots: &[Option<(usize, u32, &ID3D12Resource)>], depth_resource: usize, depth_format: u32) {
+    let map = if super::asked() { super::map().and_then(Result::ok) } else { None };
     let want_probe = probe_frames();
-    if !want_rr && want_probe.is_none() {
+    if want_probe.is_none() && !map.is_some_and(|m| possible(&m.pass, slots, depth_resource)) {
         return;
     }
     let count = slots.len().min(MAX_SLOTS);
     let mut resolved = [Slot::EMPTY; MAX_SLOTS];
-    for (dst, &(resource, view_format)) in resolved[..count].iter_mut().zip(&slots[..count]) {
-        let Some(held) = crate::resource::held_texture(resource) else {
-            continue;
-        };
-        let Some(host_tex) = crate::resource::host_copy_made(held.get()) else {
-            continue;
-        };
-        // SAFETY: live host texture while `held` keeps the title resource referenced.
-        let desc = unsafe { host_tex.texture.GetDesc() };
+    for (dst, &slot) in resolved[..count].iter_mut().zip(&slots[..count]) {
+        let Some((resource, view_format, texture)) = slot else { continue };
+        // SAFETY: same live texture as the RTV on this command list.
+        let desc = unsafe { texture.GetDesc() };
         *dst = Slot {
             resource,
             view_format: if view_format != 0 { view_format } else { desc.Format.0 as u32 },
@@ -285,7 +300,7 @@ pub(crate) fn bound(slots: &[(usize, u32)], depth_resource: usize, depth_format:
     }
     let frame = crate::queue::presented() + 1;
     let resolved_slice = &resolved[..count];
-    if want_rr && let Some(Ok(map)) = super::map() && let Some(size) = fits(resolved_slice, map, depth_resource != 0) {
+    if let Some(map) = map && let Some(size) = fits(resolved_slice, map, depth_resource != 0) {
         static LOGGED: AtomicBool = AtomicBool::new(false);
         if !LOGGED.swap(true, Relaxed) {
             let mut formats = [0u32; MAX_SLOTS];
@@ -310,6 +325,7 @@ pub(crate) fn bound(slots: &[(usize, u32)], depth_resource: usize, depth_format:
             slots: slot_addrs,
             slot_count: count,
             size,
+            depth_resource,
         });
     }
     if let Some(frames) = want_probe && crate::dlss::evaluated_count() > 0 {
@@ -330,51 +346,96 @@ mod tests {
         let mut slots = [0usize; MAX_SLOTS];
         let slot_count = addrs.len().min(MAX_SLOTS);
         slots[..slot_count].copy_from_slice(&addrs[..slot_count]);
-        Bound { frame, dispatch_epoch, slots, slot_count, size }
+        Bound { frame, dispatch_epoch, slots, slot_count, size, depth_resource: 42 }
+    }
+
+    #[test]
+    fn gbuffer_prefilter_preserves_holes_and_defers_implicit_formats() {
+        let slots = [Some((1, 29, ())), None, Some((2, 0, ()))];
+        assert!(possible(&[29, 0, 28], &slots, 1));
+        assert!(!possible(&[29, 28, 28], &slots, 1));
+        assert!(!possible(&[28, 0, 28], &slots, 1));
+        assert!(!possible(&[29, 0, 28], &slots, 0));
+        assert!(!possible(&[29, 0], &slots, 1));
+        let cached = bound_with(1, 1, &[1, 2], [2560, 1440]);
+        assert_eq!(cached.slot(1), Some(2));
+        assert_eq!(cached.slot(2), None);
+        assert_eq!(cached.slot(MAX_SLOTS), None);
+    }
+
+    #[test]
+    fn equal_size_auxiliary_pass_never_supplies_scene_guides() {
+        let padded = [1920, 1088];
+        let render = [1920, 1080];
+        let main = bound_with(100, 5, &[1, 2, 3], padded);
+        let other = Bound { depth_resource: 77, ..bound_with(100, 5, &[7, 8, 9], padded) };
+        for order in [[main, other], [other, main]] {
+            let mut cache = BindingCache::new();
+            for b in order {
+                cache.record(b);
+            }
+            assert_eq!(cache.for_dispatch(render, padded, 42, 5), Some(main));
+            assert_eq!(cache.for_dispatch(render, padded, 77, 5), Some(other));
+            assert_eq!(cache.for_dispatch(render, padded, 99, 5), None);
+            // Even an exact grid match in the new epoch belongs to a different view.
+            cache.record(Bound { size: render, dispatch_epoch: 6, ..other });
+            assert_eq!(cache.for_dispatch(render, padded, 42, 6), Some(main));
+        }
+    }
+
+    #[test]
+    fn late_worker_cannot_republish_an_older_set() {
+        let size = [1920, 1088];
+        let mut cache = BindingCache::new();
+        let newer = bound_with(11, 2, &[7, 8, 9], size);
+        cache.record(newer);
+        cache.record(bound_with(10, 1, &[1, 2, 3], size));
+        cache.record(bound_with(10, 2, &[4, 5, 6], size));
+        assert_eq!(cache.for_dispatch(size, size, 42, 2), Some(newer));
     }
 
     #[test]
     fn auxiliary_pass_does_not_overwrite_main_render_size() {
-        let mut cache = SizeCache::new();
+        let mut cache = BindingCache::new();
         cache.record(bound_with(100, 1, &[1, 2, 3], [2560, 1440]));
         cache.record(bound_with(100, 1, &[9, 8, 7], [1024, 1024]));
-        let main = cache.latest_for([2560, 1440]).expect("main render size must stay cached");
+        let main = cache.for_dispatch([2560, 1440], [2560, 1440], 42, 1).expect("main render size must stay cached");
         assert_eq!(&main.slots[..main.slot_count], &[1, 2, 3]);
         assert_eq!(main.frame, 100);
     }
 
     #[test]
-    fn latest_for_returns_none_when_only_other_size_exists() {
-        let mut cache = SizeCache::new();
+    fn other_size_is_not_a_match() {
+        let mut cache = BindingCache::new();
         cache.record(bound_with(100, 1, &[9, 8, 7], [1024, 1024]));
-        assert!(cache.latest_for([2560, 1440]).is_none());
+        assert!(cache.for_dispatch([2560, 1440], [2560, 1440], 42, 1).is_none());
         assert_eq!(cache.latest().map(|b| b.size), Some([1024, 1024]));
     }
 
     #[test]
     fn same_size_new_frame_overwrites_old_frame_and_evicts_oldest_over_cap() {
-        let mut cache = SizeCache::new();
+        let mut cache = BindingCache::new();
         cache.record(bound_with(10, 1, &[1], [2560, 1440]));
         cache.record(bound_with(11, 2, &[2], [2560, 1440]));
-        let updated = cache.latest_for([2560, 1440]).unwrap();
+        let updated = cache.for_dispatch([2560, 1440], [2560, 1440], 42, 1).unwrap();
         assert_eq!(updated.frame, 11);
         assert_eq!(updated.dispatch_epoch, 2);
         assert_eq!(&updated.slots[..updated.slot_count], &[2]);
 
-        for i in 1..=MAX_CACHED_SIZES {
+        for i in 1..=MAX_CACHED_BINDINGS {
             cache.record(bound_with(20 + i as u64, 10 + i as u64, &[i], [640 + i as u32, 480]));
         }
-        assert!(cache.latest_for([2560, 1440]).is_none(), "oldest size must be evicted when cap is exceeded");
+        assert!(cache.for_dispatch([2560, 1440], [2560, 1440], 42, 1).is_none(), "oldest size must be evicted when cap is exceeded");
     }
 
     #[test]
-    fn latest_for_epoch_matches_current_dispatch_epoch_strictly() {
-        let mut cache = SizeCache::new();
-        cache.record(bound_with(100, 5, &[1, 2], [1920, 1088]));
-        assert!(cache.latest_for_epoch([1920, 1088], 6).is_none());
-        assert!(cache.latest_for_epoch([1920, 1088], 5).is_some());
-        cache.record(bound_with(100, 6, &[3, 4], [1920, 1088]));
-        let matched = cache.latest_for_epoch([1920, 1088], 6).unwrap();
+    fn current_dispatch_epoch_wins_over_a_previous_grid() {
+        let mut cache = BindingCache::new();
+        let cropped = [1920, 1080];
+        let padded = [1920, 1088];
+        cache.record(bound_with(100, 5, &[1, 2], cropped));
+        cache.record(bound_with(100, 6, &[3, 4], padded));
+        let matched = cache.for_dispatch(cropped, padded, 42, 6).unwrap();
         assert_eq!(&matched.slots[..matched.slot_count], &[3, 4]);
     }
 }

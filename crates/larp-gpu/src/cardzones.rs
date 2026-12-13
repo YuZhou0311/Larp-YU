@@ -1,7 +1,8 @@
 //! Where the card's time goes: as zones in the profiler (builds that are
 //! its client, `larp_tracy::ON`), and in any build with
 //! `LARP_CARD_TIMES` set as sums by what ran, printed with the frame
-//! line ([`report`]). Nothing otherwise.
+//! line ([`report`]). Phases taking at least 0.25 ms/frame also list
+//! their ten heaviest kinds of work, from the same timestamps. Nothing otherwise.
 //!
 //! A host list recorded while a profiler is connected, or with the sums
 //! on, takes a timestamp
@@ -876,20 +877,20 @@ struct Sum {
     longest: u64,
 }
 
-/// [`Sum`]s by mark name, per host queue.
-static SUMS: [Mutex<Option<std::collections::HashMap<String, Sum>>>; 2] = [const { Mutex::new(None) }; 2];
+/// Keep each program with its phase until report time. Taking one snapshot per
+/// queue also keeps a list from straddling two reports in the two breakdowns.
+#[derive(Default)]
+struct Phase {
+    spans: Sum,
+    work: std::collections::HashMap<String, Sum>,
+}
 
-/// [`Sum`]s by render-phase scope (`title_records`), per host queue.
-static PHASE_SUMS: [Mutex<Option<std::collections::HashMap<&'static str, Sum>>>; 2] =
-    [const { Mutex::new(None) }; 2];
+type Phases = std::collections::HashMap<&'static str, Phase>;
+static PHASE_SUMS: [Mutex<Option<Phases>>; 2] = [const { Mutex::new(None) }; 2];
 
 const OUTSIDE_PHASES: &str = "outside render phases";
 
-fn accumulate_phase_spans(
-    phase_sums: &mut std::collections::HashMap<&'static str, Sum>,
-    marks: &[Mark],
-    t: &[u64],
-) {
+fn accumulate_phase_spans(phase_sums: &mut Phases, marks: &[Mark], t: &[u64]) {
     let same = |a: Option<&str>, b: Option<&str>| a.map(str::as_ptr) == b.map(str::as_ptr);
     let mut i = 0;
     while i < marks.len() {
@@ -899,30 +900,42 @@ fn accumulate_phase_spans(
             .unwrap_or(marks.len());
         let ticks = t[end].saturating_sub(t[i]);
         let key = scope.unwrap_or(OUTSIDE_PHASES);
-        let s = phase_sums.entry(key).or_default();
+        let phase = phase_sums.entry(key).or_default();
+        let s = &mut phase.spans;
         s.stretches += 1;
         s.ticks += ticks;
         s.longest = s.longest.max(ticks);
-        i = end;
-    }
-}
-
-/// Adds a landed list's stretches to the sums of `queue`.
-fn sum(queue: usize, marks: &[Mark], t: &[u64]) {
-    {
-        let mut sums = SUMS[queue].lock().unwrap_or_else(|e| e.into_inner());
-        let sums = sums.get_or_insert_with(Default::default);
-        for (k, mark) in marks.iter().enumerate() {
+        for k in i..end {
+            let name = marks[k].name.as_ref();
             let ticks = t[k + 1].saturating_sub(t[k]);
-            let s = match sums.get_mut(mark.name.as_ref()) {
+            let s = match phase.work.get_mut(name) {
                 Some(s) => s,
-                None => sums.entry(mark.name.as_ref().to_owned()).or_default(),
+                None => phase.work.entry(name.to_owned()).or_default(),
             };
             s.stretches += 1;
             s.ticks += ticks;
             s.longest = s.longest.max(ticks);
         }
+        i = end;
     }
+}
+
+/// Preserve the queue-wide ranking even when one program runs in many phases.
+fn by_name(phases: &Phases) -> std::collections::HashMap<&str, Sum> {
+    let mut sums = std::collections::HashMap::<&str, Sum>::new();
+    for phase in phases.values() {
+        for (name, part) in &phase.work {
+            let s = sums.entry(name).or_default();
+            s.stretches += part.stretches;
+            s.ticks += part.ticks;
+            s.longest = s.longest.max(part.longest);
+        }
+    }
+    sums
+}
+
+/// Adds a landed list's stretches to the sums of `queue`.
+fn sum(queue: usize, marks: &[Mark], t: &[u64]) {
     let mut phase_sums = PHASE_SUMS[queue].lock().unwrap_or_else(|e| e.into_inner());
     accumulate_phase_spans(phase_sums.get_or_insert_with(Default::default), marks, t);
 }
@@ -1071,22 +1084,47 @@ pub(crate) fn report() {
     for queue in 0..2 {
         let hz = crate::host::host().and_then(|h| h.queue_clock(queue)).map(|(_, hz)| hz).filter(|&hz| hz != 0);
         let gaps = between(queue, hz.map_or(0, |hz| hz * SENT_LATE_MS / 1000));
-        let phase_sums = PHASE_SUMS[queue].lock().unwrap_or_else(|e| e.into_inner()).take();
-        let Some(sums) = SUMS[queue].lock().unwrap_or_else(|e| e.into_inner()).take() else {
+        let Some(phases) = PHASE_SUMS[queue].lock().unwrap_or_else(|e| e.into_inner()).take() else {
             continue;
         };
         let Some(hz) = hz else {
             continue;
         };
         let ms = |ticks: u64| ticks as f64 * 1e3 / hz as f64;
+        let sums = by_name(&phases);
         queues[queue] = (sums.values().map(|s| ms(s.ticks)).sum::<f64>() / frames, sums.len());
         let tag = ["", " (compute queue)"][queue];
-        if let Some(phase_sums) = phase_sums {
-            phases_all.extend(
-                phase_sums
-                    .into_iter()
-                    .map(|(name, s)| (ms(s.ticks) / frames, s.stretches as f64 / frames, ms(s.longest), format!("{name}{tag}"))),
-            );
+        for (name, phase) in &phases {
+            let s = phase.spans;
+            let total = ms(s.ticks) / frames;
+            phases_all.push((
+                total,
+                s.stretches as f64 / frames,
+                ms(s.longest),
+                format!("{name}{tag}"),
+            ));
+            if total >= 0.25 {
+                let mut work: Vec<_> = phase.work.iter().collect();
+                work.sort_unstable_by_key(|(name, s)| (std::cmp::Reverse(s.ticks), *name));
+                let top: Vec<_> = work
+                    .iter()
+                    .take(10)
+                    .map(|(name, s)| {
+                        format!(
+                            "{name} {:.3} ({:.1}, {:.3})",
+                            ms(s.ticks) / frames,
+                            s.stretches as f64 / frames,
+                            ms(s.longest)
+                        )
+                    })
+                    .collect();
+                tracing::info!(
+                    "work within {name}{tag} (LARP_CARD_TIMES), {total:.3} ms/frame over {frames:.0} frames, \
+                     heaviest of {} as ms/frame (stretches/frame, longest ms): {}",
+                    work.len(),
+                    top.join("; ")
+                );
+            }
         }
         for (name, s) in &sums {
             if let Some(programs) = name.strip_prefix(DRAWS) {
@@ -1279,18 +1317,33 @@ mod tests {
         let mut sums = HashMap::new();
         accumulate_phase_spans(&mut sums, &marks, &t);
 
-        let s21 = sums.get(P21).copied().expect("phase 21 present");
+        let s21 = sums[P21].spans;
         assert_eq!(s21.stretches, 2);
         assert_eq!(s21.ticks, (210 - 100) + (590 - 530));
         assert_eq!(s21.longest, 110);
 
-        let s35 = sums.get(P35).copied().expect("phase 35 present");
+        let s35 = sums[P35].spans;
         assert_eq!(s35.stretches, 1);
         assert_eq!(s35.ticks, 300);
 
-        let out = sums.get(OUTSIDE_PHASES).copied().expect("outside present");
+        let out = sums[OUTSIDE_PHASES].spans;
         assert_eq!(out.stretches, 1);
         assert_eq!(out.ticks, 20);
+    }
+
+    #[test]
+    fn a_program_in_two_phases_keeps_its_queue_total_and_its_separate_times() {
+        let work = |scope| Mark { scope, name: Cow::Borrowed("compute abc") };
+        let mut phases = Phases::new();
+        let marks = [work(Some("light")), work(Some("post")), work(None)];
+        accumulate_phase_spans(&mut phases, &marks, &[10, 22, 42, 47, 999]);
+        accumulate_phase_spans(&mut phases, &[work(Some("light"))], &[50, 50]);
+        let light = phases["light"].work["compute abc"];
+        assert_eq!((light.stretches, light.ticks, light.longest), (2, 12, 12));
+        assert_eq!(phases["post"].work["compute abc"].ticks, 20);
+        assert_eq!(phases[OUTSIDE_PHASES].work["compute abc"].ticks, 5);
+        let all = by_name(&phases)["compute abc"];
+        assert_eq!((all.stretches, all.ticks, all.longest), (4, 37, 20));
     }
 
     fn test_layer_with_marks_capacity(cap: usize) -> Layer {
@@ -1402,8 +1455,8 @@ mod owner_landed_tests {
 
     /// The sum under `name` on the graphics queue, if a list landed one.
     fn summed(name: &str) -> Option<Sum> {
-        let sums = SUMS[crate::queues::GRAPHICS].lock().unwrap();
-        sums.as_ref().and_then(|sums| sums.get(name).copied())
+        let phases = PHASE_SUMS[crate::queues::GRAPHICS].lock().unwrap();
+        phases.as_ref().and_then(|p| by_name(p).get(name).copied())
     }
 
     /// With a D3D12 device and the sums on (the switch is read once, so it

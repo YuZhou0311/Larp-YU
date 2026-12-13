@@ -149,7 +149,7 @@ pub(crate) fn texture(
     host: &crate::host::Host,
     desc: *const D3D12_RESOURCE_DESC,
     state: D3D12_RESOURCE_STATES,
-) -> Option<ID3D12Resource> {
+) -> Option<(ID3D12Resource, u64)> {
     let allocator = allocator(host)?;
     let mut texture = std::ptr::null_mut();
     let (mut bytes, mut how, mut saved) = (0u64, 0u32, 0u64);
@@ -191,8 +191,10 @@ pub(crate) fn texture(
         crate::cardmem::add(crate::cardmem::PLACED_SMALL_SAVED, saved);
     }
     crate::made::at("texture placed in a heap", bytes);
+    // The allocator already queried the chosen alignment and size. This
+    // is the actual placement, including fallback from 4 KiB to default.
     // SAFETY: a reference the call gave us.
-    Some(unsafe { ID3D12Resource::from_raw(texture) })
+    Some((unsafe { ID3D12Resource::from_raw(texture) }, bytes))
 }
 
 /// The bytes of the heaps on the card and, of them, those in pieces taken
@@ -221,4 +223,60 @@ pub(crate) fn blocks() -> Option<[u64; 3]> {
         larp_d3d12ma_bytes(allocator.0, &mut all, &mut taken);
     }
     Some([count, pooled, all])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+        D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_TEXTURE_LAYOUT_UNKNOWN,
+    };
+    use windows::Win32::Graphics::Dxgi::Common::{
+        DXGI_FORMAT_BC7_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC,
+    };
+
+    #[test]
+    #[ignore = "requires a D3D12 hardware adapter"]
+    fn placement_bytes_match_device_on_shape_hits_and_collisions() {
+        let host = crate::host::host().expect("D3D12 hardware");
+        for (width, height, levels, format) in [
+            (32, 32, 1, DXGI_FORMAT_R8G8B8A8_UNORM),
+            (256, 128, 4, DXGI_FORMAT_BC7_UNORM),
+            (1024, 512, 8, DXGI_FORMAT_R8G8B8A8_UNORM),
+        ] {
+            let mut keep = Vec::new();
+            // Flags intentionally collide in the thread-local cache. The
+            // second placement of each description should hit it.
+            for target in [false, true, false] {
+                if target && format == DXGI_FORMAT_BC7_UNORM {
+                    continue;
+                }
+                let desc = D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                    Width: width,
+                    Height: height,
+                    DepthOrArraySize: 1,
+                    MipLevels: levels,
+                    Format: format,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+                    Flags: if target { D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET } else { D3D12_RESOURCE_FLAG_NONE },
+                    ..Default::default()
+                };
+                for _ in 0..2 {
+                    let (t, size) = texture(host, &desc, D3D12_RESOURCE_STATE_COPY_DEST).unwrap();
+                    // SAFETY: the texture and device are live, and the query reads a stack description.
+                    let actual = unsafe { t.GetDesc() };
+                    assert_eq!(actual.Flags, desc.Flags);
+                    assert_eq!(actual.Format, desc.Format);
+                    // SAFETY: the returned description names the alignment of this allocation.
+                    let info = unsafe { host.device.GetResourceAllocationInfo(0, &[actual]) };
+                    assert!(size > 0 && size != u64::MAX);
+                    assert_eq!(size, info.SizeInBytes);
+                    keep.push(t);
+                }
+            }
+        }
+    }
 }

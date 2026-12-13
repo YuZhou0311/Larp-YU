@@ -673,7 +673,9 @@ impl HostPipeline {
     /// A host pipeline for vertex and pixel shaders with the graphics
     /// state `g`, or for one compute shader. With `quad`, the quad mask
     /// variant of the graphics one (`super::quad_pipeline`).
-    pub(crate) fn new(shaders: &[Arc<Shader>], g: Option<&GraphicsState>, quad: bool) -> Option<HostPipeline> {
+    pub(super) fn new(
+        shaders: &[Arc<Shader>], g: Option<&GraphicsState>, quad: bool, linked: Option<&super::linked::Variant>,
+    ) -> Option<HostPipeline> {
         let _zone = larp_tracy::zone!("host pipeline", "{shaders:?}");
         // For the report when the host device is removed: what this thread
         // has on disk from here on.
@@ -836,7 +838,7 @@ impl HostPipeline {
                             Descriptor: D3D12_ROOT_DESCRIPTOR1 {
                                 ShaderRegister: u32::from(slot),
                                 RegisterSpace: ROOT_CBV_SPACE,
-                                Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
+                                Flags: root_descriptor_flags(static_view_metadata(), kind, slot),
                             },
                         },
                         ShaderVisibility: visibility,
@@ -990,11 +992,30 @@ impl HostPipeline {
         };
         if mesh.is_some() {
             // "triangles": the stream names its topology (`mesh_pipeline`).
-            let name = super::blobs::name("mesh triangles", &root_blob, &[dxil(0), dxil(1)], &state);
+            let original = [dxil(0), dxil(1)];
+            let create = |name: &str, [ms, ps]: [&[u8]; 2]| {
+                let bytes = |src: &[u8]| if src.is_empty() {
+                    D3D12_SHADER_BYTECODE::default()
+                } else {
+                    D3D12_SHADER_BYTECODE { pShaderBytecode: src.as_ptr().cast(), BytecodeLength: src.len() }
+                };
+                mesh_pipeline(&host.device, &root, bytes(ms), bytes(ps), g, sample_mask, depth_bounds, name)
+            };
             // Before the host compiles it: a crash in the driver's compiler
             // leaves this line without the "made" line after it.
             tracing::trace!(?shaders, "host pipeline: creating");
-            let pso = match mesh_pipeline(&host.device, &root, code(0), code(1), g, sample_mask, depth_bounds, &name) {
+            let candidate = linked.and_then(|pair| pair.select(original)).and_then(|packed| {
+                let name = super::blobs::name("mesh triangles", &root_blob, &packed, &state);
+                let result = super::linked::attempt(&name, || create(&name, packed));
+                if matches!(result, Some(Ok(_))) {
+                    tracing::info!(?shaders, %name, "linked foliage: ready");
+                }
+                result
+            });
+            let pso = match candidate.unwrap_or_else(|| {
+                let name = super::blobs::name("mesh triangles", &root_blob, &original, &state);
+                create(&name, original)
+            }) {
                 Ok(pso) => pso,
                 // Its blob is on disk: not made now (`super::blobs::unless_on_disk`).
                 Err(_) if super::blobs::passed_over() => return None,
@@ -1481,6 +1502,34 @@ fn mesh_pipeline(
         stream_pipeline(device, &mut stream, name, "mesh")
     } else {
         build(Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL, g.depth))
+    }
+}
+
+// Opt in only on native Windows. The exact serialized root signature
+// already participates in the per-device PSO cache key.
+fn static_view_metadata() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let enabled = !crate::host::on_wine() && larp_core::switch::on("LARP_STATIC_VIEW_METADATA");
+        tracing::info!(enabled, "root SRVs: static stride and shift metadata during execution");
+        enabled
+    })
+}
+
+// Like the corresponding heap descriptors, entries for views referenced by
+// a running list are stable. Mutable title data, RT views, the address
+// directory and all writes retain the original volatile contract.
+fn root_descriptor_flags(
+    enabled: bool,
+    kind: D3D12_ROOT_PARAMETER_TYPE,
+    slot: u8,
+) -> D3D12_ROOT_DESCRIPTOR_FLAGS {
+    if enabled && kind == D3D12_ROOT_PARAMETER_TYPE_SRV
+        && matches!(slot, larp_shader::emit::SLOT_STRIDES | larp_shader::emit::SLOT_SHIFTS)
+    {
+        D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE
+    } else {
+        D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE
     }
 }
 

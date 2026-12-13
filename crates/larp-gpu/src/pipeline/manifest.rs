@@ -48,7 +48,13 @@ const RECORD: usize = 32;
 
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging and this switch itself.
-const RUNTIME_ONLY: [&str; 15] = [
+const RUNTIME_ONLY: [&str; 19] = [
+    // Preload and replay use private save/input paths. These do not feed
+    // translation, PSO state, shader replacements or the device identity.
+    "LARP_DATA_DIR",
+    "LARP_INPUT_SCRIPT",
+    "LARP_INPUT_LIVE",
+    "LARP_PRESENT_INTERVALS",
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",
@@ -612,6 +618,25 @@ mod tests {
         let env = blob_env(vars.iter().rev().map(|k| (OsString::from(k), OsString::from("v"))));
         let names: Vec<&[u8]> = env.iter().map(|(k, _)| k.as_slice()).collect();
         assert_eq!(names, [&b"LARP_PRELOADX"[..], b"LARP_SHADER_REPLACE", b"Larp_Pipeline_Blobs", b"VKD3D_CONFIG"]);
+    }
+
+    #[test]
+    fn preloading_with_a_different_save_directory_keeps_the_warm_names() {
+        let settings = |path: &str| {
+            let mut id = parts();
+            id.env.extend(blob_env([
+                (OsString::from("LARP_DATA_DIR"), OsString::from(path)),
+                (OsString::from("LARP_INPUT_SCRIPT"), OsString::from(path)),
+                (OsString::from("LARP_INPUT_LIVE"), OsString::from(path)),
+                (OsString::from("LARP_PRESENT_INTERVALS"), OsString::from("1")),
+            ].into_iter()));
+            id.identity()
+        };
+        assert_eq!(settings("warm/save"), parts().identity());
+        assert_eq!(settings("run/save"), parts().identity());
+        let changes = blob_env(["LARP_FOLIAGE_PAIR", "LARP_SHADER_REPLACE", "LARP_VIEW_HEAP_SIZE"]
+            .map(|k| (OsString::from(k), OsString::from("1"))).into_iter());
+        assert_eq!(changes.len(), 3);
     }
 
     #[test]

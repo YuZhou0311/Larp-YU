@@ -224,15 +224,15 @@ impl Map {
         Ok(map)
     }
 
-    pub(crate) fn slots(&self) -> Vec<(&'static str, usize)> {
-        let mut slots = vec![("albedo", self.albedo), ("specular", self.specular), ("normals", self.normals)];
-        if let Roughness::Slot(s) | Roughness::Gloss(s) = self.roughness {
-            slots.push(("roughness", s));
-        }
-        if let Some(s) = self.specular_motion {
-            slots.push(("specmv", s));
-        }
-        slots
+    pub(crate) fn slots(&self) -> impl Iterator<Item = (&'static str, usize)> {
+        let roughness = match self.roughness {
+            Roughness::Slot(s) | Roughness::Gloss(s) => Some(("roughness", s)),
+            Roughness::Packed => None,
+        };
+        [("albedo", self.albedo), ("specular", self.specular), ("normals", self.normals)]
+            .into_iter()
+            .chain(roughness)
+            .chain(self.specular_motion.map(|s| ("specmv", s)))
     }
 
     fn roughness_slot(&self) -> usize {
@@ -371,7 +371,7 @@ pub(crate) fn note_hit_distance(resource: usize, signed_full_res: bool) {
     *HIT.lock().unwrap_or_else(|e| e.into_inner()) = Some((resource, crate::queue::presented() + 1, signed_full_res));
 }
 
-pub(crate) fn view() -> Option<View> {
+fn view() -> Option<View> {
     if env_flag("LARP_RR_CAMERA") == Some(false) {
         return None;
     }
@@ -429,6 +429,8 @@ pub(crate) fn eval_failed(code: u32) {
 }
 
 pub(crate) struct Guides {
+    /// Camera sampled for this dispatch. NGX must use the same pose as NoV conversion.
+    pub view: Option<View>,
     pub albedo: ID3D12Resource,
     pub specular: ID3D12Resource,
     pub normals: ID3D12Resource,
@@ -483,6 +485,7 @@ pub(crate) fn gather(
     list: &HostList,
     render: [u32; 2],
     title_render: [u32; 2],
+    title_depth: usize,
     flags: u32,
     color: Option<&ID3D12Resource>,
 ) -> Option<Guides> {
@@ -498,14 +501,12 @@ pub(crate) fn gather(
         return fallback("colour input is not HDR");
     }
     let now = crate::queue::presented() + 1;
-    let epoch = gbuffer::dispatch_epoch();
-    let bound = if let Some(bound) = gbuffer::latest_for_epoch(render, epoch)
-        .or_else(|| (title_render != render).then(|| gbuffer::latest_for_epoch(title_render, epoch)).flatten())
-        .or_else(|| gbuffer::latest_for(render))
-        .or_else(|| (title_render != render).then(|| gbuffer::latest_for(title_render)).flatten())
-    {
+    let bound = if let Some(bound) = gbuffer::for_dispatch(render, title_render, title_depth) {
         bound
     } else if let Some(other) = gbuffer::latest() {
+        if other.size == render || other.size == title_render {
+            return fallback("no G-buffer matches the upscaler's depth resource");
+        }
         return fallback(&format!(
             "G-buffer size {}x{} != render {}x{}",
             other.size[0], other.size[1], render[0], render[1]
@@ -516,7 +517,7 @@ pub(crate) fn gather(
     if now.saturating_sub(bound.frame) > FRESH_FRAMES {
         return fallback(&format!("G-buffer {} not bound in the last {FRESH_FRAMES} frames", gbuffer::pass_key(&map.pass)));
     }
-    let mut held = Vec::new();
+    let mut held = Vec::with_capacity(6);
     let mut hit_tex = None;
     let mut hit_signed = false;
     if env_flag("LARP_RR_HIT").or_else(|| env_flag("DARNER_RR_HIT")) != Some(false) {
@@ -548,14 +549,17 @@ pub(crate) fn gather(
         let addr = bound.slot(slot).ok_or_else(|| format!("{name}: slot {slot} missing"))?;
         prepared_texture(list, addr, name, &mut held, render)
     };
+    // The viewport hook may advance while recording, even within one present.
+    let snapshot = view();
     if map.converts() {
-        let mut cache: Vec<(usize, ID3D12Resource)> = Vec::new();
+        let mut cache: [Option<ID3D12Resource>; gbuffer::MAX_SLOTS] = std::array::from_fn(|_| None);
         let mut get_slot = |slot: usize, name: &str| -> Result<ID3D12Resource, String> {
-            if let Some((_, t)) = cache.iter().find(|(s, _)| *s == slot) {
+            let entry = cache.get_mut(slot).ok_or_else(|| format!("{name}: invalid slot {slot}"))?;
+            if let Some(t) = entry {
                 return Ok(t.clone());
             }
             let t = slot_tex(slot, name)?;
-            cache.push((slot, t.clone()));
+            *entry = Some(t.clone());
             Ok(t)
         };
         let albedo_in = match get_slot(map.albedo, "albedo") {
@@ -597,19 +601,20 @@ pub(crate) fn gather(
             hit_tex.as_ref(),
             hit_signed,
             reactive_color,
-            view(),
+            snapshot,
         ) {
             Ok(m) => m,
             Err(why) => return fallback(&why),
         };
-        let [albedo, specular, normals, hit_out, reactive_out] = made;
+        let [albedo, specular, normals] = made.main;
         return Some(Guides {
+            view: snapshot,
             albedo,
             specular,
             normals,
             roughness: None,
-            hit: hit_tex.map(|_| hit_out),
-            reactive: reactive_color.map(|_| reactive_out),
+            hit: made.hit,
+            reactive: made.reactive,
             specular_mv,
             packed: true,
             converted: true,
@@ -642,6 +647,7 @@ pub(crate) fn gather(
         desc.Width >= u64::from(render[0]) && desc.Height >= render[1]
     });
     Some(Guides {
+        view: snapshot,
         albedo,
         specular,
         normals,

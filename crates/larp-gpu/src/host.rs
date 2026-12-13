@@ -2906,10 +2906,32 @@ fn create() -> windows::core::Result<Host> {
         // its device proxy (the native queue behind it is ours to submit on).
         let queue: ID3D12CommandQueue = match crate::slfg::device_made(&device) {
             Some(queue) => queue,
-            None => device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
-                Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
-                ..Default::default()
-            })?,
+            None => {
+                // Match the dedicated presentation queue for the work that
+                // feeds it. Leave the OS process priority and other queues alone.
+                let desc = D3D12_COMMAND_QUEUE_DESC {
+                    Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                    ..Default::default()
+                };
+                if !on_wine() && larp_core::switch::on("LARP_HIGH_GRAPHICS_QUEUE") {
+                    let high = D3D12_COMMAND_QUEUE_DESC {
+                        Priority: D3D12_COMMAND_QUEUE_PRIORITY_HIGH.0,
+                        ..desc
+                    };
+                    match device.CreateCommandQueue(&high) {
+                        Ok(q) => {
+                            tracing::info!("graphics queue: using high priority");
+                            q
+                        }
+                        Err(error) => {
+                            tracing::warn!(%error, "graphics queue: high priority unavailable, using normal priority");
+                            device.CreateCommandQueue(&desc)?
+                        }
+                    }
+                } else {
+                    device.CreateCommandQueue(&desc)?
+                }
+            }
         };
         let compute: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
             Type: crate::queues::COMPUTE_TYPE,
@@ -3540,15 +3562,29 @@ float plane(float4 p : SV_Position) : SV_Depth {
 /// the ring is far from coming round.
 const PLANE_VIEWS: u32 = 256;
 
+// Resource::twin_texture pairs a D24S8 target with either the console's
+// R16 steps or R32 floats, and a D32S8 target only with R32 floats.
+// These are *host* PSOs, absent from the title's pipeline manifest.
+const PLANE_KEYS: [(bool, i32); 3] = [(true, 45), (false, 45), (false, 20)];
+
+fn plane_key(depth: i32, twin: i32) -> (bool, i32) {
+    (twin == 53, match depth {
+        44 => 45,
+        19 => 20,
+        typed => typed,
+    })
+}
+
 /// What the pass draws with: the heap of its views of twins, and per kind
 /// of twin (16-bit steps or floats) and depth format the root signature
-/// and pipeline, made when first needed (`None`: the host refused).
+/// and pipeline. A failed preload leaves the original lazy path available.
 struct PlanePass {
     views: ID3D12DescriptorHeap,
     cpu: usize,
     gpu: u64,
     step: u32,
     next: AtomicU32,
+    preloaded: [OnceLock<PlanePipeline>; PLANE_KEYS.len()],
     made: Mutex<Vec<(bool, i32, Option<PlanePipeline>)>>,
 }
 
@@ -3583,6 +3619,7 @@ fn plane_pass() -> Option<&'static PlanePass> {
                 step: host.device.GetDescriptorHandleIncrementSize(kind),
                 views,
                 next: AtomicU32::new(0),
+                preloaded: std::array::from_fn(|_| OnceLock::new()),
                 made: Mutex::default(),
             })
         }
@@ -3638,14 +3675,51 @@ pub(crate) fn compile(
     Ok(bytes.to_vec())
 }
 
+/// Run on the listing thread before the pipeline warm-up is declared
+/// complete. Never hold the render threads' cache lock across a preload.
+/// A cold driver lookup here took more than six seconds in a first-use
+/// capture, blocking both recording threads and starving the direct queue.
+pub(crate) fn preload_depth_planes() {
+    let Some(pass) = plane_pass() else {
+        return;
+    };
+    let start = std::time::Instant::now();
+    let mut ready = 0;
+    for ((steps, format), slot) in PLANE_KEYS.into_iter().zip(&pass.preloaded) {
+        if slot.get().is_none() {
+            match PlanePass::make(steps, DXGI_FORMAT(format)) {
+                Ok(pso) => {
+                    let _ = slot.set(pso);
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, steps, format, "depth planes: preload refused, will retry on use");
+                    continue;
+                }
+            }
+        }
+        ready += 1;
+    }
+    tracing::info!(ready, ms = start.elapsed().as_millis() as u64, "depth planes: host pipelines preloaded");
+}
+
 impl PlanePass {
     /// The root signature and pipeline for a twin of 16-bit steps (`steps`)
     /// or of floats and the depth format `format`.
     fn pipeline(&self, steps: bool, format: DXGI_FORMAT) -> Option<PlanePipeline> {
+        if let Some(i) = PLANE_KEYS.iter().position(|&key| key == (steps, format.0))
+            && let Some(pso) = self.preloaded[i].get()
+        {
+            static FIRST: [std::sync::Once; PLANE_KEYS.len()] = [const { std::sync::Once::new() }; PLANE_KEYS.len()];
+            FIRST[i].call_once(|| {
+                tracing::info!(steps, format = format.0, frame = crate::frame::current(), "depth planes: first use hit a preloaded pipeline");
+            });
+            return Some(pso.clone());
+        }
         let mut made = self.made.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((_, _, pipeline)) = made.iter().find(|m| (m.0, m.1) == (steps, format.0)) {
             return pipeline.clone();
         }
+        let start = std::time::Instant::now();
         let pipeline = match Self::make(steps, format) {
             Ok(pipeline) => Some(pipeline),
             Err(e) => {
@@ -3659,6 +3733,7 @@ impl PlanePass {
             }
         };
         made.push((steps, format.0, pipeline.clone()));
+        tracing::info!(steps, format = format.0, ms = start.elapsed().as_millis() as u64, "depth planes: made on demand");
         pipeline
     }
 
@@ -3745,12 +3820,8 @@ fn record_plane_pass(
     // An R16 typeless twin (53) holds steps, read as R16_UINT (57); an R32
     // typeless one floats, read as R32_FLOAT (41). The depth view names
     // the depth-stencil format of the texture's family (44: 45, 19: 20).
-    let steps = twin.Format.0 == 53;
-    let format = DXGI_FORMAT(match of.Format.0 {
-        44 => 45,
-        19 => 20,
-        typed => typed,
-    });
+    let (steps, typed) = plane_key(of.Format.0, twin.Format.0);
+    let format = DXGI_FORMAT(typed);
     let Some((root, pipeline)) = pass.pipeline(steps, format) else {
         return;
     };
@@ -4111,6 +4182,114 @@ const SCRATCH_CHUNK: u64 = 4 << 20;
 /// lists put a few constants or a rectangle's corners there, and every
 /// list that did took 4 MiB of the PC's memory for it.
 const SCRATCH_FIRST: u64 = 256 << 10;
+const SCRATCH_MIDDLE: u64 = 1 << 20;
+
+/// A list can grow through one intermediate chunk before taking full-sized
+/// chunks. The caller handles requests larger than SCRATCH_CHUNK separately.
+fn scratch_chunk_size(previous: Option<u64>, len: u64) -> u64 {
+    if previous.is_none() && len <= SCRATCH_FIRST {
+        SCRATCH_FIRST
+    } else if previous.unwrap_or(0) < SCRATCH_MIDDLE && len <= SCRATCH_MIDDLE {
+        SCRATCH_MIDDLE
+    } else {
+        SCRATCH_CHUNK
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn scratch_chunks_grow_without_undersizing_a_request() {
+    assert_eq!(scratch_chunk_size(None, SCRATCH_FIRST), SCRATCH_FIRST);
+    assert_eq!(scratch_chunk_size(None, SCRATCH_FIRST + 256), SCRATCH_MIDDLE);
+    assert_eq!(
+        scratch_chunk_size(Some(SCRATCH_FIRST), SCRATCH_MIDDLE),
+        SCRATCH_MIDDLE,
+    );
+    assert_eq!(scratch_chunk_size(Some(SCRATCH_MIDDLE), 256), SCRATCH_CHUNK);
+    assert_eq!(scratch_chunk_size(None, SCRATCH_MIDDLE + 256), SCRATCH_CHUNK);
+    assert_eq!(
+        scratch_chunk_size(Some(SCRATCH_FIRST), SCRATCH_MIDDLE + 1),
+        SCRATCH_CHUNK,
+    );
+    assert_eq!(scratch_chunk_size(Some(SCRATCH_CHUNK), 256), SCRATCH_CHUNK);
+}
+
+#[cfg(test)]
+#[test]
+fn scratch_middle_tier_tradeoff_is_visible_for_escalating_lists() {
+    // One 256 KiB request, then two 1 MiB requests. The second 1 MiB
+    // request forces a 4 MiB chunk after the intermediate chunk fills.
+    let first = scratch_chunk_size(None, SCRATCH_FIRST);
+    let middle = scratch_chunk_size(Some(first), SCRATCH_MIDDLE);
+    let last = scratch_chunk_size(Some(middle), SCRATCH_MIDDLE);
+    assert_eq!(
+        [first, middle, last],
+        [SCRATCH_FIRST, SCRATCH_MIDDLE, SCRATCH_CHUNK],
+    );
+
+    // If the list stops after this growth, the 1 MiB tier retains 3 MiB
+    // less than the previous 4 MiB allocation.
+    let one_growth_with_middle = first + middle;
+    let one_growth_without_middle = SCRATCH_FIRST + SCRATCH_CHUNK;
+    assert_eq!(one_growth_with_middle, 5 * (1 << 18));
+    assert_eq!(
+        one_growth_without_middle - one_growth_with_middle,
+        3 * (1 << 20),
+    );
+
+    let with_middle = first + middle + last;
+    // Before the intermediate tier, both 1 MiB requests shared one 4 MiB
+    // chunk. This documents the 1 MiB worst-case increase for this pattern.
+    let without_middle = SCRATCH_FIRST + SCRATCH_CHUNK;
+    assert_eq!(with_middle, 5 * (1 << 20) + (1 << 18));
+    assert_eq!(without_middle, 4 * (1 << 20) + (1 << 18));
+    assert_eq!(with_middle - without_middle, SCRATCH_MIDDLE);
+}
+
+#[inline]
+fn scratch_span<const ALIGN: u64>(used: u64, len: u64) -> std::ops::Range<u64> {
+    let start = used.next_multiple_of(ALIGN);
+    start..start + len
+}
+
+#[test]
+fn packed_words_do_not_overlap_an_aligned_cbv_or_run_past_the_chunk() {
+    let first = scratch_span::<4>(0, 4);
+    let second = scratch_span::<4>(first.end, 12);
+    let cbv = scratch_span::<256>(second.end, 256);
+    assert_eq!((first, second, cbv.clone()), (0..4, 4..16, 256..512));
+    assert_eq!(scratch_span::<4>(cbv.end, 4), 512..516);
+    assert_eq!(scratch_span::<4>(SCRATCH_FIRST - 4, 4).end, SCRATCH_FIRST);
+    assert!(scratch_span::<256>(SCRATCH_FIRST - 4, 256).end > SCRATCH_FIRST);
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires a D3D12 device and mapped scratch buffers"]
+fn table_words_pack_between_aligned_scratch_views() {
+    let list = host().expect("a D3D12 device").new_list().unwrap();
+    let (first, offset, _) = list.scratch_words(1).unwrap();
+    assert_eq!(offset, 0);
+    assert!(list.scratch_words(0).is_none());
+    assert!(list.scratch_words(usize::MAX).is_none());
+    let (second, offset, _) = list.scratch_words(3).unwrap();
+    assert_eq!(first.as_raw(), second.as_raw());
+    assert_eq!(offset, 4);
+
+    let (cbv, offset, gpu, _) = list.scratch_view(64).unwrap();
+    assert_eq!(cbv.as_raw(), first.as_raw());
+    assert_eq!((offset, gpu % 256), (256, 0));
+    // Keep the full CBV reservation. Leave one dword at the chunk's end.
+    let words = (SCRATCH_FIRST - 512 - 4) / 4;
+    assert_eq!(list.scratch_words(words as usize).unwrap().1, 512);
+    let (last, offset, _) = list.scratch_words(1).unwrap();
+    assert_eq!(last.as_raw(), first.as_raw());
+    assert_eq!(offset, SCRATCH_FIRST - 4);
+    let (next, offset, gpu, _) = list.scratch_view(1).unwrap();
+    assert_ne!(next.as_raw(), first.as_raw());
+    assert_eq!((offset, gpu % 256), (0, 0));
+}
+
 /// The most bytes of chunks kept while no list holds them.
 const SPARE_MOST: u64 = 128 << 20;
 
@@ -11065,8 +11244,9 @@ impl Host {
     /// read (and bracket if needed), so any active compute flight touching
     /// them finishes before the present copy runs. The caller keeps the
     /// list and does not reset it before the submission whose number comes
-    /// back has finished ([`FINISHED`]).
-    fn execute_own(&self, list: &HostList, textures: &[usize]) -> u64 {
+    /// back has finished ([`FINISHED`]). Also return the actual graphics
+    /// fence value. The global submission number can include compute work.
+    fn execute_own(&self, list: &HostList, textures: &[usize]) -> (u64, u64) {
         late_threads();
         self.sweep(true);
         let _active = ActiveGuard::enter(&SUBMIT_IN_PROGRESS);
@@ -11118,7 +11298,7 @@ impl Host {
         LINE_MOVED.notify_one();
         RELAY_MOVED.notify_one();
         drop(submitted);
-        number
+        (number, fence)
     }
 
     /// Runs [`sweep`] outside `self.submitted.lock()` before a submission starts:
@@ -13442,7 +13622,7 @@ impl HostList {
     /// `len` bytes of upload memory (256-byte aligned) until the list is
     /// reset: the host GPU address and the CPU pointer.
     pub(crate) fn scratch(&self, len: u64) -> Option<(u64, *mut u8)> {
-        self.scratch_at(len, false).map(|(_, gpu, data)| (gpu, data))
+        self.scratch_at::<256>(len, false).map(|(_, gpu, data)| (gpu, data))
     }
 
     /// As [`Self::scratch`], for a view of the bytes: the buffer they are
@@ -13458,15 +13638,26 @@ impl HostList {
     /// takes a count of its own (`InterfaceRef::to_owned`).
     #[allow(clippy::type_complexity)]
     pub(crate) fn scratch_view(&self, len: u64) -> Option<(windows::core::InterfaceRef<'_, ID3D12Resource>, u64, u64, *mut u8)> {
-        let (place, gpu, data) = self.scratch_at(len, true)?;
+        let (place, gpu, data) = self.scratch_at::<256>(len, true)?;
         let (buffer, offset) = place?;
         Some((buffer, offset, gpu, data))
     }
 
-    /// [`Self::scratch`]; with `place`, also the buffer, lent as
-    /// [`Self::scratch_view`] says, and the offset in it.
+    /// Descriptor list words in the chunk's raw SRV. The SRV starts at byte
+    /// zero; the shader reads a dword at the list's byte offset.
+    pub(crate) fn scratch_words(&self, words: usize) -> Option<(windows::core::InterfaceRef<'_, ID3D12Resource>, u64, *mut u32)> {
+        if words == 0 {
+            return None;
+        }
+        let (place, _, data) = self.scratch_at::<4>((words as u64).checked_mul(4)?, true)?;
+        let (buffer, offset) = place?;
+        Some((buffer, offset, data.cast()))
+    }
+
+    /// Reserves aligned bytes; with `place`, also returns the buffer lent
+    /// as [`Self::scratch_view`] says and the offset in it.
     #[allow(clippy::type_complexity)]
-    fn scratch_at(&self, len: u64, place: bool) -> Option<(Option<(windows::core::InterfaceRef<'_, ID3D12Resource>, u64)>, u64, *mut u8)> {
+    fn scratch_at<const ALIGN: u64>(&self, len: u64, place: bool) -> Option<(Option<(windows::core::InterfaceRef<'_, ID3D12Resource>, u64)>, u64, *mut u8)> {
         // SAFETY: a buffer the list holds until its reset or release, which
         // a recording call that borrows the list does not see happen
         // ([`Self::scratch_view`]).
@@ -13475,7 +13666,7 @@ impl HostList {
         };
         let host = host()?;
         let mut s = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
-        let len = len.max(1).next_multiple_of(256);
+        let len = len.max(1).checked_next_multiple_of(ALIGN)?;
         if len > SCRATCH_CHUNK {
             let (buffer, data, _) = scratch_buffer(host, len)?;
             name(&buffer, || format!("list scratch {len:#x}"));
@@ -13487,22 +13678,21 @@ impl HostList {
         }
         // The chunk in use while `len` fits in what is left of it, else the
         // next one (a list's first chunk may be a small one).
-        while s.current < s.chunks.len() && s.used + len > s.chunks[s.current].1 {
+        let mut span = scratch_span::<ALIGN>(s.used, len);
+        while s.current < s.chunks.len() && span.end > s.chunks[s.current].1 {
             (s.current, s.used) = (s.current + 1, 0);
+            span = 0..len;
         }
         if s.current == s.chunks.len() {
-            let size = if s.chunks.is_empty() && len <= SCRATCH_FIRST {
-                SCRATCH_FIRST
-            } else {
-                SCRATCH_CHUNK
-            };
+            let size = scratch_chunk_size(s.chunks.last().map(|(_, size)| *size), len);
             let chunk = take_chunk(host, size)?;
             s.chunks.push((chunk, size));
             s.used = 0;
+            span = 0..len;
         }
         let (data, gpu) = (s.chunks[s.current].0.data, s.chunks[s.current].0.gpu);
-        let at = s.used;
-        s.used += len;
+        let at = span.start;
+        s.used = span.end;
         let place = place.then(|| (lent(&s.chunks[s.current].0.buffer), at));
         Some((place, gpu + at, (data + at as usize) as *mut u8))
     }
@@ -14961,24 +15151,25 @@ const BUFFERS: u32 = 2;
 /// for a full VBlank behind DWM holding the previous front buffer.
 const FG_BUFFERS: u32 = 3;
 
-fn buffers_for(slfg_ready: bool, slfg_buffers: u32, dlssfg_asked: u32) -> u32 {
+fn buffers_for(slfg_ready: bool, slfg_buffers: u32, dlssfg_asked: u32, paced: bool) -> u32 {
     if slfg_ready {
         slfg_buffers
-    } else if dlssfg_asked > 0 {
+    } else if dlssfg_asked > 0 || paced {
         FG_BUFFERS
     } else {
         BUFFERS
     }
 }
 
-/// The swap chain's back buffers: [`BUFFERS`], [`FG_BUFFERS`] when frame
-/// generation is enabled, or more where Streamline's frame generation owns it
+/// The swap chain's back buffers: [`BUFFERS`], [`FG_BUFFERS`] with generation
+/// or the paced worker, or more where Streamline's frame generation owns it
 /// (`crate::slfg::buffers`).
 fn buffers() -> u32 {
     buffers_for(
         crate::slfg::ready(),
         if crate::slfg::ready() { crate::slfg::buffers() } else { BUFFERS },
         crate::dlssfg::asked_count(),
+        flip::requested(),
     )
 }
 
@@ -15176,6 +15367,7 @@ struct Presenter {
     /// True when `swap_chain` was created on `Host::present_queue` (not Streamline
     /// and not `queues[GRAPHICS]`).
     uses_present_queue: bool,
+    flip: Option<flip::Worker>,
     width: u32,
     height: u32,
     format: DXGI_FORMAT,
@@ -15330,9 +15522,219 @@ impl Headline {
     }
 }
 
+fn present_interval(value: Option<&str>) -> Option<std::time::Duration> {
+    let fps = value?.trim().parse::<u32>().ok()?;
+    (30..=60).contains(&fps).then(|| std::time::Duration::from_secs_f64(1.0 / f64::from(fps)))
+}
+
+fn present_delay(
+    period: std::time::Duration,
+    elapsed: std::time::Duration,
+    gameplay: bool,
+    generated: bool,
+) -> std::time::Duration {
+    if gameplay && !generated { period.saturating_sub(elapsed) } else { std::time::Duration::ZERO }
+}
+
+impl Presenter {
+    fn defer_flip(&mut self, fence: &ID3D12Fence, value: u64, read_now: bool) -> bool {
+        let Some(worker) = self.flip.as_mut() else { return false };
+        let last = self.meter.presented;
+        flip::deadline(
+            last,
+            self.meter.min_interval,
+            self.meter.gameplay,
+            read_now,
+            crate::dlssfg::asked_count() != 0 || crate::slfg::live(),
+            !crate::reflex::off(),
+        )
+        .zip(last)
+        .is_some_and(|(due, last)| worker.submit(&self.swap_chain, fence, value, due, last))
+    }
+}
+
+/// The worker waits on whichever queue actually copied the back buffer.
+/// The next access to the swap chain (including resize) first joins that flip.
+mod flip {
+    use super::*;
+    use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
+    use std::time::{Duration, Instant};
+
+    pub(super) fn requested() -> bool {
+        larp_core::switch::on("LARP_ASYNC_PRESENT")
+            && !on_wine()
+            && present_interval(std::env::var("LARP_PRESENT_FPS").ok().as_deref()).is_some()
+    }
+
+    struct Job {
+        chain: IDXGISwapChain3,
+        fence: ID3D12Fence,
+        value: u64,
+        queued: Instant,
+        due: Instant,
+        previous: Instant,
+    }
+
+    pub(super) struct Worker {
+        send: SyncSender<Job>,
+        done: Receiver<Instant>,
+        pending: bool,
+    }
+
+    pub(super) fn deadline(
+        last: Option<Instant>, period: Option<Duration>, gameplay: bool, readback: bool, generated: bool, reflex: bool,
+    ) -> Option<Instant> {
+        (gameplay && !readback && !generated && !reflex).then_some(())?;
+        last?.checked_add(period?)
+    }
+
+    // Anchor successive worker flips to the previous call's start. Do not
+    // accumulate DXGI call duration on top of the requested frame period.
+    // A readback, synchronous flip or long stall must not trigger a burst.
+    pub(super) fn adjust(due: Instant, previous: Instant, last_call: Option<(Instant, Instant)>) -> Instant {
+        match last_call {
+            Some((start, end)) if end == previous => due - (end - start).min(Duration::from_micros(1250)),
+            _ => due,
+        }
+    }
+
+    // First checkpoint past the 30 FPS budget. Match the microsecond
+    // precision of the exported intervals. The fence includes wake-up time.
+    pub(super) fn first_miss(previous: Instant, stages: [Instant; 4]) -> Option<usize> {
+        stages.into_iter().position(|t| t.saturating_duration_since(previous).as_micros() > 33_333)
+    }
+
+    impl Worker {
+        pub(super) fn new() -> Option<Self> {
+            if !requested() {
+                return None;
+            }
+            let (send, jobs) = sync_channel(1);
+            let (reply, done) = sync_channel(1);
+            if let Err(error) = std::thread::Builder::new().name("larp-flip".into()).spawn(move || run(jobs, reply)) {
+                tracing::warn!(%error, "could not start present worker");
+                return None;
+            }
+            Some(Self { send, done, pending: false })
+        }
+
+        pub(super) fn submit(
+            &mut self, chain: &IDXGISwapChain3, fence: &ID3D12Fence, value: u64, due: Instant, previous: Instant,
+        ) -> bool {
+            debug_assert!(!self.pending);
+            let job = Job { chain: chain.clone(), fence: fence.clone(), value, queued: Instant::now(), due, previous };
+            self.pending = self.send.send(job).is_ok();
+            self.pending
+        }
+
+        pub(super) fn finish(&mut self) -> Result<Option<Instant>, std::sync::mpsc::RecvError> {
+            std::mem::take(&mut self.pending).then(|| self.done.recv()).transpose()
+        }
+    }
+
+    fn run(jobs: Receiver<Job>, reply: SyncSender<Instant>) {
+        use windows::Win32::System::Threading::{
+            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+        };
+        // Keep this short wakeup from queuing behind a full set of recording
+        // workers. Only our own worker is affected, for its lifetime.
+        // SAFETY: the handle refers to the calling thread.
+        let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) };
+        // SAFETY: auto-reset event private to this worker. The queue already
+        // orders the copy before Present even if event registration fails.
+        let Ok(event) = (unsafe { CreateEventW(None, false, false, None) }) else {
+            tracing::warn!("present worker could not create a fence event");
+            return;
+        };
+        let (mut count, mut total, mut held, mut peak) = (0, Duration::ZERO, Duration::ZERO, Duration::ZERO);
+        let mut delays = [Duration::ZERO; 4];
+        let mut maxima = delays;
+        let mut misses = [0u32; 4];
+        let mut last_call = None;
+        while let Ok(mut job) = jobs.recv() {
+            job.due = adjust(job.due, job.previous, last_call);
+            // SAFETY: the job keeps the signalled fence alive until after Present.
+            let ok = unsafe {
+                job.fence.GetCompletedValue() >= job.value
+                    || (job.fence.SetEventOnCompletion(job.value, event).is_ok()
+                        && WaitForSingleObject(event, 2000) == windows::Win32::Foundation::WAIT_OBJECT_0)
+            };
+            let ready = Instant::now();
+            let wait = job.due.saturating_duration_since(ready);
+            if let Some(sleep) = wait.checked_sub(Duration::from_micros(1250)) {
+                std::thread::sleep(sleep);
+            }
+            while Instant::now() < job.due {
+                std::hint::spin_loop();
+            }
+            let start = Instant::now();
+            // SAFETY: the producer holds off all other swap chain operations
+            // until this job releases its reference and returns its timestamp.
+            let result = unsafe { job.chain.Present(0, present_flags()) };
+            let at = Instant::now();
+            last_call = Some((start, at));
+            if let Some(i) = first_miss(job.previous, [job.queued, ready, start, at]) {
+                misses[i] += 1;
+            }
+            // Split the time beyond the deadline into disjoint parts. The
+            // fence wake includes any delay dispatching the worker itself.
+            let samples = [
+                job.queued.saturating_duration_since(job.due),
+                ready.saturating_duration_since(job.due.max(job.queued)),
+                start.saturating_duration_since(job.due.max(ready)),
+                at.duration_since(start),
+            ];
+            for (i, sample) in samples.into_iter().enumerate() {
+                delays[i] += sample;
+                maxima[i] = maxima[i].max(sample);
+            }
+            presented(result);
+            crate::overlay::perf::frame();
+            let elapsed = at.duration_since(job.queued);
+            drop(job);
+            if !ok {
+                // Stop accepting jobs before acknowledging this one. Otherwise
+                // the next frame could be accepted and lost during shutdown.
+                drop(jobs);
+                let _ = reply.send(at);
+                tracing::warn!("present worker fence wait failed, returning to synchronous flips");
+                break;
+            }
+            if reply.send(at).is_err() {
+                break;
+            }
+            total += elapsed;
+            held += start.duration_since(ready);
+            peak = peak.max(elapsed);
+            count += 1;
+            if count == 150 {
+                tracing::info!(
+                    handoff_us = (total / count).as_micros() as u64,
+                    peak_us = peak.as_micros() as u64,
+                    ready_wait_us = (held / count).as_micros() as u64,
+                    late_mean_us = ?delays.map(|d| (d / count).as_micros()),
+                    late_peak_us = ?maxima.map(|d| d.as_micros()),
+                    missed_30 = ?misses,
+                    "async present over 150 frames"
+                );
+                delays.fill(Duration::ZERO);
+                maxima.fill(Duration::ZERO);
+                misses.fill(0);
+                (count, total, held, peak) = (0, Duration::ZERO, Duration::ZERO, Duration::ZERO);
+            }
+        }
+        // SAFETY: this thread owns the event and is done waiting.
+        let _ = unsafe { windows::Win32::Foundation::CloseHandle(event) };
+    }
+}
+
 /// The frame rate, shown in the window's caption every second and logged
 /// every few seconds.
 struct Meter {
+    pacing: crate::reflex::Pacing,
+    // Optional host pacing, separate from the title's simulation clock.
+    min_interval: Option<std::time::Duration>,
+    gameplay: bool,
     since: std::time::Instant,
     frames: u32,
     /// The frames presented since the last logged line: what the counters
@@ -15356,7 +15758,14 @@ struct Meter {
 impl Meter {
     fn new() -> Self {
         let now = std::time::Instant::now();
+        let min_interval = present_interval(std::env::var("LARP_PRESENT_FPS").ok().as_deref());
+        if let Some(period) = min_interval {
+            tracing::info!(?period, "gameplay present cap requested without frame generation (LARP_PRESENT_FPS)");
+        }
         Meter {
+            pacing: crate::reflex::Pacing::default(),
+            min_interval,
+            gameplay: false,
             since: now,
             frames: 0,
             line_frames: 0,
@@ -15370,6 +15779,17 @@ impl Meter {
         }
     }
 
+    /// The GPU has already received the frame. Delay only a fast flip,
+    /// never a late one, and never pay back time lost on a previous frame.
+    fn pace_present(&self) {
+        let (Some(period), Some(last)) = (self.min_interval, self.presented) else { return };
+        let generated = crate::dlssfg::asked_count() != 0 || crate::slfg::live();
+        let remaining = present_delay(period, last.elapsed(), self.gameplay, generated);
+        if !remaining.is_zero() {
+            std::thread::sleep(remaining);
+        }
+    }
+
     /// The line of the times between the title's presents since the last
     /// such line, each taken where the present call returned: how even
     /// the frames reach the screen, which the frame line's average does
@@ -15378,6 +15798,11 @@ impl Meter {
     /// one time to the next.
     fn intervals_line(&mut self) {
         let mut times = std::mem::take(&mut self.intervals);
+        // Keep the original order and precision for whole-run percentiles.
+        // Batch with the existing report so recording never does I/O per frame.
+        if !times.is_empty() && larp_core::switch::on("LARP_PRESENT_INTERVALS") {
+            tracing::info!("title present intervals (us): {times:?}");
+        }
         if times.len() >= 2 {
             let mut steps: Vec<u32> = times.windows(2).map(|w| w[0].abs_diff(w[1])).collect();
             times.sort_unstable();
@@ -15406,6 +15831,11 @@ impl Meter {
     /// Counts a presented frame.
     fn frame(&mut self, hwnd: HWND) {
         let now = std::time::Instant::now();
+        crate::overlay::perf::frame();
+        self.frame_at(hwnd, now);
+    }
+
+    fn frame_at(&mut self, hwnd: HWND, now: std::time::Instant) {
         if let Some(before) = self.presented.replace(now) {
             self.intervals.push((now - before).as_micros().min(u128::from(u32::MAX)) as u32);
         }
@@ -15416,9 +15846,8 @@ impl Meter {
         self.frames += 1;
         self.line_frames += 1;
         self.plots.frame();
-        crate::overlay::perf::frame();
         crate::cardzones::frame();
-        let elapsed = self.since.elapsed();
+        let elapsed = now.saturating_duration_since(self.since);
         if elapsed < std::time::Duration::from_secs(1) {
             return;
         }
@@ -15427,12 +15856,13 @@ impl Meter {
         let fps = frames / elapsed.as_secs_f64();
         let ms = elapsed.as_secs_f64() * 1000.0 / frames;
         let draws = (drawn - self.drawn) as f64 / frames;
-        if draws >= 500.0 {
+        self.gameplay = draws >= 500.0;
+        if self.gameplay {
             crate::pipeline::note_gameplay_frames(u64::from(self.frames));
         } else {
             crate::pipeline::note_non_gameplay_window();
         }
-        (self.since, self.frames, self.drawn) = (std::time::Instant::now(), 0, drawn);
+        (self.since, self.frames, self.drawn) = (now, 0, drawn);
         // Of a frame, ms preparing submissions and ms waiting for the GPU.
         let [cpu, gpu] = [0, 1].map(|i| {
             SUBMISSION_US[i].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames
@@ -15529,6 +15959,8 @@ impl Meter {
         #[cfg(feature = "diagnostics")]
         crate::nullviews::line(frames);
         let busy = card_clock_line(frames, ms);
+        let output = OUTPUT_SIZE.load(Ordering::Relaxed);
+        self.pacing.second([(output >> 32) as u32, output as u32], ms, draws, busy);
         self.headline.add(
             elapsed.as_secs_f64(),
             frames,
@@ -15593,6 +16025,9 @@ impl Meter {
         let planes = crate::resource::PLANES[0].swap(0, Ordering::Relaxed) as f64 / frames;
         // Copies in the card's memory (`crate::shadow::cards`).
         let card = crate::shadow::card_stats();
+        if self.logged.elapsed() >= std::time::Duration::from_secs(5) {
+            tracing::info!(copies = card[7], mib = card[8] >> 20, "buffer mirrors on GPU");
+        }
         #[cfg(feature = "diagnostics")]
         let slow = crate::watch::slow_asks();
         // Over the same frames as the counts above.
@@ -15728,6 +16163,12 @@ impl Meter {
                 tracing::info!("{line}");
             }
             crate::reflex::line();
+            // The diagnostics report already consumes these counters.
+            #[cfg(not(feature = "diagnostics"))]
+            if crate::slfg::live() && larp_core::switch::on("LARP_PRESENT_INTERVALS") {
+                crate::slfg::line(line_frames);
+            }
+            crate::list::record_priority_line();
             crate::cardzones::report();
             crate::shadow::memory_line();
             if let Some(report) = ON_EVERY_REPORT.get() {
@@ -16350,6 +16791,18 @@ impl Host {
             }
         }
         let mut presenter = self.presenter.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(p) = presenter.as_mut()
+            && let Some(worker) = &mut p.flip
+        {
+            match worker.finish() {
+                Ok(Some(at)) => p.meter.frame_at(p.hwnd, at),
+                Ok(None) => {}
+                Err(_) => {
+                    tracing::warn!("present worker stopped without acknowledging a flip");
+                    p.flip = None;
+                }
+            }
+        }
         // The window the swap chain was made for can be destroyed after it
         // (#1325: the title's first window went at frame 3 and another took
         // its place). Presents to a dead window show nothing, so the visible
@@ -16726,19 +17179,20 @@ impl Host {
                 if let Some((buffer, footprint)) = capture {
                     crate::capture::save_read_back(frame, &buffer, &footprint);
                 }
-                {
+                if !p.defer_flip(&self.present_sync_fence, v2, read_now) {
+                    p.meter.pace_present();
                     let _zone = larp_tracy::zone!("swap chain Present");
                     presented(p.swap_chain.Present(0, present_flags()));
+                    p.meter.frame(p.hwnd);
                 }
-                p.meter.frame(p.hwnd);
                 #[cfg(feature = "diagnostics")]
                 return Some(probe.is_some_and(|b| crate::capture::black(&b)));
                 #[cfg(not(feature = "diagnostics"))]
                 return Some(false);
             }
-            let flown = match slot {
+            let (flown, copy_fence) = match slot {
                 Some(i) => {
-                    let flown = if over.is_empty() {
+                    let (flown, fence) = if over.is_empty() {
                         self.execute_own(copy, &[std::ptr::from_ref(shown) as usize])
                     } else {
                         let mut textures = Vec::with_capacity(1 + over.len());
@@ -16747,11 +17201,11 @@ impl Host {
                         self.execute_own(copy, &textures)
                     };
                     p.ahead[i].1 = flown;
-                    flown
+                    (flown, fence)
                 }
                 None => {
                     self.execute(&[copy]);
-                    0
+                    (0, 0)
                 }
             };
             #[cfg(feature = "diagnostics")]
@@ -16763,7 +17217,17 @@ impl Host {
             if let Some((buffer, footprint)) = capture {
                 crate::capture::save_read_back(frame, &buffer, &footprint);
             }
+            // With the swap chain on GRAPHICS, the copy already has a signal
+            // from send_lists. No extra queue handoff or CPU wait is needed.
+            // Keep recycling the list against FINISHED, never the raw fence.
+            if flown != 0 && p.defer_flip(&self.fences[crate::queues::GRAPHICS], copy_fence, read_now) {
+                #[cfg(feature = "diagnostics")]
+                return Some(probe.is_some_and(|b| crate::capture::black(&b)));
+                #[cfg(not(feature = "diagnostics"))]
+                return Some(false);
+            }
             {
+                p.meter.pace_present();
                 let _zone = larp_tracy::zone!("swap chain Present");
                 let called = std::time::Instant::now();
                 if streamline {
@@ -16948,6 +17412,7 @@ impl Host {
             Ok(Presenter {
                 swap_chain,
                 uses_present_queue,
+                flip: flip::Worker::new(),
                 width,
                 height,
                 format,
@@ -18633,6 +19098,21 @@ mod lazy_touch_and_submit_tests {
 pub(crate) mod wait_test_support;
 
 #[cfg(test)]
+mod plane_preload_tests {
+    use super::{plane_key, PLANE_KEYS};
+
+    #[test]
+    fn every_stencil_twin_uses_its_own_preloaded_host_pipeline() {
+        assert_eq!(PLANE_KEYS, [plane_key(44, 53), plane_key(44, 39), plane_key(19, 39)]);
+        assert_eq!(plane_key(45, 53), (true, 45));
+        assert_eq!(plane_key(45, 39), (false, 45));
+        assert_eq!(plane_key(20, 39), (false, 20));
+        assert!(!PLANE_KEYS.contains(&plane_key(19, 53)));
+        assert_eq!(plane_key(55, 53), (true, 55));
+    }
+}
+
+#[cfg(test)]
 mod initialized_host_tests {
     use super::initialized;
     use std::sync::OnceLock;
@@ -18652,11 +19132,72 @@ mod present_queue_sync_tests {
 
     #[test]
     fn buffers_for_uses_triple_buffering_for_frame_generation() {
-        assert_eq!(buffers_for(false, 4, 0), BUFFERS);
-        assert_eq!(buffers_for(false, 4, 1), FG_BUFFERS);
-        assert_eq!(buffers_for(false, 4, 3), FG_BUFFERS);
-        assert_eq!(buffers_for(true, 4, 0), 4);
-        assert_eq!(buffers_for(true, 4, 1), 4);
+        assert_eq!(buffers_for(false, 4, 0, false), BUFFERS);
+        assert_eq!(buffers_for(false, 4, 0, true), 3);
+        assert_eq!(buffers_for(false, 4, 1, false), FG_BUFFERS);
+        assert_eq!(buffers_for(false, 4, 3, false), FG_BUFFERS);
+        assert_eq!(buffers_for(true, 4, 0, false), 4);
+        assert_eq!(buffers_for(true, 4, 1, false), 4);
+        assert_eq!(buffers_for(true, 4, 0, true), 4);
+    }
+
+    #[test]
+    fn async_deadline_only_credits_the_immediately_preceding_dxgi_call() {
+        use super::flip::adjust;
+        use std::time::{Duration, Instant};
+        let t = Instant::now();
+        let dt = Duration::from_millis(32);
+        let last = t + Duration::from_micros(440);
+        let due = last + dt;
+        assert_eq!(adjust(due, last, None), due);
+        assert_eq!(adjust(due, last, Some((t, last))), t + dt);
+        assert_eq!(adjust(due, last, Some((t, t))), due);
+        let late = t + Duration::from_millis(85);
+        assert_eq!(adjust(late + dt, late, Some((t, late))), late + dt - Duration::from_micros(1250));
+    }
+
+    #[test]
+    fn async_flip_requires_a_timed_gameplay_frame_without_readback_fg_or_reflex() {
+        use super::flip::deadline;
+        use std::time::{Duration, Instant};
+        let t = Instant::now();
+        let dt = Duration::from_millis(32);
+        for mask in 0..16 {
+            let due = deadline(Some(t), Some(dt), mask & 1 != 0, mask & 2 != 0, mask & 4 != 0, mask & 8 != 0);
+            assert_eq!(due, (mask == 1).then_some(t + dt));
+        }
+        assert_eq!(deadline(Some(t), None, true, false, false, false), None);
+        assert_eq!(deadline(None, Some(dt), true, false, false, false), None);
+    }
+
+    #[test]
+    fn flip_budget_counts_the_first_late_checkpoint_once() {
+        use std::time::{Duration, Instant};
+        let previous = Instant::now();
+        let before = previous + Duration::from_micros(33_333);
+        let after = before + Duration::from_micros(1);
+        let mut times = [before; 4];
+        assert_eq!(super::flip::first_miss(previous, times), None);
+        for first in (0..4).rev() {
+            times[first] = after;
+            assert_eq!(super::flip::first_miss(previous, times), Some(first));
+        }
+    }
+
+    #[test]
+    fn optional_present_cap_only_delays_early_gameplay_flips() {
+        use super::{present_delay, present_interval};
+        use std::time::Duration;
+        for v in [None, Some(""), Some("0"), Some("29"), Some("61"), Some("nan")] {
+            assert_eq!(present_interval(v), None);
+        }
+        let period = present_interval(Some(" 32 ")).unwrap();
+        let early = Duration::from_millis(30);
+        assert_eq!(present_delay(period, early, true, false), Duration::from_micros(1250));
+        assert_eq!(present_delay(period, early, true, true), Duration::ZERO);
+        assert_eq!(present_delay(period, early, false, false), Duration::ZERO);
+        assert_eq!(present_delay(period, period, true, false), Duration::ZERO);
+        assert_eq!(present_delay(period, period * 2, true, false), Duration::ZERO);
     }
 
     #[test]

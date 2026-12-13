@@ -139,10 +139,21 @@ impl Pending {
             done.notify_all();
             return;
         }
+        // Only prewarm a linked pair during the initial loading phases. Never
+        // load new shader assets on a draw, or alter a quad-mask pipeline.
+        let linked = if self.base.is_none()
+            && !PHASES_DONE.load(Ordering::Relaxed)
+            && GAMEPLAY_FRAMES.load(Ordering::Relaxed) == 0
+            && self.asked.load(Ordering::Relaxed) == u64::MAX
+        {
+            super::linked::prepare(&self.shaders)
+        } else {
+            None
+        };
         let host = || match &self.base {
-            None => HostPipeline::new(&self.shaders, self.graphics.as_deref(), false),
+            None => HostPipeline::new(&self.shaders, self.graphics.as_deref(), false, linked),
             Some(base) => {
-                let made = HostPipeline::new(&self.shaders, base.graphics.as_deref(), true);
+                let made = HostPipeline::new(&self.shaders, base.graphics.as_deref(), true, None);
                 if let Some(p) = &made {
                     tracing::debug!(shaders = ?self.shaders, pixel_stage_added = p.quad_stage, "quad mask variant: made");
                     #[cfg(feature = "diagnostics")]
@@ -171,7 +182,9 @@ impl Pending {
         // drawn whole with its base pipeline until then ([`ready`]), which
         // shows (dithered clouds flickering).
         let keep_quad = !compute && keeps_quad_variant(self.base.is_some(), DRAWN_COMMIT_LOW.load(Ordering::Relaxed));
-        let keep_resident = compute || keep_quad || keep_graphics_pipelines() || keep_drawn;
+        // The manifest maps the original creation key to a single blob. Do not
+        // skip a variant for that blob or publish it under the original key.
+        let keep_resident = linked.is_some() || compute || keep_quad || keep_graphics_pipelines() || keep_drawn;
         let warming = self.needs_blob_only(keep_resident);
         // A pipeline made only for its blob, whose blob the warm manifest
         // names and is on disk, is passed over without being described
@@ -196,7 +209,7 @@ impl Pending {
                     }
                     _ => true,
                 };
-                if made.is_some() || passed {
+                if linked.is_none() && (made.is_some() || passed) {
                     super::manifest::note(&self.key, name, super::samplers::take_run_own());
                 } else if !checked {
                     super::manifest::forget(&self.key);
@@ -207,7 +220,7 @@ impl Pending {
             || {
                 forget_described();
                 let made = host();
-                if made.is_some() {
+                if linked.is_none() && made.is_some() {
                     let name = super::blobs::take_last_name();
                     super::manifest::note(&self.key, name, super::samplers::take_run_own());
                 }
@@ -412,10 +425,8 @@ fn parse_keep_drawn_pipelines(value: Option<&str>) -> bool {
 fn keep_drawn_pipelines_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| {
-        // The same reading as the preload run's own check (`preload_asked`),
-        // so `LARP_PRELOAD=0 ` (cmd keeps the space) is a normal run here too.
-        let preload = preload_asked(std::env::var("LARP_PRELOAD").ok().as_deref());
-        !preload && parse_keep_drawn_pipelines(std::env::var("LARP_KEEP_DRAWN_PIPELINES").ok().as_deref())
+        let mode = preload_mode(std::env::var("LARP_PRELOAD").ok().as_deref());
+        mode != Preload::Blobs && parse_keep_drawn_pipelines(std::env::var("LARP_KEEP_DRAWN_PIPELINES").ok().as_deref())
     })
 }
 
@@ -1660,6 +1671,10 @@ fn listed() {
             peak_working_mib = peak_working >> 20,
             "pipelines: those of the title's creations in earlier runs are queued"
         );
+        // The workers are already making the listed PSOs. Use this
+        // thread for the layer's own, which the title never creates.
+        crate::host::preload_depth_planes();
+        crate::overlay::preload_blend();
         LISTED_QUEUED.store(true, Ordering::Relaxed);
     });
     if let Err(e) = spawned {
@@ -1785,7 +1800,11 @@ fn progress() {
             if waiting == 0 {
                 let since = *empty_since.get_or_insert_with(Instant::now);
                 if hold && LISTED_QUEUED.load(Ordering::Relaxed) && since.elapsed() >= HOLD_EMPTY {
-                    HOLD.store(false, Ordering::Relaxed);
+                    let preload = preload_mode(std::env::var("LARP_PRELOAD").ok().as_deref());
+                    if preload == Preload::Play {
+                        crate::driver_workers::limit_after_preload();
+                        HOLD.store(false, Ordering::Relaxed);
+                    }
                     let (shader_cache_hits, shader_cache_misses) = crate::shader_cache::counts();
                     // The `_s` times are thread-seconds summed over every
                     // thread since the start, as in the "host pipelines: all
@@ -1810,7 +1829,7 @@ fn progress() {
                         "pipelines: every queued one is made, the title gets its input"
                     );
                     super::evict_cold_dxil();
-                    if preload_asked(std::env::var("LARP_PRELOAD").ok().as_deref()) {
+                    if preload != Preload::Play {
                         preload_done(made);
                     }
                 }
@@ -2662,13 +2681,22 @@ fn preload_done(made: u64) {
 
 const PRELOAD_FLUSH_S: u64 = 120;
 
-/// Whether `LARP_PRELOAD`'s value asks for a preload run, which leaves
-/// before any input: only `1` (or `on`, `true`, `yes`), case and
-/// surrounding whitespace ignored. Anything else, empty and `0 ` (cmd
-/// keeps the space in `set LARP_PRELOAD=0 && ...`) among them, is a
-/// normal run.
-fn preload_asked(value: Option<&str>) -> bool {
-    value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Preload {
+    Play,
+    Blobs,
+    // Create the same resident set as a normal start. Even with an LARP
+    // blob on disk a new executable can be cold to the graphics driver.
+    // Honour the user's retention setting and the commit headroom guard.
+    Drawn,
+}
+
+fn preload_mode(value: Option<&str>) -> Preload {
+    match value.unwrap_or_default().trim().to_ascii_lowercase().as_str() {
+        "1" | "on" | "true" | "yes" => Preload::Blobs,
+        "drawn" => Preload::Drawn,
+        _ => Preload::Play,
+    }
 }
 
 /// `LARP_PRELOAD_FLUSH_S`'s value in seconds, [`PRELOAD_FLUSH_S`] when unset or not a number.
@@ -2804,14 +2832,15 @@ mod tests {
 
     #[test]
     fn preload_runs_only_when_asked_for() {
-        assert!(!preload_asked(None));
+        assert_eq!(preload_mode(None), Preload::Play);
         // `set LARP_PRELOAD=0 && larp ...` in cmd keeps the space before `&&`.
-        for off in ["0", "0 ", " 0", "", " ", "off", "OFF", "false", "no"] {
-            assert!(!preload_asked(Some(off)), "{off:?}");
+        for off in ["0", "0 ", " 0", "", " ", "off", "OFF", "false", "no", "draw", "drawn?"] {
+            assert_eq!(preload_mode(Some(off)), Preload::Play, "{off:?}");
         }
         for on in ["1", " 1 ", "on", "True", "yes"] {
-            assert!(preload_asked(Some(on)), "{on:?}");
+            assert_eq!(preload_mode(Some(on)), Preload::Blobs, "{on:?}");
         }
+        assert_eq!(preload_mode(Some(" DraWn ")), Preload::Drawn);
     }
 
     #[test]

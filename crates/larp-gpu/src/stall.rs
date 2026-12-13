@@ -330,26 +330,36 @@ fn stacks(why: &str) {
 /// The name a thread was given (`SetThreadDescription`), if any.
 fn name_of(thread: u32) -> String {
     use windows_sys::Win32::Foundation::CloseHandle;
-    use windows_sys::Win32::System::Threading::{GetThreadDescription, OpenThread, THREAD_QUERY_LIMITED_INFORMATION};
-    // SAFETY: a handle opened and closed here; the description is the
-    // system's string, freed with `LocalFree`.
+    use windows_sys::Win32::System::Threading::{OpenThread, THREAD_QUERY_LIMITED_INFORMATION};
+    // SAFETY: query and close the same live handle.
     unsafe {
         let handle = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, 0, thread);
         if handle.is_null() {
             return String::new();
         }
-        let mut text: *mut u16 = std::ptr::null_mut();
-        let ok = GetThreadDescription(handle, &mut text) >= 0 && !text.is_null();
-        let mut name = String::new();
-        if ok {
-            let mut n = 0;
-            while *text.add(n) != 0 && n < 256 {
-                n += 1;
-            }
-            name = String::from_utf16_lossy(std::slice::from_raw_parts(text, n));
-            windows_sys::Win32::Foundation::LocalFree(text.cast());
-        }
+        let name = thread_description(handle);
         CloseHandle(handle);
+        name
+    }
+}
+
+/// # Safety
+/// `handle` must remain an open thread handle for the duration of the query.
+pub(crate) unsafe fn thread_description(handle: windows_sys::Win32::Foundation::HANDLE) -> String {
+    use windows_sys::Win32::System::Threading::GetThreadDescription;
+    // SAFETY: the description belongs to the caller on success and
+    // GetThreadDescription returns a null-terminated UTF-16 string.
+    unsafe {
+        let mut text: *mut u16 = std::ptr::null_mut();
+        if GetThreadDescription(handle, &mut text) < 0 || text.is_null() {
+            return String::new();
+        }
+        let mut n = 0;
+        while n < 256 && *text.add(n) != 0 {
+            n += 1;
+        }
+        let name = String::from_utf16_lossy(std::slice::from_raw_parts(text, n));
+        windows_sys::Win32::Foundation::LocalFree(text.cast());
         name
     }
 }

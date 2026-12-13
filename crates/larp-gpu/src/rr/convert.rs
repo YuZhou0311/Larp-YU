@@ -12,7 +12,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
 use super::{Map, Normals, Roughness, Specular};
-use crate::barriers::{Texture, record_textures, srv_to_uav_around};
+use crate::barriers::{record_textures, srv_to_uav_around};
 use crate::host::HostList;
 
 pub(super) const NOV: f32 = 0.5;
@@ -34,6 +34,7 @@ pub(super) fn reactive_enabled() -> bool {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Kinds {
     pub oct24: bool,
+    pub rough_in_normals: bool,
     pub rough_channel: u32,
     pub gloss: bool,
     pub specular: u32,
@@ -43,6 +44,7 @@ impl Kinds {
     pub(super) fn of(map: &Map) -> Kinds {
         Kinds {
             oct24: map.normals_kind == Normals::Oct24,
+            rough_in_normals: map.roughness_slot() == map.normals,
             rough_channel: if map.roughness == Roughness::Packed { 3 } else { 0 },
             gloss: matches!(map.roughness, Roughness::Gloss(_)),
             specular: match map.specular_kind {
@@ -55,8 +57,9 @@ impl Kinds {
 
     fn defines(&self) -> String {
         format!(
-            "#define OCT24 {}\n#define ROUGH_CHANNEL {}\n#define GLOSS {}\n#define SPECULAR {}\n#define UNWRITTEN {:?}\n",
+            "#define OCT24 {}\n#define ROUGH_IN_NORMALS {}\n#define ROUGH_CHANNEL {}\n#define GLOSS {}\n#define SPECULAR {}\n#define UNWRITTEN {:?}\n",
             u32::from(self.oct24),
+            u32::from(self.rough_in_normals),
             self.rough_channel,
             u32::from(self.gloss),
             self.specular,
@@ -132,20 +135,19 @@ void main(uint3 id : SV_DispatchThreadID) {
     if (id.x >= width || id.y >= height) {
         return;
     }
-    float hit_distance = 0.0;
     if ((flags & 1u) != 0u) {
-        uint2 hit_size;
-        hit_in.GetDimensions(hit_size.x, hit_size.y);
-        // The title's render targets may include bottom/right grid padding (e.g. 1920x1088 for
-        // 3840x2160 Performance while DLSS crops to 1920x1080). Map against the uncropped title
-        // render grid so full-res and half-res SpecularHitDistance stay 1:1 aligned without
-        // stretching the active area into undrawn padding lines.
-        uint2 src_size = uint2(max(title_width, width), max(title_height, height));
-        uint2 hc = ((hit_size.x == width && hit_size.y == height)
-                || (hit_size.x == src_size.x && hit_size.y == src_size.y))
-            ? id.xy
-            : min(id.xy * hit_size / src_size, hit_size - 1);
+        // The common mappings are uniform for the dispatch. Only unusual
+        // sizes need a texture query and integer division per pixel.
+        uint2 hc = id.xy;
+        [branch] if ((flags & 8u) != 0u) {
+            hc >>= 1;
+        } else if ((flags & 16u) != 0u) {
+            uint2 hit_size;
+            hit_in.GetDimensions(hit_size.x, hit_size.y);
+            hc = min(id.xy * hit_size / uint2(title_width, title_height), hit_size - 1);
+        }
         float raw_hit = hit_in[hc].x;
+        float hit_distance;
         if ((flags & 4u) != 0u) {
             float d = abs(raw_hit);
             // Title encodes sky / ray-miss reflections as +-10000.0; DLSS-RR expects HALF_MAX
@@ -156,8 +158,8 @@ void main(uint3 id : SV_DispatchThreadID) {
                 ? (raw_hit >= 9999.0 ? 65504.0 : min(raw_hit, 65504.0))
                 : 0.0;
         }
+        hit_out[id.xy] = hit_distance;
     }
-    hit_out[id.xy] = hit_distance;
     if ((flags & 2u) != 0u) {
         float3 c = color_in[id.xy].rgb;
         float3 safe = all(isfinite(c)) ? max(c, 0.0) : float3(0.0, 0.0, 0.0);
@@ -181,7 +183,11 @@ void main(uint3 id : SV_DispatchThreadID) {
 #endif
     float length_squared = dot(n, n);
     n = length_squared > 1e-12 ? n * rsqrt(length_squared) : float3(0.0, 0.0, 1.0);
+#if ROUGH_IN_NORMALS
+    float roughness = saturate(normal_texel[ROUGH_CHANNEL]);
+#else
     float roughness = saturate(rough_in[id.xy][ROUGH_CHANNEL]);
+#endif
 #if GLOSS
     roughness = 1.0 - roughness;
 #endif
@@ -265,7 +271,21 @@ pub(super) fn view_format(input: &Input<'_>) -> DXGI_FORMAT {
 
 struct Targets {
     size: [u32; 2],
-    textures: [ID3D12Resource; 5],
+    textures: Outputs,
+}
+
+pub(super) struct Outputs {
+    pub main: [ID3D12Resource; 3],
+    pub hit: Option<ID3D12Resource>,
+    pub reactive: Option<ID3D12Resource>,
+}
+
+impl Outputs {
+    // UAV slots are fixed even when one of the two optional guides is absent.
+    fn slots(&self) -> [Option<&ID3D12Resource>; 5] {
+        let [a, s, n] = &self.main;
+        [Some(a), Some(s), Some(n), self.hit.as_ref(), self.reactive.as_ref()]
+    }
 }
 
 unsafe impl Send for Targets {}
@@ -342,8 +362,8 @@ impl ViewRing {
         inputs: &[Input<'_>; 4],
         hit: Option<&ID3D12Resource>,
         color: Option<&ID3D12Resource>,
-        outputs: &[ID3D12Resource; 5],
-    ) -> D3D12_GPU_DESCRIPTOR_HANDLE {
+        outputs: &Outputs,
+    ) -> (D3D12_GPU_DESCRIPTOR_HANDLE, Option<[u32; 2]>) {
         let slot = (self.next.fetch_add(1, Ordering::Relaxed) % VIEW_RING_FRAMES) as usize;
         let base_idx = slot * VIEWS_PER_DISPATCH as usize;
         let at = |i: usize| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: self.cpu_start + (base_idx + i) * self.step };
@@ -353,20 +373,24 @@ impl ViewRing {
             Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
             Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() } },
         };
+        // SAFETY: the live Texture2D is bound at mip zero.
+        let hit_desc = hit.map(|h| unsafe { h.GetDesc() });
         // SAFETY: writes into a freshly claimed disjoint slot of the live ring heap.
         unsafe {
             for (i, input) in inputs.iter().enumerate() {
                 device.CreateShaderResourceView(input.texture, Some(&srv(view_format(input))), at(i));
             }
-            let hit_format = hit.map_or(FORMAT, |h| match h.GetDesc().Format.0 as u32 {
-                9 => DXGI_FORMAT_R16G16B16A16_FLOAT,
-                33 => DXGI_FORMAT_R16G16_FLOAT,
-                _ => h.GetDesc().Format,
+            let hit_format = hit_desc.map_or(FORMAT, |h| match h.Format {
+                DXGI_FORMAT_R16G16B16A16_TYPELESS => DXGI_FORMAT_R16G16B16A16_FLOAT,
+                DXGI_FORMAT_R16G16_TYPELESS => DXGI_FORMAT_R16G16_FLOAT,
+                format => format,
             });
             device.CreateShaderResourceView(hit, Some(&srv(hit_format)), at(4));
             let color_format = color.map_or(FORMAT, |c| c.GetDesc().Format);
             device.CreateShaderResourceView(color, Some(&srv(color_format)), at(5));
-            for (i, output) in outputs.iter().enumerate() {
+            // Always overwrite unused slots with typed null UAVs. An older
+            // dispatch may have used this slot for a different resolution.
+            for (i, output) in outputs.slots().into_iter().enumerate() {
                 let format = match i {
                     3 => HIT_FORMAT,
                     4 => REACTIVE_FORMAT,
@@ -380,7 +404,8 @@ impl ViewRing {
                 device.CreateUnorderedAccessView(output, None, Some(&desc), at(6 + i));
             }
         }
-        D3D12_GPU_DESCRIPTOR_HANDLE { ptr: self.gpu_start + (base_idx * self.step) as u64 }
+        let table = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: self.gpu_start + (base_idx * self.step) as u64 };
+        (table, hit_desc.map(|d| [d.Width as u32, d.Height]))
     }
 }
 
@@ -391,29 +416,57 @@ fn view_ring(device: &ID3D12Device) -> Result<&'static ViewRing, String> {
         .map_err(Clone::clone)
 }
 
-fn targets(device: &ID3D12Device, size: [u32; 2]) -> Result<[ID3D12Resource; 5], String> {
+fn targets(device: &ID3D12Device, size: [u32; 2], hit: bool, reactive: bool) -> windows::core::Result<Outputs> {
     let mut guard = TARGETS.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(t) = guard.as_ref() && t.size == size {
-        return Ok(t.textures.clone());
-    }
-    let made = (|| -> windows::core::Result<[ID3D12Resource; 5]> {
-        Ok([
-            create_texture(device, size, FORMAT)?,
-            create_texture(device, size, FORMAT)?,
-            create_texture(device, size, FORMAT)?,
-            create_texture(device, size, HIT_FORMAT)?,
-            create_texture(device, size, REACTIVE_FORMAT)?,
-        ])
-    })()
-    .map_err(|e| format!("failed creating {}x{} RR guide textures: {e}", size[0], size[1]))?;
-    tracing::info!(?size, reactive_mask = reactive_enabled(), "Ray Reconstruction: created 3x RGBA16F + R16F + R8_UNORM guide textures");
-    *guard = Some(Targets { size, textures: made.clone() });
-    Ok(made)
+    let cached = match guard.as_mut() {
+        Some(t) if t.size == size => &mut t.textures,
+        _ => {
+            let main = [
+                create_texture(device, size, FORMAT)?,
+                create_texture(device, size, FORMAT)?,
+                create_texture(device, size, FORMAT)?,
+            ];
+            tracing::info!(?size, hit, reactive, "Ray Reconstruction: created guide targets");
+            &mut guard.insert(Targets { size, textures: Outputs { main, hit: None, reactive: None } }).textures
+        }
+    };
+    // A missing hit input for a single frame must neither discard a cached
+    // texture nor bind its stale contents in that frame.
+    let optional = |slot: &mut Option<ID3D12Resource>, needed: bool, format| {
+        if !needed {
+            return Ok(None);
+        }
+        if slot.is_none() {
+            *slot = Some(create_texture(device, size, format)?);
+        }
+        Ok::<_, windows::core::Error>(slot.clone())
+    };
+    Ok(Outputs {
+        main: cached.main.clone(),
+        hit: optional(&mut cached.hit, hit, HIT_FORMAT)?,
+        reactive: optional(&mut cached.reactive, reactive, REACTIVE_FORMAT)?,
+    })
 }
 
-fn constants(render: [u32; 2], title_render: [u32; 2], view: Option<super::View>, hit: bool, hit_signed: bool, reactive: bool) -> [u32; 18] {
+fn constants(
+    render: [u32; 2],
+    title_render: [u32; 2],
+    view: Option<super::View>,
+    hit: Option<[u32; 2]>,
+    hit_signed: bool,
+    reactive: bool,
+) -> [u32; 18] {
     let camera = view.filter(|v| v.scale[0] > 0.0 && v.scale[1] > 0.0);
-    let flags = u32::from(hit) | (u32::from(reactive) << 1) | (u32::from(hit_signed) << 2);
+    let src = [title_render[0].max(render[0]), title_render[1].max(render[1])];
+    // Map against the padded source, never the cropped viewport. For an
+    // exact half grid, floor(id * hit / src) == id >> 1 on both axes.
+    let mapping = match hit {
+        None => 0,
+        Some(size) if size == render || size == src => 1,
+        Some(size) if size.map(|n| n.saturating_mul(2)) == src => 1 | 8,
+        Some(_) => 1 | 16,
+    };
+    let flags = mapping | (u32::from(reactive) << 1) | (u32::from(hit_signed) << 2);
     let mut words = [
         render[0],
         render[1],
@@ -431,8 +484,8 @@ fn constants(render: [u32; 2], title_render: [u32; 2], view: Option<super::View>
         0,
         0,
         flags,
-        title_render[0].max(render[0]),
-        title_render[1].max(render[1]),
+        src[0],
+        src[1],
     ];
     if let Some(v) = camera {
         for (row, axis) in v.view_to_world.iter().take(3).enumerate() {
@@ -441,13 +494,6 @@ fn constants(render: [u32; 2], title_render: [u32; 2], view: Option<super::View>
         (words[7], words[11]) = (v.scale[0].to_bits(), v.scale[1].to_bits());
     }
     words
-}
-
-fn barriers_for(outputs: &[ID3D12Resource; 5]) -> ([Texture; 5], [Texture; 5]) {
-    let pairs: [[Texture; 2]; 5] = std::array::from_fn(|i| srv_to_uav_around(&outputs[i]));
-    let to_uav = std::array::from_fn(|i| pairs[i][0]);
-    let to_srv = std::array::from_fn(|i| pairs[i][1]);
-    (to_uav, to_srv)
 }
 
 pub(super) fn record(
@@ -460,21 +506,26 @@ pub(super) fn record(
     hit_signed: bool,
     color: Option<&ID3D12Resource>,
     view: Option<super::View>,
-) -> Result<[ID3D12Resource; 5], String> {
+) -> Result<Outputs, String> {
     let Some(host) = crate::host::host() else {
         return Err("host device unavailable".to_owned());
     };
     let made = made(&host.device, kinds)?;
-    let outputs = targets(&host.device, render)?;
+    let outputs = targets(&host.device, render, hit.is_some(), color.is_some())
+        .map_err(|e| format!("failed creating {}x{} RR guide textures: {e}", render[0], render[1]))?;
     let ring = view_ring(&host.device)?;
-    let gpu_table = ring.write(&host.device, inputs, hit, color, &outputs);
-    let words = constants(render, title_render, view, hit.is_some(), hit_signed, color.is_some());
-    for tex in &outputs {
+    let (gpu_table, hit_size) = ring.write(&host.device, inputs, hit, color, &outputs);
+    let words = constants(render, title_render, view, hit_size, hit_signed, color.is_some());
+    let [first, back] = srv_to_uav_around(&outputs.main[0]);
+    let (mut to_uav, mut to_srv) = ([first; 5], [back; 5]);
+    let mut count = 0;
+    for tex in outputs.slots().into_iter().flatten() {
         list.keep(tex);
+        [to_uav[count], to_srv[count]] = srv_to_uav_around(tex);
+        count += 1;
     }
 
-    let (to_uav, to_srv) = barriers_for(&outputs);
-    record_textures(&list.list, &to_uav);
+    record_textures(&list.list, &to_uav[..count]);
     // SAFETY: open command list, persistent shader-visible ring heap & compiled root signature/PSO.
     unsafe {
         list.list.SetDescriptorHeaps(&[Some(ring.heap.clone())]);
@@ -484,7 +535,7 @@ pub(super) fn record(
         list.list.SetComputeRootDescriptorTable(1, gpu_table);
         list.list.Dispatch(render[0].div_ceil(GROUP), render[1].div_ceil(GROUP), 1);
     }
-    record_textures(&list.list, &to_srv);
+    record_textures(&list.list, &to_srv[..count]);
     Ok(outputs)
 }
 
@@ -499,6 +550,37 @@ mod tests {
         let code = crate::host::compile(&source, windows::core::s!("main"), windows::core::s!("cs_5_1"))
             .expect("RR convert HLSL must compile under FXC cs_5_1");
         assert!(!code.is_empty());
+    }
+
+    #[test]
+    fn roughness_reuses_normal_texel_only_for_the_same_slot() {
+        let map = Map::parse(super::super::BUILT_IN).unwrap();
+        let kinds = Kinds::of(&map);
+        assert!(kinds.rough_in_normals && kinds.gloss && kinds.rough_channel == 0);
+        let mut separate = map;
+        separate.roughness = Roughness::Gloss(3);
+        let kinds = Kinds::of(&separate);
+        assert!(!kinds.rough_in_normals);
+        let source = format!("{}{SOURCE}", kinds.defines());
+        crate::host::compile(&source, windows::core::s!("main"), windows::core::s!("cs_5_1")).unwrap();
+    }
+
+    #[test]
+    fn only_exact_half_grids_use_a_shift_and_mask_flags_are_independent() {
+        for (hit, expected) in [
+            (None, 0),
+            (Some([1920, 1080]), 1),
+            (Some([1920, 1088]), 1),
+            (Some([960, 544]), 9),
+            (Some([960, 540]), 17),
+            (Some([959, 544]), 17),
+            (Some([1, 1]), 17),
+        ] {
+            for reactive in [false, true] {
+                let words = constants([1920, 1080], [1920, 1088], None, hit, false, reactive);
+                assert_eq!(words[15], expected | (u32::from(reactive) << 1));
+            }
+        }
     }
 
     #[test]
@@ -543,7 +625,7 @@ mod tests {
         assert_eq!(hit_coord([855, 959], [1712, 960], [1712, 960], [1712, 960]), [855, 959]);
         assert_eq!(hit_coord([855, 959], [1712, 960], [1712, 960], [856, 480]), [427, 479]);
         // Constants pack the uncropped title render size in words 16..18.
-        let words = constants([1920, 1080], [1920, 1088], None, true, true, false);
+        let words = constants([1920, 1080], [1920, 1088], None, Some([1920, 1088]), true, false);
         assert_eq!((words[0], words[1], words[16], words[17]), (1920, 1080, 1920, 1088));
         // Ray-miss sentinel maps to FP16 max (65504.0), and sky/unwritten pixels get roughness 1.0.
         assert!(SOURCE.contains("d >= 9999.0 ? 65504.0"));

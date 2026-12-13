@@ -484,6 +484,8 @@ fn write(store: &Store, mut files: Files) {
 /// A file the title opened, as the store tells it apart: its path as the
 /// title gave it (lower case), its size and its modification time.
 pub(crate) struct FileId {
+    // In-memory identity only. Never part of the on-disk BCPack key.
+    pub(super) opened: u64,
     path: Box<str>,
     path_hash: u64,
     size: u64,
@@ -495,6 +497,7 @@ impl FileId {
         let meta = file.metadata().ok()?;
         let path: Box<str> = path.to_lowercase().into();
         Some(FileId {
+            opened: super::inflated::next_open(),
             path_hash: fnv(path.as_bytes()),
             path,
             size: meta.file_size(),
@@ -861,6 +864,7 @@ mod tests {
     fn fake_file(path: &str) -> FileId {
         let lower: Box<str> = path.to_lowercase().into();
         FileId {
+            opened: super::super::inflated::next_open(),
             path_hash: fnv(lower.as_bytes()),
             path: lower,
             size: 123_456,

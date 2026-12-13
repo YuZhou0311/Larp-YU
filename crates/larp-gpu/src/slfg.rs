@@ -1243,6 +1243,18 @@ pub(crate) fn line(frames: f64) {
     if presents == 0 {
         return;
     }
+    if larp_core::switch::on("LARP_PRESENT_INTERVALS") {
+        tracing::info!(
+            presents,
+            shown = SHOWN.swap(0, Relaxed),
+            tagged = TAGGED.swap(0, Relaxed),
+            hudless = HUDLESS_TAGGED.swap(0, Relaxed),
+            missing = UNTAGGED.swap(0, Relaxed),
+            status = FG_STATUS.load(Relaxed),
+            "Streamline: reported presentation counts"
+        );
+        return;
+    }
     tracing::debug!(
         "  Streamline frame generation ({}): {presents} presents ({:.2} per title frame), {} tagged ({} hudless), {} without inputs, {} frames shown, status {:#x}",
         if crate::xefg::cuda::active() { "xess-cuda" } else { "DLSS-G" },

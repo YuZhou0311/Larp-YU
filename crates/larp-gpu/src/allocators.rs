@@ -36,6 +36,8 @@ const KINDS: [D3D12_COMMAND_LIST_TYPE; 2] = [D3D12_COMMAND_LIST_TYPE_DIRECT, D3D
 struct Pooled {
     allocator: ID3D12CommandAllocator,
     kind: usize,
+    // A hint only. Reset can run on a completely different thread.
+    recorder: AtomicU64,
     last_used_ms: AtomicU64,
     state: Mutex<State>,
 }
@@ -108,6 +110,24 @@ const IDLE_MAX_MS: u64 = 30_000;
 
 /// Allocators reset, with no list recorded from them, by kind.
 static FREE: Mutex<[Vec<Arc<Pooled>>; 2]> = Mutex::new([Vec::new(), Vec::new()]);
+
+thread_local! {
+    static RECORDER: u64 = {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        NEXT.fetch_add(1, Relaxed)
+    };
+}
+
+// Keep each recorder's working set hot without creating unbounded private
+// pools. On a miss, reuse the coldest entry. Preserve the order used by
+// trim_kind, including when taking an entry from the middle of the pool.
+fn take_reset<T>(pool: &mut Vec<T>, same_recorder: impl Fn(&T) -> bool) -> Option<T> {
+    if pool.is_empty() {
+        return None;
+    }
+    let i = pool.iter().rposition(same_recorder).unwrap_or(0);
+    Some(pool.remove(i))
+}
 
 /// Resets an allocator no lease and no thread holds and keeps it for reuse.
 /// (Nothing else can reach it: no thread takes it, no list is on it.)
@@ -270,9 +290,20 @@ mod tests {
         Arc::new(Pooled {
             allocator,
             kind,
+            recorder: AtomicU64::new(0),
             last_used_ms: AtomicU64::new(0),
             state: Mutex::default(),
         })
+    }
+
+    #[test]
+    fn reset_reuse_prefers_the_last_recorder_then_oldest_without_reordering() {
+        let mut pool = vec![(4, 1), (5, 2), (4, 3), (6, 4)];
+        assert_eq!(super::take_reset(&mut pool, |p| p.0 == 4), Some((4, 3)));
+        assert_eq!(super::take_reset(&mut pool, |p| p.0 == 7), Some((4, 1)));
+        assert_eq!(pool, [(5, 2), (6, 4)]);
+        pool.clear();
+        assert_eq!(super::take_reset(&mut pool, |_| true), None);
     }
 
     #[test]
@@ -423,7 +454,10 @@ fn claim(pooled: &Pooled, frame: u64) -> bool {
 /// A reset allocator of `kind`, kept or made, taken by a thread (`taken`)
 /// or by one list alone.
 fn take(kind: usize, taken: bool) -> windows::core::Result<Arc<Pooled>> {
-    let kept = FREE.lock().unwrap_or_else(|e| e.into_inner())[kind].pop();
+    let recorder = RECORDER.try_with(|id| *id).unwrap_or(0);
+    let kept = take_reset(&mut FREE.lock().unwrap_or_else(|e| e.into_inner())[kind], |p| {
+        p.recorder.load(Relaxed) == recorder
+    });
     let pooled = match kept {
         Some(p) => p,
         None => {
@@ -437,11 +471,13 @@ fn take(kind: usize, taken: bool) -> windows::core::Result<Arc<Pooled>> {
             Arc::new(Pooled {
                 allocator,
                 kind,
+                recorder: AtomicU64::new(recorder),
                 last_used_ms: AtomicU64::new(crate::host::now_ms()),
                 state: Mutex::default(),
             })
         }
     };
+    pooled.recorder.store(recorder, Relaxed);
     lock(&pooled).taken = taken;
     Ok(pooled)
 }

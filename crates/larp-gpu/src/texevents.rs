@@ -633,16 +633,12 @@ impl Hosted {
     pub(crate) fn texture(&self, by: Maker) -> Option<&ID3D12Resource> {
         get_or_init_serialized(&self.made, &self.make_lock, || {
                 let _zone = larp_tracy::zone!("texture events: a host texture for the placement");
-                let host = crate::host::host()?;
-                let Some(texture) = crate::resource::placed_host_texture(&self.title) else {
+                let Some((texture, bytes)) = crate::resource::placed_host_texture(&self.title) else {
                     NOT_MADE.fetch_add(1, Relaxed);
                     return None;
                 };
-                // SAFETY: plain queries on a live resource and device.
-                let (made, bytes) = unsafe {
-                    let made = texture.GetDesc();
-                    (made, host.device.GetResourceAllocationInfo(0, &[made]).SizeInBytes)
-                };
+                // SAFETY: a plain query on the live resource.
+                let made = unsafe { texture.GetDesc() };
                 // What the footprints go by ([`footprints`]).
                 let d = &self.desc;
                 let unlike = (made.Dimension, made.Width, made.Height, made.DepthOrArraySize, made.MipLevels)
@@ -682,13 +678,9 @@ impl Hosted {
         let mut installed_bytes = 0u64;
         let installed = try_init_non_caching(&self.made, &self.make_lock, || {
             let _zone = larp_tracy::zone!("texture events: eager host texture pre-create");
-            let host = crate::host::host()?;
-            let texture = crate::resource::placed_host_texture(&self.title)?;
-            // SAFETY: plain queries on a live resource and device.
-            let (made, bytes) = unsafe {
-                let made = texture.GetDesc();
-                (made, host.device.GetResourceAllocationInfo(0, &[made]).SizeInBytes)
-            };
+            let (texture, bytes) = crate::resource::placed_host_texture(&self.title)?;
+            // SAFETY: a plain query on the live resource.
+            let made = unsafe { texture.GetDesc() };
             let d = &self.desc;
             let unlike = (made.Dimension, made.Width, made.Height, made.DepthOrArraySize, made.MipLevels)
                 != (d.Dimension, d.Width, d.Height, d.DepthOrArraySize, d.MipLevels)

@@ -183,7 +183,9 @@ fn parallel_jobs() -> usize {
 }
 
 fn replacements() {
-    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
+    // Cargo may reuse the build-script executable after moving a checkout.
+    // Resolve this invocation's workspace, not the path baked into that binary.
+    let repo = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap()).join("..").join("..");
     let shaders = repo.join("shaders");
     let sources = shaders.join("replace");
     let out = repo.join("target").join("shader-replace");

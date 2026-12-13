@@ -1,7 +1,9 @@
-//! Reflex (NVIDIA's low latency mode): the driver holds the title's update
+//! Reflex (NVIDIA's low latency mode): the driver can hold the title's update
 //! thread at the start of a game tick until the card can take the frame that
 //! tick makes, so the frame's input is read as late as it can be and no
-//! frame waits in the queue behind another.
+//! frame waits in the queue behind another. Under sustained GPU load,
+//! [`Pacing`] can skip this wait at 4K with Boost and no frame generation
+//! on native Windows. This trades some input latency for throughput.
 //!
 //! The driver needs two things from an application: a call in which it may
 //! sleep, just before a frame's simulation reads its input, and markers that
@@ -174,6 +176,10 @@ fn wanted_now() -> u8 {
     if wanted == Mode::Off as u8 && crate::slfg::live() && crate::dlssfg::asked_count() != 0 { Mode::On as u8 } else { wanted }
 }
 
+pub(crate) fn off() -> bool {
+    wanted_now() == Mode::Off as u8 && !ACTIVE.load(Relaxed)
+}
+
 fn api() -> Option<&'static Api> {
     let wanted = wanted_now();
     if GIVEN.load(Relaxed) != wanted {
@@ -226,7 +232,8 @@ fn give(wanted: u8) {
             } else if on {
                 tracing::info!(
                     boost,
-                    "Reflex: low latency mode on; the update thread sleeps before each game tick for as long as the driver says"
+                    sleep = ?sleep_policy(),
+                    "Reflex: low latency mode on"
                 );
                 true
             } else {
@@ -364,22 +371,83 @@ fn parse_sleep_enabled(value: Option<&str>) -> bool {
     !value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
 }
 
-/// Whether [`tick_begin`] invokes the driver's pre-tick sleep (`LARP_REFLEX_SLEEP`,
-/// default `1`). Setting `LARP_REFLEX_SLEEP=0` keeps Reflex initialized and all
-/// Streamline PCL frame markers active (required by DLSS Frame Generation) while
-/// allowing one queued frame ahead so copy-queue work can overlap with graphics
-/// work instead of waiting behind the pre-tick sleep.
-fn sleep_enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = parse_sleep_enabled(std::env::var("LARP_REFLEX_SLEEP").ok().as_deref());
-        if !on {
-            tracing::info!(
-                "Reflex: pre-tick CPU sleep disabled (LARP_REFLEX_SLEEP=0); Streamline Reflex & PCL markers remain active for frame generation"
-            );
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SleepPolicy {
+    Always,
+    Never,
+    Auto,
+}
+
+fn policy(value: Option<&str>) -> SleepPolicy {
+    match value {
+        None => SleepPolicy::Auto,
+        Some(v) if v.trim().eq_ignore_ascii_case("auto") => SleepPolicy::Auto,
+        _ if !parse_sleep_enabled(value) => SleepPolicy::Never,
+        _ => SleepPolicy::Always,
+    }
+}
+
+fn sleep_policy() -> SleepPolicy {
+    static POLICY: OnceLock<SleepPolicy> = OnceLock::new();
+    *POLICY.get_or_init(|| policy(std::env::var("LARP_REFLEX_SLEEP").ok().as_deref()))
+}
+
+// The present thread is the sole writer. Only the tick thread reads
+// OVERLAP, and it still emits every Reflex marker. Letting the CPU queue
+// work sooner can cost input latency, so restore sleep outside slow gameplay.
+static OVERLAP: AtomicBool = AtomicBool::new(false);
+
+#[derive(Default)]
+pub(crate) struct Pacing {
+    slow: u8,
+}
+
+impl Drop for Pacing {
+    fn drop(&mut self) {
+        OVERLAP.store(false, Relaxed);
+    }
+}
+
+impl Pacing {
+    fn sample(&mut self, eligible: bool, ms: f64, draws: f64, busy: Option<f64>) -> bool {
+        // Require two consecutive over-budget seconds. Leave some hysteresis
+        // on recovery so a small improvement doesn't flip policy each second.
+        self.slow = if !eligible || draws < 500.0 || !matches!(busy, Some(p) if p >= 80.0) || ms < 25.0 {
+            0
+        } else if ms > 1000.0 / 35.0 {
+            (self.slow + 1).min(2)
+        } else if self.slow == 2 {
+            2
+        } else {
+            0
+        };
+        self.slow == 2
+    }
+
+    pub(crate) fn second(&mut self, output: [u32; 2], ms: f64, draws: f64, busy: Option<f64>) {
+        let eligible = sleep_policy() == SleepPolicy::Auto
+            && output == [3840, 2160]
+            && ACTIVE.load(Relaxed)
+            && GIVEN.load(Relaxed) == Mode::Boost as u8
+            && matches!(API.get(), Some(Ok(api)) if !api.streamline)
+            && crate::dlssfg::asked_count() == 0
+            && !crate::host::on_wine();
+        let overlap = self.sample(eligible, ms, draws, busy);
+        if OVERLAP.swap(overlap, Relaxed) != overlap {
+            tracing::info!(overlap, ms, ?busy, "Reflex: adaptive CPU overlap (LARP_REFLEX_SLEEP=1 keeps driver sleep)");
         }
-        on
-    })
+    }
+}
+
+fn sleep_enabled(api: &Api) -> bool {
+    match sleep_policy() {
+        SleepPolicy::Always => true,
+        SleepPolicy::Never => false,
+        SleepPolicy::Auto => {
+            !OVERLAP.load(Relaxed) || api.streamline || GIVEN.load(Relaxed) != Mode::Boost as u8
+                || crate::dlssfg::asked_count() != 0
+        }
+    }
 }
 
 /// The title's update thread is about to run a game tick: the driver's
@@ -387,7 +455,7 @@ fn sleep_enabled() -> bool {
 pub fn tick_begin() {
     let Some(api) = api() else { return };
     let frame = number();
-    if sleep_enabled() {
+    if sleep_enabled(api) {
         let _zone = larp_tracy::zone!("Reflex: the driver's sleep before the game tick");
         let before = Instant::now();
         let refused = if api.streamline {
@@ -566,7 +634,32 @@ pub(crate) mod testing {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_sleep_enabled;
+    use super::{Pacing, SleepPolicy, parse_sleep_enabled, policy};
+
+    #[test]
+    fn adaptive_sleep_honors_overrides_and_requires_sustained_load() {
+        assert_eq!(policy(None), SleepPolicy::Auto);
+        assert_eq!(policy(Some(" AuTo ")), SleepPolicy::Auto);
+        assert_eq!(policy(Some("1")), SleepPolicy::Always);
+        assert_eq!(policy(Some("off")), SleepPolicy::Never);
+        assert_eq!(policy(Some("unknown")), SleepPolicy::Always);
+        let mut p = Pacing::default();
+        let slow = |p: &mut Pacing| p.sample(true, 36.0, 7000.0, Some(94.0));
+        assert!(!slow(&mut p));
+        assert!(!p.sample(true, 28.0, 7000.0, Some(94.0)));
+        for reset in [
+            (false, 36.0, 7000.0, Some(94.0)),
+            (true, 36.0, 10.0, Some(94.0)),
+            (true, 36.0, 7000.0, None),
+            (true, 36.0, 7000.0, Some(25.0)),
+            (true, 22.0, 7000.0, Some(94.0)),
+        ] {
+            assert!(!slow(&mut p));
+            assert!(slow(&mut p));
+            assert!(p.sample(true, 27.0, 7000.0, Some(99.0)));
+            assert!(!p.sample(reset.0, reset.1, reset.2, reset.3));
+        }
+    }
 
     #[test]
     fn reflex_sleep_defaults_on_and_honors_disable_values() {

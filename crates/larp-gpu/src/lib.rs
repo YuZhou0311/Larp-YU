@@ -133,6 +133,7 @@ mod texture;
 mod titleviews;
 mod vrs;
 pub mod planes;
+mod driver_workers;
 mod stall;
 pub mod streamed;
 pub mod tablefill;

@@ -2085,14 +2085,15 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         let mut rr_converted = false;
         let mut evaluated_rr = false;
         let mut used_reset = reset;
-        if let Some(guides) = crate::rr::gather(list, render, title_render, ctx.flags, color_res.as_ref()) {
+        // OM records title resource identities. The translated host depth pointer is a different object.
+        if let Some(guides) = crate::rr::gather(list, render, title_render, named[1] as usize, ctx.flags, color_res.as_ref()) {
             rr_converted = guides.converted;
             let (rr_feature, made_rr) = ensure_rr_feature(ngx, ctx, raw, render, wanted_render, upscale, auto_exposure, guides.packed);
             if let Some(rr_feature) = rr_feature {
                 crate::cardzones::own(list, CARD_UPSCALING);
                 let map = Map { params: rr_feature.params as *mut Params, layout: ngx.layout };
                 let rr_reset = reset || crate::rr::switching(true);
-                let wtv = crate::rr::view().map(|v| v.world_to_view);
+                let wtv = guides.view.map(|v| v.world_to_view);
                 let vtc = view_to_clip(planes, fov, render[0] as f32 / render[1].max(1) as f32, depth_inverted);
                 let (result, rr_reset) = {
                     let _held = lock();
