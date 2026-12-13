@@ -334,6 +334,7 @@ pub(crate) fn end_title(why: &'static str, then: Box<dyn FnOnce() + Send>) {
     let then = std::sync::Arc::new(Mutex::new(Some(then)));
     let finish = move |how: &str| {
         let mut then = then.lock().unwrap_or_else(|e| e.into_inner());
+        larp_core::logging::drain_frame_reports();
         tracing::info!("title: ending ({how})");
         if let Some(then) = then.take() {
             then();

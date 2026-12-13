@@ -45,6 +45,9 @@ use tracing_subscriber::filter::LevelFilter;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 
+mod reports;
+pub use reports::drain as drain_frame_reports;
+
 /// The most verbose level this build can log.
 const CAP: LevelFilter = if cfg!(feature = "diagnostics") {
     LevelFilter::TRACE
@@ -72,7 +75,7 @@ pub fn init() {
         .with(
             tracing_subscriber::fmt::layer()
                 .with_target(true)
-                .with_writer(std::io::stderr),
+                .with_writer(reports::Reports::new()),
         )
         .try_init();
 }
