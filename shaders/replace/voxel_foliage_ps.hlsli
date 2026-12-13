@@ -27,6 +27,14 @@
 
 #include "view_heap_layout.hlsli"
 
+// A/B only. Keep the early load by default so mixed neighborhoods can hide its latency.
+#ifndef LARP_FOLIAGE_DEFER_AO_GAMMA
+#define LARP_FOLIAGE_DEFER_AO_GAMMA 0
+#endif
+#ifndef LARP_FOLIAGE_PACK_ROWS
+#define LARP_FOLIAGE_PACK_ROWS 0
+#endif
+
 cbuffer UserData : register(b0, space0)
 {
     uint4 ud[4]; // ud[2].x=tableA(dw8), ud[2].y=tableB(dw9), ud[2].z=tableC(dw10), ud[3].z=texIdxOff(dw14)
@@ -387,7 +395,9 @@ PSOutput main(PSInput input)
                 // 3x3x3 Voxel Bitfield Filter: executes when inside/on matched volume (hit_sdf <= 0).
                 if (found && hit_sdf <= 0.0f)
                 {
+#if !LARP_FOLIAGE_DEFER_AO_GAMMA
                     float gamma = asfloat(raw_load1(b_a120, v_a120.shift, 12u));
+#endif
                     int3  cpos  = int3(floor(hit_gpos));
                     uint  dimX  = hit_dims.x;
                     uint  dimY  = hit_dims.y;
@@ -395,6 +405,10 @@ PSOutput main(PSInput input)
 
                     // Phase 1: Cache all 27 occupancy bits into scalar `occ_mask` (bit = ix*9 + iy*3 + iz).
                     uint occ_mask = 0u;
+#if LARP_FOLIAGE_PACK_ROWS
+                    uint valid_x = (cpos.x > 0 ? 1u : 0u) | 2u |
+                                   ((uint)(cpos.x + 1) < dimX ? 4u : 0u);
+#endif
                     [loop]
                     for (uint iz = 0u; iz < 3u; ++iz)
                     {
@@ -420,6 +434,22 @@ PSOutput main(PSInput input)
                                 uint word_off = ((bit_c >> 3u) & 0x1ffffffcu) + hit_bit_base;
                                 uint word_c   = raw_load1(b_aac0, v_aac0.shift, word_off);
 
+#if LARP_FOLIAGE_PACK_ROWS
+                                // Gather dx=-1,0,+1. Never read another word beyond the row.
+                                uint row = lane_bit == 0u ? word_c << 1u : word_c >> ((lane_bit - 1u) & 31u);
+                                if (lane_bit == 0u && cpos.x > 0)
+                                {
+                                    uint off = (((bit_c - 1u) >> 3u) & 0x1ffffffcu) + hit_bit_base;
+                                    row |= raw_load1(b_aac0, v_aac0.shift, off) >> 31u;
+                                }
+                                if (lane_bit == 31u && (uint)(cpos.x + 1) < dimX)
+                                {
+                                    uint off = (((bit_c + 1u) >> 3u) & 0x1ffffffcu) + hit_bit_base;
+                                    row |= (raw_load1(b_aac0, v_aac0.shift, off) & 1u) << 2u;
+                                }
+                                // Three disjoint byte copies, selecting bits 0, 9 and 18.
+                                occ_mask |= (((row & valid_x) * 0x10101u) & 0x40201u) << yz_bit;
+#else
                                 // ix = 1 (dx = 0)
                                 occ_mask |= ((word_c >> lane_bit) & 1u) << (9u + yz_bit);
 
@@ -456,6 +486,7 @@ PSOutput main(PSInput input)
                                     }
                                     occ_mask |= b_next << (18u + yz_bit);
                                 }
+#endif
                             }
                             else if (cpos.x == (int)dimX && dimX > 0u)
                             {
@@ -486,6 +517,10 @@ PSOutput main(PSInput input)
                     }
                     else
                     {
+#if LARP_FOLIAGE_DEFER_AO_GAMMA
+                        // Empty and full masks never use gamma. Only the weighted filter reads it.
+                        float gamma = asfloat(raw_load1(b_a120, v_a120.shift, 12u));
+#endif
                         float3 off = 0.5f - hit_gpos;
                         float occ = 0.0f;
                         float total_w = 0.0f;
