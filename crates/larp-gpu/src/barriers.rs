@@ -1363,12 +1363,16 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         });
         #[cfg(feature = "diagnostics")]
         stated(list, read);
-        list.stated_many(
-            read.textures
-                .iter()
-                .zip(&read.says)
-                .map(|(texture, &(at, says))| (&read.copies[at], texture.sub, texture.layout[1], says)),
-        );
+        // Global-only calls have no texture entries. Avoid both list locks
+        // without disturbing graph boundaries, twins or indirect ordering.
+        if !read.textures.is_empty() {
+            list.stated_many(
+                read.textures
+                    .iter()
+                    .zip(&read.says)
+                    .map(|(texture, &(at, says))| (&read.copies[at], texture.sub, texture.layout[1], says)),
+            );
+        }
         for (_, at, twin, sub) in read.twins.iter().filter(|t| !t.0) {
             list.twin_out(&read.copies[*at], twin, *sub);
         }

@@ -15905,7 +15905,7 @@ impl Meter {
         let mut times = std::mem::take(&mut self.intervals);
         // Keep the original order and precision for whole-run percentiles.
         // Batch with the existing report so recording never does I/O per frame.
-        if !times.is_empty() && larp_core::switch::on("LARP_PRESENT_INTERVALS") {
+        if !times.is_empty() && report_present_intervals() {
             tracing::info!("title present intervals (us): {times:?}");
         }
         if times.len() >= 2 {
@@ -16270,7 +16270,7 @@ impl Meter {
             crate::reflex::line();
             // The diagnostics report already consumes these counters.
             #[cfg(not(feature = "diagnostics"))]
-            if crate::slfg::live() && larp_core::switch::on("LARP_PRESENT_INTERVALS") {
+            if crate::slfg::live() && report_present_intervals() {
                 crate::slfg::line(line_frames);
             }
             crate::list::record_priority_line();
@@ -16330,6 +16330,13 @@ impl Meter {
                 });
         });
     }
+}
+
+// Fixed for the session, just like the other presentation options. A lookup
+// in the process environment can take a shared OS lock on the frame thread.
+fn report_present_intervals() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| larp_core::switch::on("LARP_PRESENT_INTERVALS"))
 }
 
 #[cfg(test)]
@@ -16913,7 +16920,8 @@ impl Host {
             match worker.finish() {
                 Ok(Some(at)) => {
                     timeline::push("ack", timeline::CPU, [frame, at.elapsed().as_micros() as u64, 0, 0]);
-                    p.meter.frame_at(p.hwnd, at)
+                    p.meter.frame_at(p.hwnd, at);
+                    timeline::push("metered", timeline::CPU, [frame, 0, 0, 0]);
                 }
                 Ok(None) => {}
                 Err(_) => {

@@ -287,6 +287,28 @@ static ASYNC_STATE: std::sync::Mutex<AsyncQueueState> = std::sync::Mutex::new(As
 });
 static ASYNC_WORK_READY: std::sync::Condvar = std::sync::Condvar::new();
 static ASYNC_STATE_CHANGED: std::sync::Condvar = std::sync::Condvar::new();
+static ASYNC_PRESENT_READY: std::sync::Condvar = std::sync::Condvar::new();
+
+fn queue_handoff() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_QUEUE_HANDOFF").as_deref() == Ok("1"))
+}
+
+// A single worker owns the entire detached prefix. Only storage changes hands.
+// pending_presents, pending work, fence holds and done_seq still retire per op.
+fn take_prefix<T>(
+    pending: &mut std::collections::VecDeque<T>,
+    worker: &mut std::collections::VecDeque<T>,
+    handoff: bool,
+) -> Option<T> {
+    debug_assert!(worker.is_empty());
+    if handoff && pending.len() > 1 {
+        std::mem::swap(worker, pending);
+        worker.pop_front()
+    } else {
+        pending.pop_front()
+    }
+}
 /// Count of `SubmitCut` + `Present` operations currently queued or executing on
 /// `larp-queue` so `host::retire` / `host::retire_release` never drop resources
 /// inline before an enqueued submission has incremented `STARTED`.
@@ -327,13 +349,16 @@ fn enqueue_async_op(
     tracks_work: bool,
 ) -> Option<crate::dlssfg::PaceTarget> {
     ensure_async_worker();
+    let handoff = queue_handoff();
+    let trace = crate::host::timeline::on();
     if tracks_work {
         ASYNC_PENDING_WORK.fetch_add(1, Ordering::AcqRel);
     }
     let mut st = lock(&ASYNC_STATE);
     let pace_target = if is_present {
         while st.pending_presents >= 1 {
-            st = ASYNC_STATE_CHANGED.wait(st).unwrap_or_else(|e| e.into_inner());
+            let ready = if handoff { &ASYNC_PRESENT_READY } else { &ASYNC_STATE_CHANGED };
+            st = ready.wait(st).unwrap_or_else(|e| e.into_inner());
         }
         st.pending_presents += 1;
         // Every earlier Present has finished on `larp-queue`, so `last_pace_target()`
@@ -346,9 +371,22 @@ fn enqueue_async_op(
     };
     st.next_seq += 1;
     let seq = st.next_seq;
+    let wake = !handoff || st.ops.is_empty();
+    if trace {
+        let kind = match &op {
+            QueueOp::SubmitCut { .. } => 0,
+            QueueOp::Signal { .. } => 1,
+            QueueOp::Wait { .. } => 2,
+            QueueOp::Present { .. } => 3,
+        };
+        crate::host::timeline::push("issued", crate::host::timeline::CPU,
+            [seq, kind, seq - st.done_seq, crate::frame::current()]);
+    }
     st.ops.push_back((seq, tracks_work, op));
     drop(st);
-    ASYNC_WORK_READY.notify_one();
+    if wake {
+        ASYNC_WORK_READY.notify_one();
+    }
     pace_target
 }
 
@@ -368,17 +406,23 @@ pub(crate) fn flush_async_if_external() {
 fn async_queue_worker() {
     ON_ASYNC_WORKER.set(true);
     crate::host::frame_thread();
+    let handoff = queue_handoff();
+    let mut local = std::collections::VecDeque::new();
     loop {
-        let (seq, tracks_work, op) = {
+        let (seq, tracks_work, op) = if let Some(item) = local.pop_front() {
+            item
+        } else {
             let mut st = lock(&ASYNC_STATE);
             loop {
-                if let Some(item) = st.ops.pop_front() {
+                if let Some(item) = take_prefix(&mut st.ops, &mut local, handoff) {
                     break item;
                 }
                 let _idle = crate::stall::doing(crate::stall::Doing::Idle, 0);
                 st = ASYNC_WORK_READY.wait(st).unwrap_or_else(|e| e.into_inner());
             }
         };
+        crate::host::timeline::push("picked", crate::host::timeline::CPU,
+            [seq, local.len() as u64, 0, 0]);
         let mut is_present = false;
         match op {
             QueueOp::SubmitCut { queue, head, tail, fg_inputs } => {
@@ -399,11 +443,15 @@ fn async_queue_worker() {
             ASYNC_PENDING_WORK.fetch_sub(1, Ordering::AcqRel);
         }
         let mut st = lock(&ASYNC_STATE);
+        debug_assert_eq!(st.done_seq + 1, seq);
         if is_present {
             st.pending_presents = st.pending_presents.saturating_sub(1);
         }
         st.done_seq = seq;
         drop(st);
+        if is_present && handoff {
+            ASYNC_PRESENT_READY.notify_all();
+        }
         ASYNC_STATE_CHANGED.notify_all();
     }
 }
@@ -1555,6 +1603,25 @@ static NEWER_FUNCTIONS: Table<38> = Table(queue_table(true));
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn detached_prefix_precedes_new_work_without_waiting_for_a_batch() {
+        use std::collections::VecDeque;
+        for handoff in [false, true] {
+            let mut pending = VecDeque::from([1, 2, 3]);
+            let mut local = VecDeque::new();
+            assert_eq!(take_prefix(&mut pending, &mut local, handoff), Some(1));
+            assert_eq!(local.len(), if handoff { 2 } else { 0 });
+            pending.push_back(4);
+            for n in 2..=4 {
+                let next = local.pop_front().or_else(|| take_prefix(&mut pending, &mut local, handoff));
+                assert_eq!(next, Some(n));
+            }
+            assert_eq!(take_prefix(&mut pending, &mut local, handoff), None);
+            pending.push_back(5);
+            assert_eq!(take_prefix(&mut pending, &mut local, handoff), Some(5));
+        }
+    }
 
     const SRGB: u32 = 0; // DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709
 

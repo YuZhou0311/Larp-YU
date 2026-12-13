@@ -6,6 +6,12 @@ import flow_report as flow
 
 
 class FlowTests(unittest.TestCase):
+    def test_fifo_boundary_and_order(self):
+        sample = [(1, "picked", 3, 1, 1), (10, "issued", 3, 2, 0), (15, "picked", 3, 2, 0)]
+        self.assertEqual(flow.fifo_metrics(sample)["fifo_p99_us"], 5)
+        with self.assertRaises(ValueError):
+            flow.fifo_metrics(sample + [(20, "picked", 3, 4, 0)])
+
     def test_union_clips_nested_and_separate_intervals(self):
         spans = [(1, 10), (3, 7), (12, 20), (19, 25), (25, 30)]
         self.assertEqual(flow.union_us(spans, 5, 26), 19)

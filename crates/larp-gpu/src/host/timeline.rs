@@ -81,9 +81,11 @@ fn write_stream(origin: Instant, rx: Receiver<Event>, mut file: impl Write) -> s
                 data: [a, b, c, d],
             }) => {
                 if name == "queued" {
-                    pending = Some((us, a));
-                } else if name == "flip" && pending.is_some_and(|(_, frame)| frame == a) {
-                    pending = None;
+                    pending = Some((us, a, "pending"));
+                } else if name == "flip" {
+                    // Watch the other side of present too. A blocked producer may
+                    // never enqueue another job. Record the last completed frame.
+                    pending = Some((us, a, "no_job"));
                 }
                 writeln!(
                     file,
@@ -95,12 +97,12 @@ fn write_stream(origin: Instant, rx: Receiver<Event>, mut file: impl Write) -> s
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
         }
         let now = origin.elapsed().as_micros() as u64;
-        if let Some((queued, frame)) = pending
+        if let Some((queued, frame, kind)) = pending
             && now.saturating_sub(queued) >= 100_000
         {
             writeln!(
                 file,
-                "{now},pending,{CPU},{frame},{queued},0,0,{}",
+                "{now},{kind},{CPU},{frame},{queued},0,0,{}",
                 DROPPED.load(Ordering::Relaxed)
             )?;
             pending = None;
@@ -119,8 +121,10 @@ mod tests {
 
     #[test]
     fn stalled_ack_has_an_independent_marker_and_ordered_reply_does_not() {
-        let (tx, rx) = sync_channel(4);
-        for (name, frame, us) in [("queued", 7, 199990), ("flip", 7, 199998), ("queued", 8, 1)] {
+        let (tx, rx) = sync_channel(6);
+        for (name, frame, us) in [
+            ("queued", 6, 1), ("flip", 6, 100010), ("queued", 7, 299990), ("flip", 7, 299998),
+        ] {
             tx.send(Event {
                 us,
                 name,
@@ -131,9 +135,11 @@ mod tests {
         }
         drop(tx);
         let mut out = Vec::new();
-        write_stream(Instant::now() - Duration::from_millis(200), rx, &mut out).unwrap();
+        write_stream(Instant::now() - Duration::from_millis(300), rx, &mut out).unwrap();
         let text = String::from_utf8(out).unwrap();
         assert_eq!(text.matches(",pending,").count(), 1);
-        assert!(text.contains(",pending,3,8,1,"));
+        assert!(text.contains(",pending,3,6,1,"));
+        assert_eq!(text.matches(",no_job,").count(), 1);
+        assert!(text.contains(",no_job,3,6,100010,"));
     }
 }

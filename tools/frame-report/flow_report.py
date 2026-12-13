@@ -70,6 +70,21 @@ def read_flow(path):
     return points, clocks, gpu, events
 
 
+def fifo_metrics(events):
+    """Per-operation dispatch delay only. A queued Present can legitimately be paced."""
+    issued = {a: us for us, name, _, a, *_ in events if name == "issued"}
+    seen = [(us, a, remaining) for us, name, _, a, remaining, *_ in events if name == "picked"]
+    if not issued and not seen:
+        return {}
+    if any(b != a + 1 for (_, a, _), (_, b, _) in zip(seen, seen[1:])):
+        raise ValueError("non-contiguous FIFO")
+    delays = sorted(us - issued[seq] for us, seq, _ in seen if seq in issued)
+    if not delays or delays[0] < 0:
+        raise ValueError("invalid FIFO sample")
+    return dict(fifo=len(delays), local_ops=sum(bool(left) for _, _, left in seen),
+                fifo_p99_us=delays[(99 * len(delays) - 1) // 100], fifo_max_us=delays[-1])
+
+
 def measure(folder):
     # Check the same title, settings, duration, route and suspension as stage_report.
     segments = list(stage_report.measure(folder))
@@ -95,7 +110,9 @@ def measure(folder):
         def ms(value):
             return round(value / n / 1000, 4)
 
+        fifo = fifo_metrics(sample)
         yield dict(run=folder.name, segment=tag, flips=n, slow=sum(e[4] > 50000 for e in flips),
+                   **{name: fifo.get(name) for name in ("fifo", "local_ops", "fifo_p99_us", "fifo_max_us")},
                    worst_frame=worst[3], worst_ms=worst[4] / 1000, dispatch_ms=worst[5] / 1000,
                    fence_ms=worst[6] / 1000, g_ms=ms(g) if g else None, c_ms=ms(c) if c else None,
                    overlap_ms=ms(g + c - both) if g and c else None,
