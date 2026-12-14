@@ -17,9 +17,11 @@
 
 ## 2. Environment Variables (`LARP_*`)
 
-The bundled `series-s.cmd` / `series-x.cmd` launchers clear inherited `LARP_*` variables in `Larp\bin\launch.ps1`. To override a variable through those launchers, add it **after the cleanup block** in that script. When invoking `larp.exe run` directly, shell variables are inherited.
+The bundled `series-s.cmd` / `series-x.cmd` launchers honor `LARP_SUBMIT_PRIORITY=0` before clearing inherited `LARP_*` variables in `Larp\bin\launch.ps1`. To override another variable through those launchers, add it **after the cleanup block** in that script. When invoking `larp.exe run` directly, shell variables are inherited.
 
 The [Windows launchers](../tools/standalone) share F10 settings. They enable the native render graph, asynchronous presentation with a 60 FPS base ceiling, seven subrender workers and pipeline prefetch. F10 selects a target of 30, 40 or 60 FPS. The old `frame_rate` entry in `options.ini` is ignored. Defaults in the tables describe direct invocation unless marked otherwise.
+
+Use `series-x.cmd -NativeCompute` to keep the title's five recording workers and enable the optional COMPUTE queue. More than five workers disable the title's asynchronous compute work. Direct launches need both `LARP_SUBRENDER_WORKERS=5` and `LARP_NATIVE_COMPUTE=1` for this configuration. See the [architecture measurements](4k-architecture.zh-CN.md).
 
 ### 4K rendering experiments
 

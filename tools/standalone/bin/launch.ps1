@@ -1,5 +1,5 @@
 # Both console modes share the same copy of the game settings, saves and cache.
-param([switch]$SeriesS, [switch]$Intro)
+param([switch]$SeriesS, [switch]$Intro, [switch]$NativeCompute)
 $ErrorActionPreference = 'Stop'
 $bin = $PSScriptRoot
 $here = Split-Path -Parent $bin
@@ -36,6 +36,7 @@ if ($budget -notmatch '^(default|[1-9][0-9]{0,6})$') { throw "Invalid stream_bud
 
 # A setting with an environment override is read-only in the menu. Keep
 # graphics and input choices in the user's files, including the RR switch.
+$originalPriority = $env:LARP_SUBMIT_PRIORITY -eq '0'
 Get-ChildItem Env:LARP_* | ForEach-Object { Remove-Item -LiteralPath "Env:$($_.Name)" }
 $env:LARP_CACHE_DIR = Join-Path $here 'cache'
 $env:LARP_DATA_DIR = Join-Path $here 'data'
@@ -70,6 +71,11 @@ $env:LARP_ASYNC_PRESENT = '1'
 $env:LARP_PRESENT_FPS = '60'
 $env:LARP_FG_PRESENT_QUEUE = '0'
 $env:LARP_SUBRENDER_WORKERS = '7'
+if ($NativeCompute) {
+    # With more than five workers the title cannot keep its async contexts.
+    $env:LARP_SUBRENDER_WORKERS = '5'
+    $env:LARP_NATIVE_COMPUTE = '1'
+}
 $env:LARP_DSTORAGE_WORKERS = '4'
 $env:LARP_DSTORAGE_REUSE_MB = '512'
 $env:LARP_LIMIT_DRIVER_WORKERS = '1'
@@ -77,7 +83,7 @@ $env:LARP_KEEP_RT_INDICES = '1'
 $env:LARP_OPT_RECORD_PRIORITY = '1'
 # Keep the FIFO consumer at the same priority as the recording workers.
 # Set LARP_SUBMIT_PRIORITY=0 before launching to retain the original priority.
-if ($null -eq $env:LARP_SUBMIT_PRIORITY) { $env:LARP_SUBMIT_PRIORITY = '1' }
+if (!$originalPriority) { $env:LARP_SUBMIT_PRIORITY = '1' }
 $env:LARP_ASYNC_FRAME_LOG = '1'
 $env:LARP_LOG = 'info'
 $env:NO_COLOR = '1'
