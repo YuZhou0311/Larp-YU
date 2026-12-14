@@ -17,6 +17,7 @@ struct Event {
 struct Trace {
     origin: Instant,
     sender: SyncSender<Event>,
+    summary: bool,
 }
 
 static TRACE: OnceLock<Option<Trace>> = OnceLock::new();
@@ -40,8 +41,18 @@ fn open() -> Option<Trace> {
         })
         .map_err(|e| tracing::warn!(%e, "frame trace unavailable"))
         .ok()?;
-    tracing::info!(?path, "frame trace enabled");
-    Some(Trace { origin, sender })
+    let summary = larp_core::switch::on("LARP_FRAME_SUMMARY");
+    tracing::info!(?path, summary, "frame trace enabled");
+    Some(Trace { origin, sender, summary })
+}
+
+/// CPU-only cut of a frame. Includes the existing presentation pipeline
+/// (inline or worker), fence observer, physical uploads and DXR build mix.
+/// Filter before clock reads and channel handoff, not on the writer.
+fn summary_event(name: &str) -> bool {
+    matches!(name, "present" | "queued" | "received" | "ready" | "dxgi" | "flip" | "ack" | "metered"
+        | "inline_begin" | "inline_end" | "present_copy" | "idle_gap" | "tile_work" | "copy_bytes"
+        | "rt_plan" | "rt_dependency" | "rt_batch")
 }
 
 #[inline]
@@ -52,6 +63,9 @@ pub(crate) fn on() -> bool {
 #[inline]
 pub(crate) fn push(name: &'static str, queue: usize, data: [u64; 4]) {
     if let Some(trace) = TRACE.get_or_init(open) {
+        if trace.summary && !summary_event(name) {
+            return;
+        }
         let us = trace.origin.elapsed().as_micros() as u64;
         if trace
             .sender
@@ -118,6 +132,16 @@ fn write_stream(origin: Instant, rx: Receiver<Event>, mut file: impl Write) -> s
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn summary_keeps_both_present_paths_without_per_list_traffic() {
+        for event in ["present", "queued", "flip", "inline_begin", "inline_end", "idle_gap", "rt_plan", "tile_work", "copy_bytes"] {
+            assert!(summary_event(event));
+        }
+        for event in ["submit", "gpu", "signal", "execute", "sent", "wait"] {
+            assert!(!summary_event(event));
+        }
+    }
 
     #[test]
     fn stalled_ack_has_an_independent_marker_and_ordered_reply_does_not() {

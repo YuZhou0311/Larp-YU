@@ -474,6 +474,20 @@ pub(crate) enum CopyClass {
 /// How many [`CopyClass`]es there are.
 const COPY_CLASSES: usize = 4;
 
+/// Physical bytes emitted after splitting or merging overlapping requests.
+/// Keep the same Heap/Object/Taken/Pieces order as the copy report.
+fn count_copy_list(local: [u64; 2 * COPY_CLASSES]) {
+    if timeline::on() {
+        timeline::push("copy_bytes", timeline::COPY, std::array::from_fn(|i| local[2 * i + 1]));
+    }
+    for (idx, val) in local.into_iter().enumerate() {
+        if val != 0 {
+            COPY_COUNTS[idx].fetch_add(val, Ordering::Relaxed);
+        }
+    }
+    COPY_COUNTS[COPY_LIST_COUNT].fetch_add(1, Ordering::Relaxed);
+}
+
 /// A copy the copy queue makes ([`Host::copy_send`]): `len` bytes from
 /// `offset` of upload buffer `from` to offset `at` of buffer `to` in the
 /// card's memory.
@@ -8909,12 +8923,7 @@ impl Host {
                     fail(format_args!("copies could not be sent on the copy queue ({e})"));
                 }
                 keep_copy(number, (lease, list));
-                for (idx, val) in local.into_iter().enumerate() {
-                    if val != 0 {
-                        COPY_COUNTS[idx].fetch_add(val, Ordering::Relaxed);
-                    }
-                }
-                COPY_COUNTS[COPY_LIST_COUNT].fetch_add(1, Ordering::Relaxed);
+                count_copy_list(local);
                 if crate::perf_flags::opt_early_copy_flush() {
                     self.signal_copy_queue_now();
                 } else {
@@ -8945,12 +8954,7 @@ impl Host {
                 fail(format_args!("copies could not be sent on the copy queue ({e})"));
             }
             keep_copy(number, (lease, list));
-            for (idx, val) in local.into_iter().enumerate() {
-                if val != 0 {
-                    COPY_COUNTS[idx].fetch_add(val, Ordering::Relaxed);
-                }
-            }
-            COPY_COUNTS[COPY_LIST_COUNT].fetch_add(1, Ordering::Relaxed);
+            count_copy_list(local);
             if !early_signal {
                 COPIES_UNSIGNALLED.store(true, Ordering::Relaxed);
             }
@@ -9504,8 +9508,13 @@ impl Host {
         let _ = unsafe { self.queues[queue].Signal(&clock.fences[queue], state.sent[queue]) };
         if state.idle[queue].take().is_some() {
             if let Some((since, worked_then)) = state.none.take() {
-                CARD_CLOCK_US[0].fetch_add(since.elapsed().as_micros() as u64, Ordering::Relaxed);
-                CARD_CLOCK_US[1].fetch_add(worked().saturating_sub(worked_then), Ordering::Relaxed);
+                let gap = since.elapsed().as_micros() as u64;
+                let active = worked().saturating_sub(worked_then);
+                CARD_CLOCK_US[0].fetch_add(gap, Ordering::Relaxed);
+                CARD_CLOCK_US[1].fetch_add(active, Ordering::Relaxed);
+                // Observer wakeup to next send. A lower bound on the time
+                // without command lists in flight, not a GPU timestamp.
+                timeline::push("idle_gap", queue, [gap, active, state.sent[queue], STARTED.load(Ordering::Relaxed)]);
             }
             clock_both(&mut state);
         }
@@ -11398,6 +11407,7 @@ impl Host {
         };
         let layers = crate::cardzones::layers_sent(1, crate::queues::GRAPHICS);
         let sent_at = crate::cardzones::sent_at();
+        timeline::push("present_copy", crate::queues::GRAPHICS, [number, fence, sent_at.submission, 0]);
         submitting(0, 0);
         working(was_working);
         {
@@ -17387,7 +17397,9 @@ impl Host {
                 if !p.defer_flip(&self.present_sync_fence, v2, read_now, frame) {
                     p.meter.pace_present();
                     let _zone = larp_tracy::zone!("swap chain Present");
+                    timeline::push("inline_begin", timeline::CPU, [frame, air, v2, 1]);
                     presented(p.swap_chain.Present(0, present_flags()));
+                    timeline::push("inline_end", timeline::CPU, [frame, air, v2, 1]);
                     p.meter.frame(p.hwnd);
                 }
                 #[cfg(feature = "diagnostics")]
@@ -17438,7 +17450,9 @@ impl Host {
                 if streamline {
                     crate::slfg::before_present(crate::reflex::presenting(), [width, height], sl_hudless);
                 }
+                timeline::push("inline_begin", timeline::CPU, [frame, air, copy_fence, 0]);
                 presented(p.swap_chain.Present(0, present_flags()));
+                timeline::push("inline_end", timeline::CPU, [frame, air, copy_fence, 0]);
                 if streamline {
                     crate::slfg::after_present();
                 }

@@ -603,6 +603,7 @@ pub(crate) fn send(host: &crate::host::Host) {
         HAS_URGENT.store(!to_map.is_empty() || !dead.is_empty(), Ordering::Release);
         NEXT_IDLE_US.store(idle_deadline(idle), Ordering::Release);
     }
+    let trace = crate::host::timeline::on().then(std::time::Instant::now);
     if !unmaps.is_empty() {
         host.tiles_send(true, |queue| update(queue, &mut unmaps));
     }
@@ -611,6 +612,12 @@ pub(crate) fn send(host: &crate::host::Host) {
     }
     if geometry {
         host.geometry_tiles_sent();
+    }
+    if let Some(start) = trace.filter(|_| !maps.is_empty() || !unmaps.is_empty()) {
+        let elapsed_us = start.elapsed().as_micros() as u64;
+        let bytes = |ops: &[Op]| ops.iter().map(|op| u64::from(op.tiles) * TILE).sum::<u64>();
+        crate::host::timeline::push("tile_work", crate::host::timeline::CPU,
+            [bytes(&maps), bytes(&unmaps), geometry as u64, elapsed_us]);
     }
     // The buffers before their pieces: no buffer left maps a piece given back.
     if !back.is_empty() || !ended.is_empty() {

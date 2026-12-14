@@ -3860,6 +3860,17 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 None => info.ResultDataMaxSizeInBytes,
             };
             scratch_at.push((scratch_pos, need, size));
+            if crate::host::timeline::on() {
+                // Actual accepted build, after all flag and placement fallbacks.
+                // Low 6 bits are DXR build flags. 6 = TLAS, 7 = rehydrate.
+                let kind = u64::from(flags) | ((job.top as u64) << 6) | ((rehydrate as u64) << 7);
+                let primitives = if job.top {
+                    u64::from(job.count)
+                } else {
+                    job.geometries.iter().map(|g| u64::from(triangles_of(g))).sum()
+                };
+                crate::host::timeline::push("rt_plan", crate::host::timeline::CPU, [kind, primitives, need, size]);
+            }
             l.keep(&resource);
             let span = job.span.as_ref().map(|s| s.0.clone());
             keep_span(l, &span);
