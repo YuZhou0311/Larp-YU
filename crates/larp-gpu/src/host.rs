@@ -3368,6 +3368,8 @@ pub(crate) struct HostList {
     /// [`HostList::skippable_after_steps`] does not skip submitting a list that
     /// carries barriers.
     has_barrier: std::sync::atomic::AtomicBool,
+    /// Includes implicit accesses through the view heap and TLAS references.
+    rays: RayRecording,
     /// True for title-owned command lists created by `crate::list`; false for
     /// internal layer lists (`present`, `rt`, `capture`, `passrec`), which
     /// record commands directly onto the host list without touching `deferred`.
@@ -5836,16 +5838,60 @@ struct TexUse {
     bracket: bool,
 }
 
+/// Host acceleration structures and their position pool are a single
+/// dependency domain. A TLAS references BLASes indirectly and shaders can
+/// select a TLAS from the heap. Write subsumes read for ordering.
+#[derive(Clone, Copy, Debug, Default, Eq, Ord, PartialEq, PartialOrd)]
+#[repr(u8)]
+pub(crate) enum RayAccess {
+    #[default]
+    None,
+    Read,
+    Write,
+}
+
+impl RayAccess {
+    fn conflicts(self, other: Self) -> bool {
+        self.min(other) != Self::None && self.max(other) == Self::Write
+    }
+}
+
+#[derive(Default)]
+struct RayRecording(std::sync::atomic::AtomicU8);
+
+impl RayRecording {
+    fn access(&self) -> RayAccess {
+        match self.0.load(Ordering::Relaxed) {
+            0 => RayAccess::None,
+            1 => RayAccess::Read,
+            _ => RayAccess::Write,
+        }
+    }
+
+    fn note(&self, access: RayAccess) {
+        // List handoff publishes these observations along with the commands.
+        // Only the first use or promotion to a writer needs a locked RMW.
+        if self.access() < access {
+            self.0.fetch_max(access as u8, Ordering::Relaxed);
+        }
+    }
+
+    fn clear(&self) {
+        self.0.store(RayAccess::None as u8, Ordering::Relaxed);
+    }
+}
+
 /// What a submission's lists and the layer's work in them touch, as far as
 /// the layer tracks it: the textures they name and those the layer takes
 /// to a copy layout, the ranges of host copies they bring up to date
 /// and those their shaders and card copies write, what the layer's copies
 /// on the card read, the copies of memory the GPU owns they name, the
 /// copies their compare in the card's memory reads, the copies their fills
-/// on the card read. What shaders read through views they pick from a heap
-/// by a computed index is not in it.
+/// on the card read, and the ray tracing dependency domain. Other shader
+/// reads through computed view heap indices remain implicit.
 #[derive(Default)]
 struct Touch {
+    rays: RayAccess,
     // Observational only. A projected conflict cannot authorize a shorter wait.
     groups: Option<Box<access_graph::TextureGroups>>,
     textures: FastMap<usize, TexUse>,
@@ -5887,6 +5933,7 @@ impl Touch {
             to.entry(shadow).or_default().push((from, end));
         };
         for (i, list) in runs.iter().enumerate() {
+            t.rays = t.rays.max(list.rays.access());
             for (&key, n) in list.named.lock().unwrap_or_else(|e| e.into_inner()).iter() {
                 if let Some(trace) = &mut t.groups {
                     // Both overlapping flights retain the HostTexture. The Arc address
@@ -5954,6 +6001,8 @@ impl Touch {
 struct Shared {
     /// The submission's work goes behind the flight.
     order: bool,
+    /// This edge is outside the texture-only group index.
+    rays: bool,
     /// Of that, a texture one of the two writes by a title command, and a
     /// range of a host copy one writes and the other touches: the pairs the
     /// title's own fences are to order between its queues.
@@ -5977,6 +6026,7 @@ struct Shared {
 /// - a host copy one writes that the other's layer copies on the card,
 ///   compare in the card's memory or fills on the card read;
 /// - a fill of one over a copy the other's compare reads;
+/// - a structure build or copy against a traversal, build or copy;
 /// - two compares in the card's memory, whatever copies they read: the
 ///   fetch behind a compare takes its tickets on the card in the order the
 ///   lists run, and the landings count on that being the line's order
@@ -5989,7 +6039,8 @@ struct Shared {
 /// what both do there is the title's commands, ordered by its fences as on
 /// the console. They are counted.
 fn meet(a: &Touch, b: &Touch) -> Shared {
-    let mut s = Shared::default();
+    let rays = a.rays.conflicts(b.rays);
+    let mut s = Shared { order: rays, rays, ..Shared::default() };
     for (k, u) in &a.textures {
         let Some(v) = b.textures.get(k) else { continue };
         if u.write || v.write {
@@ -6083,7 +6134,11 @@ fn across(
         };
         let s = meet(t, other);
         if s.order {
-            last_pair = Some((other, shared, s.textures));
+            // A texture prefix alone cannot discharge an implicit DXR edge.
+            last_pair = Some((other, shared, s.textures && !s.rays));
+            if s.rays {
+                timeline::push("rt_dependency", queue, [fence, other.rays as u64, t.rays as u64, waited.max(floor)]);
+            }
             shared = fence;
         }
         for (n, on) in pairs.iter_mut().zip([s.textures, s.ranges, s.held]) {
@@ -8233,6 +8288,7 @@ impl Host {
                 has_barrier: std::sync::atomic::AtomicBool::new(false),
                 title: false,
                 dirty: std::sync::atomic::AtomicBool::new(lease.is_some()),
+                rays: RayRecording::default(),
                 twins: Mutex::default(),
                 pass_state: std::sync::atomic::AtomicBool::new(false),
                 uses_changed: std::sync::atomic::AtomicU64::new(0),
@@ -12745,6 +12801,7 @@ impl HostList {
         self.away.lock().unwrap_or_else(|e| e.into_inner()).reuse();
         self.has_away.store(false, Ordering::Relaxed);
         self.has_barrier.store(false, Ordering::Relaxed);
+        self.rays.clear();
         self.dirty.store(false, Ordering::Relaxed);
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).reuse();
         self.pass_state.store(false, Ordering::Relaxed);
@@ -13287,6 +13344,11 @@ impl HostList {
         self.title
     }
 
+    pub(crate) fn ray_access(&self, access: RayAccess) {
+        self.rays.note(access);
+        self.dirty.store(true, Ordering::Relaxed);
+    }
+
     /// Notes that a buffer or global barrier was recorded on this list.
     pub(crate) fn noted_barrier(&self) {
         self.has_barrier.store(true, Ordering::Relaxed);
@@ -13297,7 +13359,7 @@ impl HostList {
     /// upload or resolve (they defer a step or name a texture), no barrier
     /// of a texture or buffer, no bottom-of-pipe write. State set on the list does not count.
     pub(crate) fn untouched(&self) -> bool {
-        if self.has_barrier.load(Ordering::Relaxed) {
+        if self.has_barrier.load(Ordering::Relaxed) || self.rays.access() != RayAccess::None {
             return false;
         }
         {
@@ -13326,6 +13388,7 @@ impl HostList {
     /// `at_close.run(false)`.
     fn skippable_after_steps(&self) -> bool {
         !self.has_barrier.load(Ordering::Relaxed)
+            && self.rays.access() == RayAccess::None
             && !self.queries.has_work()
             && self.named.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
     }
@@ -19132,6 +19195,47 @@ mod target_views_and_card_before_tests {
 mod lazy_touch_and_submit_tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn ray_uses_are_monotonic_until_recycle() {
+        use RayAccess::*;
+        let list = RayRecording::default();
+        assert_eq!(list.access(), None);
+        for access in [Read, Read, Write, Read] {
+            let old = list.access();
+            list.note(access);
+            assert_eq!(list.access(), old.max(access));
+        }
+        list.clear();
+        assert_eq!(list.access(), None);
+        list.note(Read);
+        assert_eq!(list.access(), Read);
+    }
+
+    #[test]
+    fn implicit_ray_dependencies_choose_the_last_conflicting_flight() {
+        let idle = Touch::default();
+        let mut read = Touch { rays: RayAccess::Read, ..Touch::default() };
+        let mut write = Touch { rays: RayAccess::Write, ..Touch::default() };
+        for (a, b, ordered) in [
+            (&idle, &read, false),
+            (&idle, &write, false),
+            (&read, &read, false),
+            (&read, &write, true),
+            (&write, &write, true),
+        ] {
+            assert_eq!(meet(a, b).order, ordered);
+            assert_eq!(meet(b, a).order, ordered);
+        }
+        let flights = [(3, Some(&write)), (7, Some(&read)), (9, Some(&idle))];
+        assert_eq!(across(crate::queues::GRAPHICS, &read, &flights, 0, 0).0, 3);
+        assert_eq!(across(crate::queues::COMPUTE, &write, &flights, 0, 0).0, 7);
+        assert_eq!(across(crate::queues::GRAPHICS, &idle, &[(4, None)], 0, 0).0, 4);
+        read.textures.insert(42, TexUse { write: false, bracket: false });
+        write.textures.insert(42, TexUse { write: true, bracket: false });
+        let shared = meet(&read, &write);
+        assert!(shared.rays && shared.textures && shared.order);
+    }
 
     fn linear_push_declared(out: &mut Vec<(usize, Vec<(usize, usize)>)>, key: usize, range: (usize, usize)) {
         match out.iter_mut().find(|(k, _)| *k == key) {

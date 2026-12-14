@@ -563,6 +563,7 @@ fn allocate(len: u64, triangles: u64, array: bool) -> Option<Arc<Range>> {
     r
 }
 
+mod build_order;
 mod repeats;
 
 /// The triangles of a geometry as the host builds it (D3D12's primitive indices run below it).
@@ -1546,6 +1547,7 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
         });
         return None;
     };
+    list.ray_access(crate::host::RayAccess::Read);
     let pool = ready.copies.gpu;
     if let Some(title) = title
         && let Some(s) = map_read().as_ref().and_then(|m| m.get(&title)).filter(|s| s.top)
@@ -2181,6 +2183,7 @@ pub(crate) fn heap_structures(list: &HostList, hash: &str) -> bool {
         count(hash, P_DROPPED);
         return false;
     }
+    list.ray_access(crate::host::RayAccess::Read);
     H[H_DISPATCHES].fetch_add(1, Ordering::Relaxed);
     // A slot the title wrote with another view since is let go of here.
     let entries: Vec<(u64, u64)> = heap_slots()
@@ -2703,13 +2706,20 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         } else {
             D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_CLONE
         };
+        l.ray_access(crate::host::RayAccess::Write);
         l.noted_barrier();
-        // SAFETY: an open list; both structures live while the list holds them.
+        let copied_pool = need_copy && from_range.is_some() && range.is_some();
+        let (targets, count) = build_order::copy_targets(
+            &from_resource, &resource, copied_pool.then_some(&ready.copies._pool),
+        );
+        let before = targets.map(uav_barrier_for);
+        // SAFETY: an open list; the list retains both structures. The
+        // positions pool is device-lived. A reused destination may have
+        // earlier readers even when the source is in a different buffer.
         unsafe {
-            l4.ResourceBarrier(&[uav_barrier_for(&from_resource)]);
+            l4.ResourceBarrier(&before[..count]);
             l4.CopyRaytracingAccelerationStructure(gpu, from_gpu, how);
         }
-        let copied_pool = need_copy && from_range.is_some() && range.is_some();
         if copied_pool
             && let (Some(f), Some(r)) = (&from_range, &range)
         {
@@ -3477,6 +3487,9 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     if jobs.is_empty() {
         return false;
     }
+    // Instance conversion can write the shared position pool even if no
+    // build survives later allocation checks.
+    l.ray_access(crate::host::RayAccess::Write);
     // Reuse only an in-place update of the same structure. When a batch
     // builds an address more than once, the earlier result is not in the
     // map yet. Decode those jobs in the original order instead.
@@ -3703,7 +3716,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     let mut descs = Vec::new();
     // Each build's scratch: the title's (a host address) or a range of the layer's buffer (an
     // offset in it, for a rehydrate).
-    let mut scratch_at: Vec<Result<u64, u64>> = Vec::new();
+    let mut scratch_at = Vec::with_capacity(jobs.len());
     let mut scratch_len = 0u64;
     // The bottom levels' copies to write (job, range).
     let mut writes: Vec<(usize, Arc<Range>)> = Vec::new();
@@ -3825,7 +3838,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 }
             }
             let need = if updating { info.UpdateScratchDataSizeInBytes } else { info.ScratchDataSizeInBytes };
-            match job.scratch {
+            let scratch_pos = match job.scratch {
                 // (an update the layer makes a full build needs the full build's scratch, more
                 // than the title gave it)
                 Some((_, range)) if need > range => {
@@ -3833,18 +3846,20 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                     gone(m, job.dest);
                     continue;
                 }
-                Some((at, _)) => scratch_at.push(Ok(at)),
+                Some((at, _)) => Ok(at),
                 None => {
-                    scratch_at.push(Err(scratch_len));
+                    let offset = scratch_len;
                     scratch_len += need.max(1).next_multiple_of(256);
+                    Err(offset)
                 }
-            }
+            };
             // (a range of a slab keeps its size; an update keeps the structure's)
             let size = match &lease {
                 Some(l) => l.len,
                 None if updating => m.get(&job.dest).map_or(info.ResultDataMaxSizeInBytes, |s| s.size),
                 None => info.ResultDataMaxSizeInBytes,
             };
+            scratch_at.push((scratch_pos, need, size));
             l.keep(&resource);
             let span = job.span.as_ref().map(|s| s.0.clone());
             keep_span(l, &span);
@@ -4039,17 +4054,32 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     unsafe {
         // (the post-build buffer's GPU address: a live buffer)
         let post_gpu = post.as_ref().map_or(0, |p| p.resource.GetGPUVirtualAddress());
-        for ((desc, _, slot), at) in descs.iter_mut().zip(&scratch_at) {
-            desc.ScratchAccelerationStructureData = match *at {
+        let descs_len = descs.len();
+        let mut order = build_order::Batch::default();
+        let mut splits = 0;
+        for ((desc, index, slot), &(at, need, size)) in descs.iter_mut().zip(&scratch_at) {
+            desc.ScratchAccelerationStructureData = match at {
                 Ok(title) => title,
                 Err(offset) => base + offset,
             };
+            if descs_len > 1 && order.before(
+                jobs[*index].top,
+                (desc.ScratchAccelerationStructureData, need),
+                (desc.DestAccelerationStructureData, size),
+            ) {
+                // The same barrier orders both scratch reuse and in-place
+                // structure updates. Never move the builds or their posts.
+                l4.ResourceBarrier(&[uav_barrier()]);
+                splits += 1;
+            }
             let info = slot.map(|s| D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
                 DestBuffer: post_gpu + 8 * u64::from(s),
                 InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE,
             });
             l4.BuildRaytracingAccelerationStructure(desc, info.as_ref().map(std::slice::from_ref));
         }
+        crate::host::timeline::push("rt_batch", crate::host::timeline::CPU,
+            [descs_len as u64, splits, tops.len() as u64, rehydrate as u64]);
         // Single post-build barrier: flush acceleration-structure UAV writes and (when present)
         // transition the compacted-size post-build buffer to COPY_SOURCE in the same call.
         if let Some(post) = &post {
