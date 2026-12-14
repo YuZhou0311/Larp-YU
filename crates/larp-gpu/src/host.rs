@@ -3532,12 +3532,120 @@ struct Named {
     seen: u32,
     /// A command of the list writes it, or a barrier of the title's in the
     /// list takes it to a layout the title writes it in.
-    write: bool,
+    writes: Writes,
 }
 
 impl Named {
     fn of(copy: &std::sync::Arc<crate::resource::HostTexture>) -> Named {
-        Named { _copy: copy.clone(), last: 0, seen: 0, write: false }
+        Named { _copy: copy.clone(), last: 0, seen: 0, writes: Writes::default() }
+    }
+}
+
+/// Low bit indicates any write since an alias checked the version.
+/// Other bits count observed write batches. Ordinary binds and barriers
+/// only need the same OR as the flight's "ever written" bit.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct Writes(u32);
+
+impl Writes {
+    fn note(&mut self, write: bool) {
+        self.0 |= u32::from(write);
+    }
+
+    /// Advance only when an alias needs to distinguish the versions.
+    /// The first read after one or more writes publishes a new even
+    /// generation. Saturation stays dirty and disables reuse.
+    fn version(&mut self) -> Self {
+        self.0 = self.0.saturating_add(self.0 & 1);
+        *self
+    }
+
+    fn any(self) -> bool {
+        self.0 != 0
+    }
+}
+
+/// Both host allocations stay alive in `named` until the recording is
+/// reset. Each destination tracks its own last successful copy.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct AliasVersion {
+    source: usize,
+    source_writes: Writes,
+    view_writes: Writes,
+}
+
+impl AliasVersion {
+    fn current(self, saved: Option<&Self>) -> bool {
+        self.source_writes.0 < u32::MAX && self.view_writes.0 < u32::MAX && Some(&self) == saved
+    }
+}
+
+#[cfg(test)]
+mod alias_version_tests {
+    use super::{AliasVersion, FastMap, Writes, WRITE_STATES, use_class};
+
+    #[test]
+    fn intervening_shader_read_does_not_make_an_alias_current() {
+        let mut v = AliasVersion { source: 17, source_writes: Writes::default(), view_writes: Writes(2) };
+        let before = v;
+        // A write, then an SRV read, followed by a request for a copy.
+        for state in [0x8, 0x40] {
+            v.source_writes.note(state & WRITE_STATES != 0);
+        }
+        assert_eq!(use_class(0x40), use_class(0x800));
+        assert!(v.source_writes.any());
+        v.source_writes.version();
+        assert!(!v.current(Some(&before)));
+        let refreshed = v;
+        v.source_writes.note(false);
+        assert!(v.current(Some(&refreshed)));
+    }
+
+    #[test]
+    fn destination_and_generation_are_part_of_each_dependency() {
+        let mut saved = FastMap::default();
+        let mut v = AliasVersion { source: 2, source_writes: Writes(4), view_writes: Writes(2) };
+        saved.insert(6usize, v);
+        assert!(!v.current(saved.get(&7)));
+        saved.insert(7, v);
+        v.source_writes.note(true);
+        v.source_writes.version();
+        saved.insert(6, v);
+        assert!(v.current(saved.get(&6)));
+        assert!(!v.current(saved.get(&7)));
+        assert!(!AliasVersion { source: 9, ..v }.current(saved.get(&6)));
+        v.view_writes.note(true);
+        v.view_writes.version();
+        assert!(!v.current(saved.get(&6)));
+        saved.clear();
+        assert!(!v.current(saved.get(&6)));
+    }
+
+    #[test]
+    fn generation_exhaustion_forces_refresh_and_remains_a_write() {
+        let mut v = AliasVersion { source: 1, source_writes: Writes(u32::MAX - 1), view_writes: Writes(2) };
+        v.source_writes.note(true);
+        v.source_writes.version();
+        assert!(v.source_writes.any());
+        assert!(!v.current(Some(&v)));
+        std::mem::swap(&mut v.view_writes, &mut v.source_writes);
+        assert!(!v.current(Some(&v)));
+    }
+
+    #[test]
+    fn observed_writes_are_coalesced_without_losing_flight_hazards() {
+        let mut w = Writes::default();
+        assert!(!w.version().any());
+        for _ in 0..8 {
+            w.note(true);
+            w.note(false);
+        }
+        assert_eq!(w.version().0, 2);
+        assert!(w.any());
+        assert_eq!(w.version().0, 2);
+        w.note(true);
+        assert_eq!(w.version().0, 4);
+        assert!(w.any());
     }
 }
 
@@ -5123,6 +5231,7 @@ struct Deferred {
     refreshed: FastSet<(usize, usize, usize)>,
     /// Textures the list has used ([`HostList::first_use`]).
     textures: FastSet<usize>,
+    aliases: FastMap<usize, AliasVersion>,
     /// Bottom-of-pipe writes, done once the list has run: address, what,
     /// bytes.
     writes: Vec<(usize, crate::queue::Written, usize)>,
@@ -5196,6 +5305,7 @@ impl Deferred {
             held,
             refreshed,
             textures,
+            aliases,
             writes,
             backs,
             wrote,
@@ -5223,6 +5333,7 @@ impl Deferred {
         held.reuse();
         refreshed.reuse();
         textures.reuse();
+        aliases.reuse();
         writes.reuse();
         backs.reuse();
         wrote.reuse();
@@ -5955,9 +6066,9 @@ impl Touch {
                 if let Some(trace) = &mut t.groups {
                     // Both overlapping flights retain the HostTexture. The Arc address
                     // identifies a live generation within that overlap only.
-                    trace.record(n._copy.texture.as_raw() as usize, key as u64, n.write, groups[i]);
+                    trace.record(n._copy.texture.as_raw() as usize, key as u64, n.writes.any(), groups[i]);
                 }
-                t.textures.entry(key).or_insert(TexUse { write: false, bracket: false }).write |= n.write;
+                t.textures.entry(key).or_insert(TexUse { write: false, bracket: false }).write |= n.writes.any();
             }
             {
                 let deferred = list.deferred();
@@ -12931,7 +13042,7 @@ impl HostList {
             }
             let new = n.seen & wanted != wanted || wanted == 0 && before != class;
             n.seen |= wanted;
-            n.write |= write;
+            n.writes.note(write);
             (before, new)
         };
         // Diagnostics: what the title's barriers say of the texture where
@@ -12991,7 +13102,7 @@ impl HostList {
     pub(crate) fn stated(&self, copy: &std::sync::Arc<crate::resource::HostTexture>, sub: [u32; 6], layout: u32, written: bool) {
         {
             let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
-            named.entry(std::sync::Arc::as_ptr(copy) as usize).or_insert_with(|| Named::of(copy)).write |= written;
+            named.entry(std::sync::Arc::as_ptr(copy) as usize).or_insert_with(|| Named::of(copy)).writes.note(written);
         }
         self.entries.lock().unwrap_or_else(|e| e.into_inner()).push((copy.clone(), sub, layout));
     }
@@ -13014,7 +13125,7 @@ impl HostList {
                 named
                     .entry(std::sync::Arc::as_ptr(copy) as usize)
                     .or_insert_with(|| Named::of(copy))
-                    .write |= written;
+                    .writes.note(written);
             }
         }
         {
@@ -13163,7 +13274,7 @@ impl HostList {
         self.holds_twin(twin);
         if !colour {
             let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
-            named.entry(std::sync::Arc::as_ptr(depth) as usize).or_insert_with(|| Named::of(depth)).write = true;
+            named.entry(std::sync::Arc::as_ptr(depth) as usize).or_insert_with(|| Named::of(depth)).writes.note(true);
         }
         crate::cardzones::own(self, "layer: depth textures and their twins");
         self.own_use(&twin.colour, if colour { COPY_DEST } else { COPY_SOURCE });
@@ -14240,6 +14351,40 @@ impl HostList {
     /// about `key` (a texture to bring up to date).
     pub(crate) fn first_use(&self, key: usize) -> bool {
         self.deferred().textures.insert(key)
+    }
+
+    fn alias_version(
+        &self,
+        view: &std::sync::Arc<crate::resource::HostTexture>,
+        source: &std::sync::Arc<crate::resource::HostTexture>,
+    ) -> Option<(usize, AliasVersion)> {
+        let view = std::sync::Arc::as_ptr(view) as usize;
+        let source = std::sync::Arc::as_ptr(source) as usize;
+        let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
+        let source_writes = named.get_mut(&source)?.writes.version();
+        let view_writes = named.get_mut(&view)?.writes.version();
+        Some((view, AliasVersion { source, source_writes, view_writes }))
+    }
+
+    pub(crate) fn alias_current(
+        &self,
+        view: &std::sync::Arc<crate::resource::HostTexture>,
+        source: &std::sync::Arc<crate::resource::HostTexture>,
+    ) -> bool {
+        self.alias_version(view, source)
+            .is_some_and(|(key, now)| now.current(self.deferred().aliases.get(&key)))
+    }
+
+    /// Called after all subresources were copied, including the write
+    /// to the view itself. No named/deferred locks are held together.
+    pub(crate) fn alias_copied(
+        &self,
+        view: &std::sync::Arc<crate::resource::HostTexture>,
+        source: &std::sync::Arc<crate::resource::HostTexture>,
+    ) {
+        if let Some((key, now)) = self.alias_version(view, source) {
+            self.deferred().aliases.insert(key, now);
+        }
     }
 
     /// Runs `work` when the list is submitted, in order with its copies.

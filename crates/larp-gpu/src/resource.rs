@@ -4134,6 +4134,136 @@ mod depth_twin_tests {
 }
 
 #[cfg(test)]
+mod alias_copy_tests {
+    use super::*;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::{
+        DXGI_FORMAT_R32_SINT, DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R9G9B9E5_SHAREDEXP,
+    };
+
+    #[test]
+    #[ignore = "requires a D3D12 device with enhanced barriers and ray queries"]
+    fn multiple_aliases_refresh_after_source_is_read_as_an_srv() {
+        const SIDE: u32 = 64;
+        const WORDS: usize = (SIDE * SIDE) as usize;
+        let host = crate::host::host().expect("D3D12 host");
+        let list = host.new_list().expect("recording");
+        let textures = [DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R9G9B9E5_SHAREDEXP, DXGI_FORMAT_R32_SINT].map(|f| {
+            new_resource(
+                ResourceDesc {
+                    dimension: 3,
+                    alignment: 0,
+                    width: u64::from(SIDE),
+                    height: SIDE,
+                    depth_or_array_size: 1,
+                    mip_levels: 1,
+                    format: f.0 as u32,
+                    sample_count: 1,
+                    sample_quality: 0,
+                    layout: 0,
+                    flags: 0,
+                },
+                HeapProperties { kind: 1, cpu_pages: 0, pool: 0, creation_nodes: 1, visible_nodes: 1 },
+                0,
+                Backing::Address(std::ptr::null_mut()),
+                0,
+                std::ptr::null(),
+                &[],
+            )
+        });
+        let ids = textures.each_ref().map(|r| std::ptr::from_ref(&**r).cast());
+        let copies = ids.map(|id| host_copy(id).expect("texture"));
+        assert!(copies.iter().all(|c| c.rest().is_none()));
+        let original = &copies[0];
+        let mut outputs = Vec::new();
+        for version in 0..2u32 {
+            let (stage, ptr) = list.upload(host, (WORDS * 4) as u64).expect("staging");
+            let pattern = |i: usize| 0x4020_1000u32 ^ (version << 29) ^ i as u32;
+            // SAFETY: all words fit in this mapped, aligned upload allocation.
+            for i in 0..WORDS {
+                unsafe { ptr.cast::<u32>().add(i).write(pattern(i)) };
+            }
+            let before = if version == 0 { D3D12_RESOURCE_STATE_COMMON } else { D3D12_RESOURCE_STATE_GENERIC_READ };
+            list.uses(ids[0], original, D3D12_RESOURCE_STATE_COPY_DEST.0 as u32);
+            // SAFETY: borrowed resources live past submission. One 64x64
+            // surface at a 256-byte pitch occupies exactly the staging range.
+            unsafe {
+                let source = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(&stage),
+                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                        PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                            Offset: 0,
+                            Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                                Format: DXGI_FORMAT_R32_UINT, Width: SIDE, Height: SIDE, Depth: 1, RowPitch: SIDE * 4,
+                            },
+                        },
+                    },
+                };
+                let target = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(&original.texture),
+                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+                };
+                list.list.ResourceBarrier(&[crate::host::transition(
+                    &original.texture, before, D3D12_RESOURCE_STATE_COPY_DEST,
+                )]);
+                list.list.CopyTextureRegion(&target, 0, 0, 0, &source, None);
+                list.list.ResourceBarrier(&[crate::host::transition(
+                    &original.texture, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_GENERIC_READ,
+                )]);
+            }
+            // An SRV request masks the preceding write in the last-use class.
+            list.uses(ids[0], original, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0 as u32);
+            for i in 1..3 {
+                let view = &copies[i];
+                let before = if version == 0 { D3D12_RESOURCE_STATE_COMMON } else { D3D12_RESOURCE_STATE_COPY_SOURCE };
+                // SAFETY: distinct allocations, one subresource, all commands
+                // in recording order, followed by a fenced readback.
+                unsafe {
+                    list.list.ResourceBarrier(&[crate::host::transition(
+                        &view.texture, before, D3D12_RESOURCE_STATE_COPY_DEST,
+                    )]);
+                }
+                assert!(crate::texture::alias(&list, ids[i], ids[0]));
+                assert!(list.alias_current(view, original));
+                unsafe {
+                    list.list.ResourceBarrier(&[crate::host::transition(
+                        &view.texture, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    )]);
+                }
+                let (out, fp) = crate::capture::read_back(&host.device, &list.list, &view.texture).expect("readback");
+                outputs.push((out, fp, version));
+            }
+        }
+        list.close();
+        // SAFETY: all resources and the closed list are held through this
+        // wait. Map the completed readbacks only for their declared rows.
+        unsafe {
+            let fence: ID3D12Fence = host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).expect("fence");
+            host.run_own(&list.list, &fence, 1).expect("submit");
+            fence.SetEventOnCompletion(1, HANDLE::default()).expect("wait");
+            host.device.GetDeviceRemovedReason().expect("device remains valid");
+            for (out, fp, version) in outputs {
+                let mut ptr = std::ptr::null_mut();
+                out.Map(0, None, Some(&mut ptr)).expect("map");
+                for y in 0..SIDE as usize {
+                    let offset = fp.Offset as usize + y * fp.Footprint.RowPitch as usize;
+                    let row = ptr.cast::<u8>().add(offset).cast::<u32>();
+                    for x in 0..SIDE as usize {
+                        let i = (y * SIDE as usize + x) as u32;
+                        assert_eq!(row.add(x).read(), 0x4020_1000u32 ^ (version << 29) ^ i);
+                    }
+                }
+                out.Unmap(0, Some(&D3D12_RANGE::default()));
+            }
+        }
+        assert!(host.log_messages().is_none());
+    }
+}
+
+#[cfg(test)]
 mod texture_at_cache_tests {
     use super::*;
 

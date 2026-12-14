@@ -142,12 +142,13 @@ static THROUGH: Mutex<Option<HashMap<usize, Arc<Through>>>> = Mutex::new(None);
 pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     const COPY_DEST: u32 = 0x400;
     const COPY_SOURCE: u32 = 0x800;
-    let (Some(to), Some(from)) = (
-        crate::resource::host_resource(placed),
-        crate::resource::host_resource(source),
+    let (Some(view), Some(original)) = (
+        crate::resource::host_copy(placed),
+        crate::resource::host_copy(source),
     ) else {
         return false;
     };
+    let (to, from) = (&view.texture, &original.texture);
     let Some(host) = host() else { return false };
     // SAFETY: live textures.
     let (of_from, of_to) = unsafe { (from.GetDesc(), to.GetDesc()) };
@@ -254,17 +255,17 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
         }
     };
     let first = list.first_use(placed as usize);
-    // Copied at the list's first use of the view and again after a write
-    // of the source in the list (its last use is then another than this
-    // read). The copy stands where the title reads the view: the source in
+    // A different shader may have read the source since it changed.
+    // Check the version of each view as well as the last use class.
+    // The copy stands where the title reads the view: the source in
     // a layout shaders read it in, which holds a copy's read
     // (`crate::barriers`); the view's own texture is one the title does
     // not track, in the common layout, which holds the copy's write.
-    let written = crate::resource::host_copy(source).is_some_and(|copy| list.uses(source, &copy, COPY_SOURCE));
-    if !first && !written {
+    let changed = list.uses(source, &original, COPY_SOURCE);
+    if !first && !changed && list.alias_current(&view, &original) {
         return true;
     }
-    crate::list::uses(list, placed, COPY_DEST);
+    list.uses(placed, &view, COPY_DEST);
     let part = |texture: &ID3D12Resource, index: usize| D3D12_TEXTURE_COPY_LOCATION {
         // SAFETY: a borrowed pointer the location never releases.
         pResource: unsafe { std::mem::transmute_copy(texture) },
@@ -285,6 +286,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                     .CopyTextureRegion(&part(to, index), 0, 0, 0, &part(from, index), None);
             }
         }
+        list.alias_copied(&view, &original);
         return true;
     };
     let rows = |row: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT| D3D12_TEXTURE_COPY_LOCATION {
@@ -352,6 +354,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
             .ResourceBarrier(&[crate::host::transition(buffer, read, common)]);
     }
     list.keep(buffer);
+    list.alias_copied(&view, &original);
     true
 }
 
