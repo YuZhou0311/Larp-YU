@@ -3630,8 +3630,7 @@ impl State {
         } else {
             // The title set none: none of ours stays set (the depth target
             // of the pass that draws a twin into its depth plane).
-            // SAFETY: an open list.
-            unsafe { list.list.OMSetRenderTargets(0, None, false, None) };
+            list.list.reset_targets();
         }
         if !self.viewports.is_empty() {
             crate::draw::viewports(list, &self.viewports);
@@ -4019,6 +4018,9 @@ impl State {
     /// False if the draw or dispatch must not run: a root SRV it reads
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
+        if !compute || !p.compute {
+            list.list.graphics_binding();
+        }
         let _zone = larp_tracy::zone_fine!("draw: bind (pipeline, roots, tables)");
         // Scope thread-local weak shadow lookups (`descriptor::host::find_in_list`)
         // to this list while binding this draw/dispatch (zero TLS traffic when off).
@@ -4038,7 +4040,7 @@ impl State {
             _ => &p.pso,
         };
         if compute || crate::cardzones::draws_by_pipeline() {
-            crate::cardzones::mark(list, pso.as_raw() as u64, || crate::cardzones::pipeline(p));
+            crate::cardzones::mark_pipeline(list, pso.as_raw() as u64, p);
         } else {
             crate::cardzones::mark(list, self.targets_key | 2, || self.targets_name());
         }
@@ -4064,7 +4066,7 @@ impl State {
         let pso_raw = pso.as_raw() as usize;
         if self.host_pipeline != pso_raw {
             // SAFETY: an open list and a live pipeline.
-            unsafe { l.SetPipelineState(pso) };
+            unsafe { l.bind_pso(pso, compute && p.compute) };
             self.host_pipeline = pso_raw;
             let list_id = list.id();
             if self.kept_pipelines_list != list_id {
@@ -7978,12 +7980,13 @@ impl State {
         unsafe {
             if let Some(signature) = split_signature {
                 list.keep(signature);
-                list.list.ExecuteIndirect(
+                list.list.indirect(
+                    kind == DISPATCH,
                     signature,
                     crate::indirect::SPLIT,
                     &bounded,
                     at,
-                    &bounded,
+                    Some(&bounded),
                     at + crate::indirect::SPLIT_COUNT_OFFSET,
                 );
             } else if let (Some((param, dword)), Some(signature)) = (parts, &fallback_signature) {
@@ -7991,11 +7994,12 @@ impl State {
                     list.list.SetComputeRoot32BitConstant(param, part * crate::indirect::PART, dword);
                     // Skip the group-base DWORD at the start of the record.
                     let at = at + u64::from(part) * crate::indirect::PART_BYTES + 4;
-                    list.list.ExecuteIndirect(signature, 1, &bounded, at, None, 0);
+                    list.list.indirect(kind == DISPATCH, signature, 1, &bounded, at, None, 0);
                 }
                 list.list.SetComputeRoot32BitConstant(param, 0, dword);
             } else {
-                list.list.ExecuteIndirect(
+                list.list.indirect(
+                    kind == DISPATCH,
                     &signature,
                     max,
                     &bounded,

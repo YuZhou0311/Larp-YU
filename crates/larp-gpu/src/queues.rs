@@ -72,13 +72,10 @@ pub(crate) const GRAPHICS: usize = 0;
 /// The host queue of the title's compute queues.
 pub(crate) const COMPUTE: usize = 1;
 
-/// The type of host queue [`COMPUTE`]. A second direct queue takes the
-/// host lists as they are made (all direct) and every resource state the
-/// layer moves textures to. A compute queue (`D3D12_COMMAND_LIST_TYPE_COMPUTE`)
-/// would need the compute queues' host lists and their preludes made of
-/// that type, and no move to or from a state of the graphics stages
-/// (targets, depth, pixel-shader reads) on them. The waits between the
-/// queues are fence waits, which a compute queue takes as they are.
+/// The always available queue for the logical [`COMPUTE`] lane. It can
+/// take every host list including graphics-only states and preludes.
+/// With `LARP_NATIVE_COMPUTE`, host::native can transfer this ordered
+/// lane to a COMPUTE queue for complete compatible submissions.
 pub(crate) const COMPUTE_TYPE: D3D12_COMMAND_LIST_TYPE = D3D12_COMMAND_LIST_TYPE_DIRECT;
 
 /// The title's queue kind (`D3D12_COMMAND_LIST_TYPE`: 2 compute) as the

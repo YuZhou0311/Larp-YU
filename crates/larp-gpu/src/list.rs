@@ -356,8 +356,8 @@ fn idle_list() -> Option<crate::host::HostList> {
 
 /// A host list open for recording on one of this thread's allocators (for
 /// the part after a cut): one that has run, or a new one.
-fn fresh_list() -> Option<crate::host::HostList> {
-    match idle_list() {
+fn fresh_list(kind: u32) -> Option<crate::host::HostList> {
+    let list = match idle_list() {
         Some(list) => {
             list.open();
             Some(list)
@@ -367,7 +367,9 @@ fn fresh_list() -> Option<crate::host::HostList> {
             list.mark_title();
             Some(list)
         }),
-    }
+    }?;
+    list.begin_native(kind);
+    Some(list)
 }
 
 /// A closed host list on no allocator, for a title list whose host side a
@@ -507,7 +509,7 @@ fn cut(this: This, wait: ValueWait) {
         list.gate.push(wait);
         return;
     }
-    let Some(fresh) = fresh_list() else {
+    let Some(fresh) = fresh_list(list.kind) else {
         // shortcut: without a new host list the wait stands before the part
         // it was recorded in.
         static ONCE: std::sync::Once = std::sync::Once::new();
@@ -602,7 +604,7 @@ fn end_at_write(this: This, address: u64, what: Written, bytes: usize) {
         return;
     }
     defer_write_on(current, address, what, bytes);
-    let Some(fresh) = fresh_list() else {
+    let Some(fresh) = fresh_list(list.kind) else {
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| {
             tracing::warn!(
@@ -909,6 +911,7 @@ fn new_list(
         host: crate::host::host().and_then(|h| match h.new_list() {
             Ok(mut list) => {
                 list.mark_title();
+                list.begin_native(kind);
                 Some(list)
             }
             Err(e) => {
@@ -985,9 +988,12 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         list.worked.store(false, std::sync::atomic::Ordering::Relaxed);
         list.syncs.store(0, std::sync::atomic::Ordering::Relaxed);
     }
+    // SAFETY: same title list as above. A reset never changes its kind.
+    let kind = unsafe { (*this.cast::<List>()).kind };
     with_state(this, |host, state| {
         crate::descriptor::host::clear_list_memo(std::ptr::from_ref(host) as usize);
         host.reset();
+        host.begin_native(kind);
         crate::cardzones::own(host, crate::cardzones::START);
         state.reset(pipeline);
     });

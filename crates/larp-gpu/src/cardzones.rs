@@ -306,11 +306,25 @@ pub(crate) fn mark(list: &HostList, what: u64, name: impl FnOnce() -> Cow<'stati
 }
 
 #[inline(always)]
+pub(crate) fn mark_pipeline(list: &HostList, what: u64, p: &crate::pipeline::host::HostPipeline) {
+    if !on() {
+        return;
+    }
+    if phase::mode() == phase::Mode::Classes {
+        let flags = phase::class(p);
+        named_mark(list, u64::from(flags) << 1, || Cow::Borrowed(phase::class_name(flags)));
+    } else {
+        mark(list, what, || pipeline(p));
+    }
+}
+
+#[inline(always)]
 fn named_mark(list: &HostList, what: u64, name: impl FnOnce() -> Cow<'static, str>) {
     let scope = SCOPE.get();
     let key = (what ^ scope.map_or(0, |s| (s.as_ptr() as u64).rotate_left(32))) | 1;
     if list.zones.key.load(Ordering::Relaxed) != key {
-        marked(&list.list, &list.zones, key, scope, name());
+        let (direct, other) = list.list.timestamps();
+        marked(direct, other, &list.zones, key, scope, name());
     }
 }
 
@@ -325,6 +339,7 @@ pub(crate) fn own(list: &HostList, name: &'static str) {
 /// A mark of `zones`, the marks of `list`, open.
 fn marked(
     list: &ID3D12GraphicsCommandList,
+    other: Option<&ID3D12GraphicsCommandList>,
     zones: &OnList,
     key: u64,
     scope: Option<&'static str>,
@@ -349,7 +364,9 @@ fn marked(
     let at = m.marks.len() as u32;
     if let Some(stamps) = &m.stamps {
         // SAFETY: an open list and its own heap.
-        unsafe { list.EndQuery(&stamps.heap, D3D12_QUERY_TYPE_TIMESTAMP, at) };
+        for cmd in std::iter::once(list).chain(other) {
+            unsafe { cmd.EndQuery(&stamps.heap, D3D12_QUERY_TYPE_TIMESTAMP, at) };
+        }
     }
     m.marks.push(Mark { scope, name });
 }
@@ -360,11 +377,16 @@ pub(crate) fn close(list: &HostList) {
     if !on() {
         return;
     }
-    close_on(&list.list, &list.zones);
+    let (direct, other) = list.list.timestamps();
+    close_on(direct, other, &list.zones);
 }
 
 /// [`close`] of `list`, whose marks are `zones`.
-fn close_on(list: &ID3D12GraphicsCommandList, zones: &OnList) {
+fn close_on(
+    list: &ID3D12GraphicsCommandList,
+    other: Option<&ID3D12GraphicsCommandList>,
+    zones: &OnList,
+) {
     let mut m = zones.marks();
     let count = m.marks.len() as u32;
     if !m.on || count == 0 {
@@ -378,14 +400,16 @@ fn close_on(list: &ID3D12GraphicsCommandList, zones: &OnList) {
     // behind it. The read-back that counts then takes that timestamp too.
     let probed = phase::mode() == phase::Mode::Programs && PROBES.fetch_add(1, Ordering::Relaxed) % PROBE_EVERY == 0;
     // SAFETY: an open list, its own heap and read-back buffer.
-    unsafe {
-        list.EndQuery(&stamps.heap, D3D12_QUERY_TYPE_TIMESTAMP, count);
-        if probed {
-            let half = u64::from(stamps.count) * 8;
-            list.ResolveQueryData(&stamps.heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, count + 1, &stamps.back, half);
-            list.EndQuery(&stamps.heap, D3D12_QUERY_TYPE_TIMESTAMP, count + 1);
+    for list in std::iter::once(list).chain(other) {
+        unsafe {
+            list.EndQuery(&stamps.heap, D3D12_QUERY_TYPE_TIMESTAMP, count);
+            if probed {
+                let half = u64::from(stamps.count) * 8;
+                list.ResolveQueryData(&stamps.heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, count + 1, &stamps.back, half);
+                list.EndQuery(&stamps.heap, D3D12_QUERY_TYPE_TIMESTAMP, count + 1);
+            }
+            list.ResolveQueryData(&stamps.heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, count + 1 + u32::from(probed), &stamps.back, 0);
         }
-        list.ResolveQueryData(&stamps.heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, count + 1 + u32::from(probed), &stamps.back, 0);
     }
     (m.closed, m.probed) = (count as usize + 1, probed);
 }
@@ -509,6 +533,15 @@ fn return_spare(layers: Vec<Layer>) {
 /// goes to the graphics queue at once, ahead of the submission's lists;
 /// else it runs among them. [`layer_close`] takes its last.
 pub(crate) fn layer(list: &ID3D12GraphicsCommandList, ahead: bool, name: &'static str) {
+    layer_pair(list, None, ahead, name);
+}
+
+pub(crate) fn layer_pair(
+    list: &ID3D12GraphicsCommandList,
+    other: Option<&ID3D12GraphicsCommandList>,
+    ahead: bool,
+    name: &'static str,
+) {
     if !on() || !(times() || larp_tracy::connected()) {
         return;
     }
@@ -528,20 +561,24 @@ pub(crate) fn layer(list: &ID3D12GraphicsCommandList, ahead: bool, name: &'stati
     layer.zones.reset();
     (layer.list, layer.queue, layer.ahead, layer.at) = (list.as_raw() as usize, crate::queues::GRAPHICS, ahead, None);
     layer.sent = Sending::default();
-    marked(list, &layer.zones, key(name), None, Cow::Borrowed(name));
+    marked(list, other, &layer.zones, key(name), None, Cow::Borrowed(name));
     LAYERS.with(|l| l.borrow_mut().push(layer));
 }
 
 /// Before `list`, a list of the layer's own that [`layer`] began, is
 /// closed: [`close`] for it.
 pub(crate) fn layer_close(list: &ID3D12GraphicsCommandList) {
+    layer_close_pair(list, None);
+}
+
+pub(crate) fn layer_close_pair(list: &ID3D12GraphicsCommandList, other: Option<&ID3D12GraphicsCommandList>) {
     if !on() {
         return;
     }
     let at = list.as_raw() as usize;
     LAYERS.with(|layers| {
         if let Some(layer) = layers.borrow_mut().iter_mut().rev().find(|x| x.list == at && x.zones.marks().closed == 0) {
-            close_on(list, &layer.zones);
+            close_on(list, other, &layer.zones);
             // (A send ahead goes to its queue right after its close.)
             if layer.ahead
                 && times()
@@ -593,7 +630,7 @@ impl OwnerLanded {
                 return;
             }
         }
-        marked(list, &self.zones, key(name), None, Cow::Borrowed(name));
+        marked(list, None, &self.zones, key(name), None, Cow::Borrowed(name));
     }
 
     /// Before work of another kind is recorded into `list`: a mark under
@@ -616,7 +653,7 @@ impl OwnerLanded {
             FULL.fetch_add(1, Ordering::Relaxed);
             return;
         }
-        marked(list, &self.zones, key, None, Cow::Borrowed(name));
+        marked(list, None, &self.zones, key, None, Cow::Borrowed(name));
     }
 
     /// Before `list` is closed and sent to the graphics queue, behind
@@ -625,7 +662,7 @@ impl OwnerLanded {
         if !times() {
             return;
         }
-        close_on(list, &self.zones);
+        close_on(list, None, &self.zones);
         if self.zones.marks().closed != 0 {
             self.sent = Sending::now(host, crate::queues::GRAPHICS);
         }
@@ -845,7 +882,7 @@ fn landed_on(queue: usize, zones: &OnList, sent: Sending) {
     let t = unsafe { std::slice::from_raw_parts(stamps.at, m.closed + usize::from(m.probed)) };
     if times() {
         sum(queue, &m.marks, t);
-        if phase::mode() == phase::Mode::Phases && crate::host::timeline::on() {
+        if phase::timeline() && crate::host::timeline::on() {
             phase::spans(queue, sent.submission, &m.marks, t);
         }
         // The list's end: its close, or behind the read-back a close that

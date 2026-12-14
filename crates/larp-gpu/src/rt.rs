@@ -2666,7 +2666,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         let (from_resource, from_span) = (from.resource.clone(), from.span.clone());
         let from_indices = from.indices.clone();
         let (from_range, ranges) = (from.range.as_ref().map(OwnedRange::share), from.ranges.clone());
-        let Ok(l4) = l.list.cast::<ID3D12GraphicsCommandList4>() else {
+        let Ok(l4) = l.list.dxr() else {
             gone(m, dest);
             return;
         };
@@ -3482,7 +3482,7 @@ fn next_table<'a, T>(tables: &'a [(usize, T)], cursor: &mut usize, k: usize) -> 
 /// [`record`] on the host list `l`; whether a pass of ours ran.
 fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool) -> bool {
     let _zone = larp_tracy::zone!("ray tracing: host structure builds recorded");
-    let Ok(l4) = l.list.cast::<ID3D12GraphicsCommandList4>() else { return false };
+    let Ok(l4) = l.list.dxr() else { return false };
     place_transforms(l, &mut jobs);
     if jobs.is_empty() {
         return false;
@@ -4404,7 +4404,7 @@ impl Pass {
         // SAFETY: an open list; the objects live as long as the process.
         unsafe {
             l.list.SetComputeRootSignature(&self.root);
-            l.list.SetPipelineState(&self.pso);
+            l.list.bind_pso(&self.pso, true);
         }
     }
 }

@@ -7,12 +7,14 @@ pub(super) enum Mode {
     Off,
     Programs,
     Phases,
+    Classes,
 }
 
 fn parse(s: Option<&str>) -> Mode {
     match s {
         None | Some("" | "0") => Mode::Off,
         Some("phases") => Mode::Phases,
+        Some("classes") => Mode::Classes,
         _ => Mode::Programs,
     }
 }
@@ -23,6 +25,34 @@ pub(super) fn mode() -> Mode {
 }
 
 pub(super) const WORK: &str = "draws and dispatches";
+
+pub(super) fn timeline() -> bool {
+    matches!(mode(), Mode::Phases | Mode::Classes)
+}
+
+/// Classify each pipeline by binding requirements, not shader identity.
+/// A structure binding does not prove every invocation traversed it.
+pub(super) fn class(p: &crate::pipeline::host::HostPipeline) -> u8 {
+    let mut flags = u8::from(p.compute) | (u8::from(p.mesh) << 1);
+    for s in &p.stages {
+        flags |= u8::from(s.plan.structures || s.heap_structures) << 2;
+        flags |= u8::from(s.walks_listed) << 3;
+        flags |= u8::from(s.plan.memory) << 4;
+        flags |= u8::from(s.quad) << 5;
+        flags |= u8::from(s.plan.lists) << 6;
+    }
+    flags
+}
+
+fn class_name_id(name: &str) -> Option<u64> {
+    let n = name.strip_prefix("pipeline class ")?.parse::<u8>().ok()?;
+    (n < 128).then_some(u64::from(n | 0x80))
+}
+
+pub(super) fn class_name(flags: u8) -> &'static str {
+    static NAMES: OnceLock<[String; 128]> = OnceLock::new();
+    &NAMES.get_or_init(|| std::array::from_fn(|i| format!("pipeline class {i}")))[usize::from(flags)]
+}
 
 fn label(scope: Option<&str>, name: &str) -> u64 {
     let id = scope.and_then(|s| s.strip_prefix("phase "))
@@ -37,7 +67,7 @@ fn label(scope: Option<&str>, name: &str) -> u64 {
         "layer: ray-tracing structure builds" => 5,
         "layer: position copies for the builds" => 6,
         "layer: depth textures and their twins" => 7,
-        _ => 8,
+        _ => class_name_id(name).unwrap_or(8),
     };
     (id << 8) | kind
 }
@@ -59,7 +89,7 @@ pub(super) fn clock(host: &crate::host::Host, queue: usize) -> u64 {
     // Sampling a global submission number can starve one queue when the
     // title alternates queues. Sample the first send on each and then 1/16.
     static CALLS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
-    if mode() != Mode::Phases || !crate::host::timeline::on()
+    if !timeline() || !crate::host::timeline::on()
         || CALLS[queue].fetch_add(1, Ordering::Relaxed) % 16 != 0
     {
         return query().map_or(0, |(clock, _)| clock);
@@ -83,6 +113,17 @@ mod tests {
         for v in [None, Some("0"), Some("")] { assert_eq!(parse(v), Mode::Off); }
         for v in ["1", "yes", "zones", "on"] { assert_eq!(parse(Some(v)), Mode::Programs); }
         assert_eq!(parse(Some("phases")), Mode::Phases);
+        assert_eq!(parse(Some("classes")), Mode::Classes);
+    }
+
+    #[test]
+    fn binding_classes_have_distinct_codes_without_overwriting_phase_or_layer() {
+        for flags in 0..128 {
+            let name = class_name(flags);
+            assert_eq!(label(Some("phase 9"), name), (10 << 8) | 128 | u64::from(flags));
+        }
+        assert_eq!(label(None, "pipeline class 128"), 8);
+        assert_eq!(label(None, "pipeline class x"), 8);
     }
 
     #[test]

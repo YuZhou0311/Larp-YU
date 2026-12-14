@@ -571,7 +571,7 @@ pub(crate) fn discard_textures_with_layouts(
 ) {
     let barriers = discard_texture_barriers(texture.as_raw(), subs);
     if !barriers.is_empty() {
-        record(&list.list7, &[], &barriers);
+        on_title(list, &[], &barriers);
     }
 }
 
@@ -1312,7 +1312,7 @@ pub(crate) fn indirect_ready(list: &HostList, scratch: &ID3D12Resource) {
     FIRST.call_once(|| tracing::info!("render graph: indirect argument barrier scoped to scratch"));
     // SAFETY: one full live buffer, retained by the recording, borrowed
     // only for this Barrier call. D3D12 does not allow byte ranges here.
-    unsafe { list.list7.Barrier(&[group]); }
+    list.list7.typed_barriers(&[spec], &[], |l| unsafe { l.Barrier(&[group]) });
 }
 
 /// Records the wait `wait` of the layer's own into `list`: its global
@@ -1332,7 +1332,34 @@ pub(crate) fn wait(list: &HostList, wait: Wait) {
     }
     #[cfg(feature = "diagnostics")]
     crate::passes::by(wait.site());
-    record(&list.list7, &[wait.global()], &[]);
+    on_title(list, &[wait.global()], &[]);
+}
+
+/// Shared layouts only. Even a resource already in a copy-compatible
+/// layout (no explicit transition) must be legal on the computing queue.
+pub(crate) fn shared_layout(layout: u32) -> bool {
+    matches!(layout, LAYOUT_COMMON | LAYOUT_GENERIC_READ | LAYOUT_UNORDERED_ACCESS
+        | LAYOUT_SHADER_RESOURCE | LAYOUT_COPY_SOURCE | LAYOUT_COPY_DEST)
+}
+
+/// A deliberately narrow subset of enhanced barriers on COMPUTE. Never
+/// narrow the original barrier to make it pass this check.
+pub(crate) fn compute_scope(globals: &[Global], textures: &[Texture]) -> bool {
+    fn permits(sync: [u32; 2], access: [u32; 2]) -> bool {
+        const SYNC: u32 = SYNC_ALL | SYNC_COMPUTE_SHADING | SYNC_COPY | SYNC_EXECUTE_INDIRECT | SYNC_ALL_SHADING;
+        const ACCESS: u32 = ACCESS_UNORDERED_ACCESS | ACCESS_SHADER_RESOURCE
+            | ACCESS_INDIRECT_ARGUMENT | ACCESS_COPY_DEST | ACCESS_COPY_SOURCE;
+        sync.into_iter().all(|s| s & !SYNC == 0)
+            && access.into_iter().all(|a| a == ACCESS_NO_ACCESS || a & !ACCESS == 0)
+    }
+    globals.iter().all(|g| permits(g.sync, g.access))
+        && textures.iter().all(|t| {
+            permits(t.sync, t.access) && t.layout.into_iter().all(|l| l == LAYOUT_UNDEFINED || shared_layout(l))
+        })
+}
+
+fn on_title(list: &HostList, globals: &[Global], textures: &[Texture]) {
+    list.list7.typed_barriers(globals, textures, |l| record(l, globals, textures));
 }
 
 /// One `Barrier` call of the global barriers `globals` and the texture
@@ -1418,7 +1445,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
             }
             #[cfg(feature = "diagnostics")]
             crate::passes::by(stats::SITE_TITLE);
-            record(&list.list7, &read.kept, &read.textures);
+            on_title(list, &read.kept, &read.textures);
             #[cfg(feature = "diagnostics")]
             recorded(list, stats::SITE_TITLE);
         }
@@ -1511,7 +1538,7 @@ pub(crate) fn sync_wait(list: &HostList) {
     list.noted_barrier();
     #[cfg(feature = "diagnostics")]
     crate::passes::by(stats::SITE_SYNC);
-    record(&list.list7, &[FULL], &[]);
+    on_title(list, &[FULL], &[]);
     #[cfg(feature = "diagnostics")]
     recorded(list, stats::SITE_SYNC);
 }

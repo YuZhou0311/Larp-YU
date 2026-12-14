@@ -256,14 +256,21 @@ pub(crate) fn behind(
         to.extend(there);
         from.extend(back);
     }
-    let list = last.record_behind(|list| {
+    let record = |list: &ID3D12GraphicsCommandList| {
         // The textures are live (the runs and the work hold them).
         crate::barriers::record_textures(list, &to);
         buffers::record(list, &kept);
         crate::barriers::record_textures(list, &from);
         readbacks::record(list, &buffer_copies);
-    });
-    let Some(list) = list else {
+    };
+    let safe = || {
+        let mut shared = true;
+        for (_, texture) in &kept {
+            texture.for_each_layout(|_, layout| shared &= crate::barriers::shared_layout(layout));
+        }
+        shared && crate::barriers::compute_scope(&[], &to) && crate::barriers::compute_scope(&[], &from)
+    };
+    let Some(list) = last.record_behind(safe, record) else {
         buffers::not_recorded(&kept);
         readbacks::not_recorded(&buffer_copies);
         return None;

@@ -52,7 +52,7 @@ fn open() -> Option<Trace> {
 fn summary_event(name: &str) -> bool {
     matches!(name, "present" | "queued" | "received" | "ready" | "dxgi" | "flip" | "ack" | "metered"
         | "inline_begin" | "inline_end" | "present_copy" | "idle_gap" | "tile_work" | "copy_bytes"
-        | "rt_plan" | "rt_dependency" | "rt_batch" | "gpu_phase" | "gpu_cal"
+        | "rt_plan" | "rt_dependency" | "rt_batch" | "gpu_phase" | "gpu_cal" | "native"
         | "present_gpu" | "cadence_full" | "display" | "refresh" | "display_error")
 }
 

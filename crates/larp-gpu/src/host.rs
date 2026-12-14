@@ -221,6 +221,7 @@ pub(crate) struct Host {
     pub(crate) device: ID3D12Device,
     /// The host queues, by `crate::queues::GRAPHICS` and `COMPUTE`.
     queues: [ID3D12CommandQueue; 2],
+    native: Option<native::Native>,
     /// Each queue's fence, signalled behind what goes to it.
     fences: [ID3D12Fence; 2],
     /// The last value signalled on each queue's fence, behind the
@@ -600,6 +601,7 @@ impl Spans {
 mod copy_stream;
 mod dependencies;
 mod access_graph;
+mod native;
 pub(crate) mod timeline;
 
 /// The copies `copies` in the order they were taken, as the copy
@@ -3029,6 +3031,7 @@ fn create() -> windows::core::Result<Host> {
         say_card(adapter.as_ref());
         tracing::info!("host device: D3D12 device made");
         Ok(Host {
+            native: native::Native::create(&device),
             device,
             queues: [queue, compute],
             fences: [fence, compute_fence],
@@ -3343,10 +3346,10 @@ fn refresh_cache_put(list_id: u64, epoch: u64, shadow: usize, address: usize, le
 }
 
 pub(crate) struct HostList {
-    pub(crate) list: ID3D12GraphicsCommandList,
+    pub(crate) list: native::Command<ID3D12GraphicsCommandList>,
     /// The same list as `ID3D12GraphicsCommandList7`, for its `Barrier`
     /// (`crate::barriers`): cast once when the list is made.
-    pub(crate) list7: ID3D12GraphicsCommandList7,
+    pub(crate) list7: native::Command<ID3D12GraphicsCommandList7>,
     /// Work for submission time, in recorded order.
     deferred: Mutex<Deferred>,
     /// Copies the list holds (`Deferred::copies_held`), each at the place
@@ -8288,6 +8291,7 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             crate::passes::watch(&list);
             let list7 = list.cast::<ID3D12GraphicsCommandList7>()?;
+            let (list, list7) = native::wrap(self, list, list7);
             Ok(HostList {
                 list,
                 list7,
@@ -9001,7 +9005,7 @@ impl Host {
         }
         // SAFETY: our queue and the copy queue's fence, at a value whose
         // signal is on the copy queue.
-        if let Err(e) = unsafe { self.queues[queue].Wait(&self.copy_fence, value) } {
+        if let Err(e) = unsafe { self.physical(queue).Wait(&self.copy_fence, value) } {
             fail(format_args!("a host queue could not be told to wait for the copy queue ({e})"));
         }
         COPY_WAITS[1].fetch_add(1, Ordering::Relaxed);
@@ -9505,7 +9509,7 @@ impl Host {
         let mut state = clock.state.lock().unwrap_or_else(|e| e.into_inner());
         state.sent[queue] += 1;
         // SAFETY: our queue and the clock's fence.
-        let _ = unsafe { self.queues[queue].Signal(&clock.fences[queue], state.sent[queue]) };
+        let _ = unsafe { self.physical(queue).Signal(&clock.fences[queue], state.sent[queue]) };
         if state.idle[queue].take().is_some() {
             if let Some((since, worked_then)) = state.none.take() {
                 let gap = since.elapsed().as_micros() as u64;
@@ -10829,7 +10833,7 @@ impl Host {
         }
         // SAFETY: our queue and the other queue's fence, at a value whose
         // signal is on that queue.
-        if let Err(e) = unsafe { self.queues[queue].Wait(&self.fences[crate::queues::other(queue)], value) } {
+        if let Err(e) = unsafe { self.physical(queue).Wait(&self.fences[crate::queues::other(queue)], value) } {
             fail(format_args!("a host queue could not be told to wait for the other ({e})"));
         }
         waited[queue] = value;
@@ -10854,8 +10858,8 @@ impl Host {
         let (mut card, mut ours) = (0, 0);
         // SAFETY: plain queries of our queue.
         unsafe {
-            self.queues[queue].GetClockCalibration(&mut card, &mut ours).ok()?;
-            Some((card, self.queues[queue].GetTimestampFrequency().ok()?))
+            self.physical(queue).GetClockCalibration(&mut card, &mut ours).ok()?;
+            Some((card, self.physical(queue).GetTimestampFrequency().ok()?))
         }
     }
 
@@ -10865,7 +10869,7 @@ impl Host {
         submitted[queue] += 1;
         let value = submitted[queue];
         // SAFETY: our queue and its fence.
-        unsafe { self.queues[queue].Signal(&self.fences[queue], value) }?;
+        unsafe { self.physical(queue).Signal(&self.fences[queue], value) }?;
         self.signalled[queue].store(value, Ordering::Release);
         timeline::push("signal", queue, [value, 0, 0, 0]);
         Ok(value)
@@ -10886,7 +10890,7 @@ impl Host {
         if !lists.is_empty() {
             crate::cardzones::sending(self, queue);
             // SAFETY: closed lists and our queue.
-            unsafe { self.queues[queue].ExecuteCommandLists(lists) };
+            unsafe { self.physical(queue).ExecuteCommandLists(lists) };
         }
         #[cfg(feature = "diagnostics")]
         {
@@ -10921,7 +10925,7 @@ impl Host {
         for &end in ends {
             crate::cardzones::sending(self, queue);
             // SAFETY: closed lists and our queue.
-            unsafe { self.queues[queue].ExecuteCommandLists(&lists[start..end]) };
+            unsafe { self.physical(queue).ExecuteCommandLists(&lists[start..end]) };
             marks.push(self.signal(submitted, queue)?);
             crate::queues::marked(queue);
             start = end;
@@ -11189,7 +11193,7 @@ impl Host {
         }
         // SAFETY: our queue and the relay's fence, at a value whose signal
         // is on the graphics queue.
-        if let Err(e) = unsafe { self.queues[crate::queues::COMPUTE].Wait(&fence, value) } {
+        if let Err(e) = unsafe { self.physical(crate::queues::COMPUTE).Wait(&fence, value) } {
             fail(format_args!("the compute queue could not be told to wait for the relay's fetch ({e})"));
         }
         crate::queues::waited(crate::queues::COMPUTE, crate::queues::WHY_FETCH);
@@ -11618,6 +11622,7 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::Submissions, 1);
         let mut lists: Vec<Option<ID3D12CommandList>> = Vec::with_capacity(2 * runs.len());
+        let mut alternative = native::Alternative::new(self, queue);
         // Where each run's lists start in `lists`.
         let mut firsts = Vec::with_capacity(runs.len());
         // Reuse the submitting thread's `Batch` capacity across submissions.
@@ -11780,6 +11785,7 @@ impl Host {
                 // Its title barriers run, in this order: the layouts they
                 // leave are the textures' from here.
                 list.layouts_submitted();
+                alternative.consider(list, lists.len(), false);
                 lists.push(list.list.cast().ok());
                 // Frame generation's colour without the interface: a copy this list recorded
                 // before the title's interface composite is the frame's (`crate::hudless`).
@@ -11798,6 +11804,9 @@ impl Host {
         // host texture's layouts are as the lists leave them.
         if !own {
             if let Some(behind) = crate::copyback::behind(self, runs, this_submission, &mut noted.moves) {
+                if let Some(last) = runs.last() {
+                    alternative.consider(last, lists.len(), true);
+                }
                 lists.push(Some(behind));
             }
         }
@@ -11968,6 +11977,7 @@ impl Host {
                 // thread queued it: the lists may read what any of them
                 // copies.
                 self.behind_copies(queue);
+                alternative.choose(self, queue, this_submission, &mut lists)?;
                 timeline::push("execute", queue, [this_submission, lists.len() as u64, ends.len() as u64, submitted[queue]]);
                 self.send_groups(&mut submitted, queue, &lists, &ends)
             });
@@ -12712,6 +12722,7 @@ impl HostList {
                 self.list.ResolveQueryData(heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, count + 1, back, 0);
             }
         }
+        self.end_native();
         // SAFETY: our list.
         if let Err(e) = unsafe { self.list.Close() } {
             fail(format_args!(
@@ -12741,6 +12752,7 @@ impl HostList {
     /// with nothing recorded since: it is opened, and holds nothing of what
     /// it held before.
     pub(crate) fn open(&self) {
+        self.clear_native();
         if let Err(e) = self.open_side(LEASE_LIST, &self.list) {
             fail(format_args!("a host command list did not reset ({e})"));
         }
@@ -12752,6 +12764,7 @@ impl HostList {
     /// allocators back. It stays closed and holds nothing to run
     /// ([`HostList::released`]) until it is opened again.
     pub(crate) fn release(&self) {
+        self.clear_native();
         self.clear();
         *self.leases.lock().unwrap_or_else(|e| e.into_inner()) = [None, None, None];
     }
@@ -13693,14 +13706,23 @@ impl HostList {
     /// submission this list ends (`record` fills it) and returns it closed.
     /// As for the prelude, the list is not executing: a host list is
     /// submitted again only once its last submission has run.
-    pub(crate) fn record_behind(&self, record: impl FnOnce(&ID3D12GraphicsCommandList)) -> Option<ID3D12CommandList> {
+    pub(crate) fn record_behind(
+        &self,
+        safe_on_compute: impl FnOnce() -> bool,
+        record: impl Fn(&ID3D12GraphicsCommandList),
+    ) -> Option<ID3D12CommandList> {
         let list = self.behind.get_or_init(|| host().and_then(|h| h.prelude_list())).as_ref()?;
         // SAFETY: as above; the caller records commands on live objects.
         let recorded = unsafe {
             self.open_side(LEASE_BEHIND, list).and_then(|()| {
-                crate::cardzones::layer(list, false, "layer: copies back behind the lists");
-                record(list);
-                crate::cardzones::layer_close(list);
+                self.compute_readbacks(safe_on_compute, |other| {
+                    crate::cardzones::layer_pair(list, other, false, "layer: copies back behind the lists");
+                    record(list);
+                    if let Some(other) = other {
+                        record(other);
+                    }
+                    crate::cardzones::layer_close_pair(list, other);
+                });
                 list.Close()
             })
         };
@@ -13945,7 +13967,7 @@ impl HostList {
                 D3D12_RESOURCE_STATE_COMMON,
                 D3D12_RESOURCE_STATE_COPY_DEST,
             )]);
-            self.list7.WriteBufferImmediate(zeros.len() as u32, zeros.as_ptr(), None);
+            self.list7.clear_budget(&zeros);
             self.list.ResourceBarrier(&[transition(
                 card,
                 D3D12_RESOURCE_STATE_COPY_DEST,

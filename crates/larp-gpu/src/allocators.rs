@@ -30,7 +30,12 @@ use windows::Win32::Graphics::Direct3D12::*;
 /// `crate::queues::COMPUTE_TYPE`) and for the copy queue's.
 pub(crate) const DIRECT: usize = 0;
 pub(crate) const COPY: usize = 1;
-const KINDS: [D3D12_COMMAND_LIST_TYPE; 2] = [D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_LIST_TYPE_COPY];
+pub(crate) const COMPUTE: usize = 2;
+const KINDS: [D3D12_COMMAND_LIST_TYPE; 3] = [
+    D3D12_COMMAND_LIST_TYPE_DIRECT,
+    D3D12_COMMAND_LIST_TYPE_COPY,
+    D3D12_COMMAND_LIST_TYPE_COMPUTE,
+];
 
 /// One allocator and what it is used for.
 struct Pooled {
@@ -104,12 +109,12 @@ fn lock(pooled: &Pooled) -> std::sync::MutexGuard<'_, State> {
     pooled.state.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Steady-state idle allocator caps by kind (`DIRECT`, `COPY`) and idle age limit.
-const IDLE_CAP: [usize; 2] = [24, 8];
+/// Steady-state idle allocator caps by kind (`DIRECT`, `COPY`, `COMPUTE`) and idle age limit.
+const IDLE_CAP: [usize; 3] = [24, 8, 8];
 const IDLE_MAX_MS: u64 = 30_000;
 
 /// Allocators reset, with no list recorded from them, by kind.
-static FREE: Mutex<[Vec<Arc<Pooled>>; 2]> = Mutex::new([Vec::new(), Vec::new()]);
+static FREE: Mutex<[Vec<Arc<Pooled>>; 3]> = Mutex::new([const { Vec::new() }; 3]);
 
 thread_local! {
     static RECORDER: u64 = {
@@ -195,7 +200,7 @@ pub(crate) fn trim_idle(now_ms: u64) {
 /// A thread's allocators for the frame, by kind.
 struct Taken {
     frame: u64,
-    by_kind: [Vec<Arc<Pooled>>; 2],
+    by_kind: [Vec<Arc<Pooled>>; 3],
 }
 
 fn drain_preserving_capacity<T>(items: &mut Vec<T>, mut consume: impl FnMut(T)) {
@@ -395,7 +400,7 @@ impl Drop for Taken {
 }
 
 thread_local! {
-    static TAKEN: RefCell<Taken> = const { RefCell::new(Taken { frame: 0, by_kind: [Vec::new(), Vec::new()] }) };
+    static TAKEN: RefCell<Taken> = const { RefCell::new(Taken { frame: 0, by_kind: [const { Vec::new() }; 3] }) };
 }
 
 /// Opens a list on an allocator of `kind` of this thread's (`with` resets a
