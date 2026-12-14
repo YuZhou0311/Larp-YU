@@ -75,6 +75,9 @@ $env:LARP_DSTORAGE_REUSE_MB = '512'
 $env:LARP_LIMIT_DRIVER_WORKERS = '1'
 $env:LARP_KEEP_RT_INDICES = '1'
 $env:LARP_OPT_RECORD_PRIORITY = '1'
+# Keep the FIFO consumer at the same priority as the recording workers.
+# Set LARP_SUBMIT_PRIORITY=0 before launching to retain the original priority.
+if ($null -eq $env:LARP_SUBMIT_PRIORITY) { $env:LARP_SUBMIT_PRIORITY = '1' }
 $env:LARP_ASYNC_FRAME_LOG = '1'
 $env:LARP_LOG = 'info'
 $env:NO_COLOR = '1'
