@@ -37,6 +37,7 @@ if ($budget -notmatch '^(default|[1-9][0-9]{0,6})$') { throw "Invalid stream_bud
 # A setting with an environment override is read-only in the menu. Keep
 # graphics and input choices in the user's files, including the RR switch.
 $originalPriority = $env:LARP_SUBMIT_PRIORITY -eq '0'
+$originalMips = $env:LARP_ASYNC_MIP_UPLOADS -eq '0'
 Get-ChildItem Env:LARP_* | ForEach-Object { Remove-Item -LiteralPath "Env:$($_.Name)" }
 $env:LARP_CACHE_DIR = Join-Path $here 'cache'
 $env:LARP_DATA_DIR = Join-Path $here 'data'
@@ -75,6 +76,8 @@ if ($NativeCompute) {
     # With more than five workers the title cannot keep its async contexts.
     $env:LARP_SUBRENDER_WORKERS = '5'
     $env:LARP_NATIVE_COMPUTE = '1'
+    # Only unpublished destinations and immutable sources can overlap.
+    if (!$originalMips) { $env:LARP_ASYNC_MIP_UPLOADS = '1' }
 }
 $env:LARP_DSTORAGE_WORKERS = '4'
 $env:LARP_DSTORAGE_REUSE_MB = '512'
