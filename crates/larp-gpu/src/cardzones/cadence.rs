@@ -50,7 +50,18 @@ impl Cadence {
         Some(Self { data: stamps(SLOTS as u32)?, hz, slots: Slots::default() })
     }
 
-    pub(crate) fn record(&mut self, list: &HostList, frame: u64, done: u64) -> Option<usize> {
+    pub(crate) fn record(
+        &mut self,
+        host: &crate::host::Host,
+        list: &HostList,
+        frame: u64,
+        done: u64,
+    ) -> Option<usize> {
+        // Phase traces already calibrate both queues as lists are sent.
+        // Keep this available for a light trace without per-pass timestamps.
+        if !phase::timeline() && frame % 32 == 1 {
+            phase::calibrate(host, crate::queues::GRAPHICS);
+        }
         let data = &self.data;
         self.slots.read(done, |index, value| {
             // SAFETY: the buffer remains mapped and owned, and this slot's

@@ -107,10 +107,16 @@ pub(super) fn clock(host: &crate::host::Host, queue: usize) -> u64 {
     {
         return query().map_or(0, |(clock, _)| clock);
     }
+    calibrate(host, queue)
+}
+
+/// GPU timestamp epochs are adapter-specific. To join with external
+/// telemetry, bound the wall time of this queue reading on both sides.
+pub(super) fn calibrate(host: &crate::host::Host, queue: usize) -> u64 {
     let now = || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
         .ok().and_then(|d| u64::try_from(d.as_nanos()).ok());
     let before = now();
-    let Some((clock, hz)) = query() else { return 0 };
+    let Some((clock, hz)) = host.queue_clock(queue) else { return 0 };
     if let (Some(lo), Some(hi)) = (before, now()) && lo <= hi && hz != 0 {
         crate::host::timeline::push("gpu_cal", queue, [clock, hz, lo, hi]);
     }

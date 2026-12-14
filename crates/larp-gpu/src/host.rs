@@ -17291,7 +17291,7 @@ impl Host {
                 crate::cardzones::layer_close(list);
             }
             let sample = if !p.uses_present_queue && slot.is_some() {
-                p.cadence.as_mut().and_then(|clock| clock.record(copy, frame, FINISHED.load(Ordering::Acquire)))
+                p.cadence.as_mut().and_then(|clock| clock.record(self, copy, frame, FINISHED.load(Ordering::Acquire)))
             } else {
                 None
             };
