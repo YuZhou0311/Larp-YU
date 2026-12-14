@@ -49,6 +49,14 @@ GzWalk 用相同的手柄路线走出门，靠在栏杆后退步、重新面向�
 
 ### 版本和回退
 
+#### Larp-test 独立 Release
+
+本机安装版的程序来自 `cc6eeebbb77f635033a4d0dcc13c9efbaa2a8c3f`，构建时设置 `LARP_BUILD=yu-graph-nv-release-20261214`，使用 `cargo build --locked --offline --release -p larp --bin larp`。本机 `bin\larp.exe` 的 SHA-256 为 `333B5F6B2BAF7EDB19857656C83934750CDE78BA6F81FFAB2F71B035B1692F1D`。上面的实机成绩来自此前的 Graph 测试程序。
+
+从仓库根目录运行 `powershell.exe -NoProfile -File tools\4k-graph\export-standalone.ps1 -Destination .\target\graph-launchers`，目标须为新目录。脚本仅导出启动文件和回放输入。独立版使用原有运行库、`bin\launch.ps1`、`game-dir.txt` 和 `options.ini`，另配本次构建的 `target\release\larp.exe` 和 `target\shader-replace` 到 `bin`。保留安装目录的 `data` 和 `cache`。两个 4K 入口为 `series-x.cmd` 和 `4K-Performance-Graph.cmd`，使用旧配置的入口为 `series-x-custom.cmd`。
+
+#### 和 Arc 并存的测试版
+
 运行 `D:\GTA\CNF\Larp-yu-4K\4K-Performance-Graph.cmd`。原入口 `4K-Performance-Arc.cmd` 及其可执行文件保持原样。两者使用同一份正常游戏数据和同一缓存目录。需要完全回退时用 Arc 入口，单独关图开关仍会保留新的资源租约逻辑。
 
 - Graph 可执行文件 SHA-256 为 `E7BE558CE68A994869E48E7C769800E54A52E65C7D0351F82216FC75556E2350`。
