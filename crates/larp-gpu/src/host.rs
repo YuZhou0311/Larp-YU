@@ -15528,6 +15528,7 @@ impl<T> PresentRetiring<T> {
 
 struct Presenter {
     swap_chain: IDXGISwapChain3,
+    cadence: Option<crate::cardzones::cadence::Cadence>,
     /// True when `swap_chain` was created on `Host::present_queue` (not Streamline
     /// and not `queues[GRAPHICS]`).
     uses_present_queue: bool,
@@ -15871,6 +15872,7 @@ mod flip {
             let dispatch_us = received.duration_since(job.queued).as_micros() as u64;
             let fence_us = ready.duration_since(received).as_micros() as u64;
             timeline::push("flip", timeline::CPU, [frame, interval.as_micros() as u64, dispatch_us, fence_us]);
+            crate::cardzones::cadence::display(&job.chain, frame);
             drop(job);
             if !ok {
                 // Stop accepting jobs before acknowledging this one. Otherwise
@@ -17249,6 +17251,11 @@ impl Host {
             if !p.uses_present_queue {
                 crate::cardzones::layer_close(list);
             }
+            let sample = if !p.uses_present_queue && slot.is_some() {
+                p.cadence.as_mut().and_then(|clock| clock.record(copy, frame, FINISHED.load(Ordering::Acquire)))
+            } else {
+                None
+            };
             copy.close();
             if p.uses_present_queue
                 && let Some(pq) = &self.present_queue
@@ -17401,6 +17408,7 @@ impl Host {
                     presented(p.swap_chain.Present(0, present_flags()));
                     timeline::push("inline_end", timeline::CPU, [frame, air, v2, 1]);
                     p.meter.frame(p.hwnd);
+                    crate::cardzones::cadence::display(&p.swap_chain, frame);
                 }
                 #[cfg(feature = "diagnostics")]
                 return Some(probe.is_some_and(|b| crate::capture::black(&b)));
@@ -17418,6 +17426,9 @@ impl Host {
                         self.execute_own(copy, &textures)
                     };
                     p.ahead[i].1 = flown;
+                    if let (Some(index), Some(clock)) = (sample, p.cadence.as_mut()) {
+                        clock.sent(index, frame, flown);
+                    }
                     (flown, fence)
                 }
                 None => {
@@ -17461,6 +17472,7 @@ impl Host {
                 }
             }
             p.meter.frame(p.hwnd);
+            crate::cardzones::cadence::display(&p.swap_chain, frame);
             #[cfg(feature = "diagnostics")]
             return Some(probe.is_some_and(|b| crate::capture::black(&b)));
             #[cfg(not(feature = "diagnostics"))]
@@ -17630,6 +17642,7 @@ impl Host {
             self.log_video_memory("right after the swap chain is made");
             Ok(Presenter {
                 swap_chain,
+                cadence: crate::cardzones::cadence::Cadence::new(self),
                 uses_present_queue,
                 flip: flip::Worker::new(),
                 width,

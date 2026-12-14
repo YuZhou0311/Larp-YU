@@ -46,13 +46,14 @@ fn open() -> Option<Trace> {
     Some(Trace { origin, sender, summary })
 }
 
-/// CPU-only cut of a frame. Includes the existing presentation pipeline
+/// Compact cut of a frame. Includes the existing presentation pipeline
 /// (inline or worker), fence observer, physical uploads and DXR build mix.
 /// Filter before clock reads and channel handoff, not on the writer.
 fn summary_event(name: &str) -> bool {
     matches!(name, "present" | "queued" | "received" | "ready" | "dxgi" | "flip" | "ack" | "metered"
         | "inline_begin" | "inline_end" | "present_copy" | "idle_gap" | "tile_work" | "copy_bytes"
-        | "rt_plan" | "rt_dependency" | "rt_batch")
+        | "rt_plan" | "rt_dependency" | "rt_batch" | "gpu_phase" | "gpu_cal"
+        | "present_gpu" | "cadence_full" | "display" | "refresh" | "display_error")
 }
 
 #[inline]
@@ -135,7 +136,9 @@ mod tests {
 
     #[test]
     fn summary_keeps_both_present_paths_without_per_list_traffic() {
-        for event in ["present", "queued", "flip", "inline_begin", "inline_end", "idle_gap", "rt_plan", "tile_work", "copy_bytes"] {
+        for event in ["present", "queued", "flip", "inline_begin", "inline_end", "idle_gap", "rt_plan",
+            "tile_work", "copy_bytes", "gpu_cal", "gpu_phase", "present_gpu", "display", "refresh",
+            "display_error", "cadence_full"] {
             assert!(summary_event(event));
         }
         for event in ["submit", "gpu", "signal", "execute", "sent", "wait"] {

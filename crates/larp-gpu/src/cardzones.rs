@@ -110,6 +110,9 @@ use windows::Win32::Graphics::Direct3D12::{
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 use windows::core::Interface;
 
+pub(crate) mod cadence;
+mod phase;
+
 /// The mark at the start of a list ([`own`]): what the title records before
 /// its first draw or dispatch there (clears, copies, barriers).
 pub(crate) const START: &str = "list start, before a draw or dispatch";
@@ -124,8 +127,7 @@ pub(crate) const AFTER_UPSCALER: &str = "the title's work behind its upscaler di
 /// Whether the card's time is summed by what ran (`LARP_CARD_TIMES`
 /// set and not 0).
 pub(crate) fn times() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LARP_CARD_TIMES").is_ok_and(|value| !value.is_empty() && value != "0"))
+    phase::mode() != phase::Mode::Off
 }
 
 /// Whether lists take timestamps at all in this run.
@@ -296,6 +298,15 @@ pub(crate) fn mark(list: &HostList, what: u64, name: impl FnOnce() -> Cow<'stati
     if !on() {
         return;
     }
+    if phase::mode() == phase::Mode::Phases {
+        named_mark(list, 0, || Cow::Borrowed(phase::WORK));
+    } else {
+        named_mark(list, what, name);
+    }
+}
+
+#[inline(always)]
+fn named_mark(list: &HostList, what: u64, name: impl FnOnce() -> Cow<'static, str>) {
     let scope = SCOPE.get();
     let key = (what ^ scope.map_or(0, |s| (s.as_ptr() as u64).rotate_left(32))) | 1;
     if list.zones.key.load(Ordering::Relaxed) != key {
@@ -306,7 +317,9 @@ pub(crate) fn mark(list: &HostList, what: u64, name: impl FnOnce() -> Cow<'stati
 /// [`mark`] for work of the layer's own, by its name.
 #[inline(always)]
 pub(crate) fn own(list: &HostList, name: &'static str) {
-    mark(list, name.as_ptr() as u64, || Cow::Borrowed(name));
+    if on() {
+        named_mark(list, name.as_ptr() as u64, || Cow::Borrowed(name));
+    }
 }
 
 /// A mark of `zones`, the marks of `list`, open.
@@ -363,7 +376,7 @@ fn close_on(list: &ID3D12GraphicsCommandList, zones: &OnList) {
     // One close in so many measures what the read-back takes: the same
     // read-back first, into the buffer's second half, and a timestamp
     // behind it. The read-back that counts then takes that timestamp too.
-    let probed = times() && PROBES.fetch_add(1, Ordering::Relaxed) % PROBE_EVERY == 0;
+    let probed = phase::mode() == phase::Mode::Programs && PROBES.fetch_add(1, Ordering::Relaxed) % PROBE_EVERY == 0;
     // SAFETY: an open list, its own heap and read-back buffer.
     unsafe {
         list.EndQuery(&stamps.heap, D3D12_QUERY_TYPE_TIMESTAMP, count);
@@ -686,7 +699,7 @@ impl Sending {
         static SUBMISSIONS: AtomicU64 = AtomicU64::new(0);
         Sending {
             submission: SUBMISSIONS.fetch_add(1, Ordering::Relaxed) + 1,
-            clock: host.queue_clock(queue).map_or(0, |(now, _)| now),
+            clock: phase::clock(host, queue),
             behind: WAITS[queue].swap(0, Ordering::Relaxed),
         }
     }
@@ -832,6 +845,9 @@ fn landed_on(queue: usize, zones: &OnList, sent: Sending) {
     let t = unsafe { std::slice::from_raw_parts(stamps.at, m.closed + usize::from(m.probed)) };
     if times() {
         sum(queue, &m.marks, t);
+        if phase::mode() == phase::Mode::Phases && crate::host::timeline::on() {
+            phase::spans(queue, sent.submission, &m.marks, t);
+        }
         // The list's end: its close, or behind the read-back a close that
         // measured it took first, so that the time to the next list holds
         // one read-back as any list's does.
