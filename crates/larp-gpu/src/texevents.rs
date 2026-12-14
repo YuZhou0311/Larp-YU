@@ -461,6 +461,10 @@ pub(crate) struct Hosted {
     /// not drained yet): a list of a submission before it may run before
     /// the copy ([`hold`]).
     sent: AtomicU64,
+    /// Only streamed (never loaded) mip generations opt in. Never reset
+    /// this bit on handle exchange or eviction from the resident store.
+    /// A descriptor may outlive the handle that caused its creation.
+    mip_exposed: Option<AtomicBool>,
     /// Copies into it queued and not drained yet.
     queued: std::sync::atomic::AtomicU32,
     /// Its entry left the registry (released, or replaced by a later event
@@ -474,7 +478,7 @@ pub(crate) struct Hosted {
     entries: std::sync::atomic::AtomicU32,
     /// The state each drain leaves it in, where every slot showing it reads
     /// it: the shader-read state ([`SHADER_READ`]); with a copy source too
-    /// for a loaded handle's texture ([`Hosted::for_loaded`]).
+    /// for a loaded or independently uploaded mip texture.
     rest: D3D12_RESOURCE_STATES,
     /// Diagnostics: the first title level from which every level's bytes
     /// were there at its last read that went into a copy
@@ -575,6 +579,7 @@ impl Hosted {
             kind,
             ready: AtomicBool::new(false),
             sent: AtomicU64::new(0),
+            mip_exposed: None,
             queued: Default::default(),
             left: AtomicBool::new(false),
             entries: Default::default(),
@@ -587,7 +592,27 @@ impl Hosted {
     /// For the levels of a mip handle's `shape` (`crate::mips`): described,
     /// not made yet. `None`: the description is no texture's.
     pub(crate) fn for_handle(shape: &Shape) -> Option<Arc<Hosted>> {
-        Hosted::make(shape, MIP_HANDLE).map(Arc::new)
+        let mut hosted = Hosted::make(shape, MIP_HANDLE)?;
+        if crate::host::host()?.independent_mips() {
+            hosted.mip_exposed = Some(AtomicBool::new(false));
+            // These textures have only SRVs. Keep retained levels readable
+            // by both shader and copy engines without a layout transition.
+            hosted.rest = D3D12_RESOURCE_STATES(SHADER_READ.0 | D3D12_RESOURCE_STATE_COPY_SOURCE.0);
+        }
+        Some(Arc::new(hosted))
+    }
+
+    /// Queried under the submission lock. A streamed generation is written
+    /// only before its first publication. Every view of it, even a dynamic
+    /// heap entry that Touch cannot name, goes through Maker::Slot.
+    pub(crate) fn mip_access(&self) -> MipAccess {
+        use std::sync::atomic::Ordering::Acquire;
+        match &self.mip_exposed {
+            None => MipAccess::Unknown,
+            Some(_) if self.sent.load(Relaxed) != 0 && self.ready() => MipAccess::ReadOnly,
+            Some(exposed) if self.sent.load(Relaxed) == 0 && !exposed.load(Acquire) => MipAccess::Private,
+            _ => MipAccess::Unknown,
+        }
     }
 
     /// For a loaded handle's texture of `shape` (`crate::mips`): as
@@ -631,6 +656,11 @@ impl Hosted {
     /// that asks while another makes it waits for that one's). `None`:
     /// the host had no memory for it, and has none at any later ask.
     pub(crate) fn texture(&self, by: Maker) -> Option<&ID3D12Resource> {
+        if matches!(by, Maker::Slot)
+            && let Some(exposed) = &self.mip_exposed
+        {
+            exposed.store(true, std::sync::atomic::Ordering::Release);
+        }
         get_or_init_serialized(&self.made, &self.make_lock, || {
                 let _zone = larp_tracy::zone!("texture events: a host texture for the placement");
                 let Some((texture, bytes)) = crate::resource::placed_host_texture(&self.title) else {
@@ -757,6 +787,13 @@ impl Hosted {
         let sent = self.sent.load(Relaxed);
         sent != 0 && crate::host::finished() + 1 >= sent
     }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum MipAccess {
+    Private,
+    ReadOnly,
+    Unknown,
 }
 
 impl Drop for Hosted {

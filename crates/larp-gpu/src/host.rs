@@ -9271,7 +9271,24 @@ impl Host {
             }
             Some(i)
         }
-        self.graphics_send(crate::queues::SEND_MIP_HANDLES, |_| false);
+        let route = if self.independent_mips() {
+            mip_order(ops.iter().map(|op| match op {
+                Op::Shows { hosted, .. } => MipUse::Show(hosted.mip_access()),
+                Op::Upload { into, .. } => MipUse::Write(into.mip_access()),
+                Op::Copy { from, into, .. } => MipUse::Copy(from.mip_access(), into.mip_access()),
+            }))
+        } else {
+            MipOrder::Wait
+        };
+        timeline::push("mip_route", crate::queues::GRAPHICS, [number, ops.len() as u64, route as u64, 0]);
+        if route == MipOrder::Wait {
+            self.graphics_send(crate::queues::SEND_MIP_HANDLES, |_| false);
+        } else {
+            // No older compute flight can name the destinations, and no
+            // transition touches a visible source. Keep the signal after
+            // this upload and the wait before all future compute readers.
+            self.sends_made.store(true, Ordering::Relaxed);
+        }
         let Some((lease, list)) = self.small_list() else {
             fail(format_args!("no host list for the mip handles' copies"));
         };
@@ -20193,6 +20210,44 @@ enum MipsStep {
     Copy { from: usize, into: usize },
 }
 
+impl Host {
+    pub(crate) fn independent_mips(&self) -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        self.native.is_some() && *ON.get_or_init(|| larp_core::switch::on("LARP_ASYNC_MIP_UPLOADS"))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MipOrder {
+    Wait,
+    Reuse,
+    Upload,
+}
+
+enum MipUse {
+    Show(crate::texevents::MipAccess),
+    Write(crate::texevents::MipAccess),
+    Copy(crate::texevents::MipAccess, crate::texevents::MipAccess),
+}
+
+/// All writes, including state changes at first publication, are private.
+/// The only public generations this batch may reference are immutable and
+/// remain in the combined shader-read and copy-source state throughout.
+fn mip_order(uses: impl IntoIterator<Item = MipUse>) -> MipOrder {
+    use crate::texevents::MipAccess::{Private, ReadOnly};
+    let mut route = MipOrder::Reuse;
+    for access in uses {
+        match access {
+            MipUse::Show(ReadOnly) => {}
+            MipUse::Show(Private) | MipUse::Write(Private) | MipUse::Copy(Private | ReadOnly, Private) => {
+                route = MipOrder::Upload;
+            }
+            _ => return MipOrder::Wait,
+        }
+    }
+    route
+}
+
 /// Per-texture wave usage tracker for [`emit_mips_waves`].
 #[derive(Clone, Copy)]
 struct MipsWaveSlot {
@@ -20263,7 +20318,9 @@ fn emit_mips_waves(
                     wave_steps.clear();
                     wave_gen += 1;
                 }
-                move_to(states, &mut barriers, from, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                if !states[from].contains(D3D12_RESOURCE_STATE_COPY_SOURCE) {
+                    move_to(states, &mut barriers, from, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                }
                 move_to(states, &mut barriers, into, D3D12_RESOURCE_STATE_COPY_DEST);
                 slots[from].mark(wave_gen, D3D12_RESOURCE_STATE_COPY_SOURCE);
                 slots[into].mark(wave_gen, D3D12_RESOURCE_STATE_COPY_DEST);
@@ -20273,5 +20330,48 @@ fn emit_mips_waves(
     }
     if !barriers.is_empty() || !wave_steps.is_empty() {
         on_wave(&barriers, &wave_steps);
+    }
+}
+
+#[cfg(test)]
+mod mip_order_tests {
+    use super::*;
+    use crate::texevents::MipAccess::{Private, ReadOnly, Unknown};
+    use MipUse::{Copy, Show, Write};
+
+    #[test]
+    fn unknown_or_exposed_writes_keep_the_whole_queue_wait() {
+        assert_eq!(mip_order([Show(ReadOnly)]), MipOrder::Reuse);
+        assert_eq!(mip_order([Show(Private)]), MipOrder::Upload);
+        assert_eq!(mip_order([Write(Private), Copy(ReadOnly, Private), Show(ReadOnly)]), MipOrder::Upload);
+        assert_eq!(mip_order([Write(Private), Copy(Private, Private)]), MipOrder::Upload);
+        for access in [
+            Write(Unknown), Write(ReadOnly), Show(Unknown),
+            Copy(Unknown, Private), Copy(ReadOnly, Unknown), Copy(Private, ReadOnly),
+        ] {
+            assert_eq!(mip_order([Show(ReadOnly), Write(Private), access]), MipOrder::Wait);
+        }
+    }
+
+    #[test]
+    fn shared_copy_sources_are_never_transitioned_even_across_waves() {
+        let read = D3D12_RESOURCE_STATE_COPY_SOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+            | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+        let dest = D3D12_RESOURCE_STATE_COPY_DEST;
+        let mut states = [read, dest, dest];
+        let mut waves = Vec::new();
+        let steps = [
+            MipsStep::Copy { from: 0, into: 1 },
+            MipsStep::Copy { from: 1, into: 2 },
+            MipsStep::Copy { from: 0, into: 2 },
+        ];
+        emit_mips_waves(&mut states, &steps, |barriers, indices| {
+            waves.push((barriers.to_vec(), indices.to_vec()));
+        });
+        assert_eq!(waves, vec![
+            (vec![], vec![0]),
+            (vec![(1, dest, D3D12_RESOURCE_STATE_COPY_SOURCE)], vec![1, 2]),
+        ]);
+        assert_eq!(states, [read, D3D12_RESOURCE_STATE_COPY_SOURCE, dest]);
     }
 }
