@@ -181,6 +181,15 @@ impl Pending {
         // are also kept resident unless opted out or Windows commit headroom is low.
         let compute = self.computes();
         let keep_drawn = !compute && keep_drawn_pipeline(&self.key);
+        // A state introduced by streaming can miss the original catalog.
+        // Retain a bounded number at creation instead of releasing the live
+        // object and loading its blob again when the first draw reaches it.
+        let late = !compute && !keep_drawn && self.base.is_none()
+            && !self.warmed.load(Ordering::Relaxed)
+            && self.asked.load(Ordering::Relaxed) == u64::MAX
+            && world_loaded() && !watch_keys().is_empty()
+            && keep_drawn_pipelines_enabled() && !DRAWN_COMMIT_LOW.load(Ordering::Relaxed)
+            && reserve_late(&LATE);
         // A quad mask variant is kept once made, under the same commit
         // guard as the drawn ones: the runs list a few hundred
         // (`super::created::note_quad`) and make them while the title is
@@ -190,7 +199,7 @@ impl Pending {
         let keep_quad = !compute && keeps_quad_variant(self.base.is_some(), DRAWN_COMMIT_LOW.load(Ordering::Relaxed));
         // The manifest maps the original creation key to a single blob. Do not
         // skip a variant for that blob or publish it under the original key.
-        let keep_resident = linked.is_some() || compute || keep_quad || keep_graphics_pipelines() || keep_drawn;
+        let keep_resident = linked.is_some() || compute || keep_quad || keep_graphics_pipelines() || keep_drawn || late;
         let warming = self.needs_blob_only(keep_resident);
         // A pipeline made only for its blob, whose blob the warm manifest
         // names and is on disk, is passed over without being described
@@ -253,7 +262,7 @@ impl Pending {
         if made.is_none() || !self.release_if_unasked(keep_resident) {
             let kept = if compute { &KEPT_COMPUTE } else { &KEPT_FOR_DRAWS };
             let prev = kept.fetch_add(u64::from(made.is_some()), Ordering::Relaxed);
-            if (keep_drawn || keep_quad) && made.is_some() && (prev + 1).is_multiple_of(DRAWN_COMMIT_CHECK_STRIDE) {
+            if (keep_drawn || keep_quad || late) && made.is_some() && (prev + 1).is_multiple_of(DRAWN_COMMIT_CHECK_STRIDE) {
                 refresh_drawn_commit_guard();
             }
             let _ = self.made.set(made);
@@ -559,8 +568,45 @@ fn keeps_quad_variant(is_quad_variant: bool, commit_low: bool) -> bool {
     is_quad_variant && !commit_low
 }
 
+// Optional startup hints contain creation keys only. All translation,
+// adapter/driver/PIX validation and low-commit policy still apply.
+fn parse_watch(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for s in text.split_ascii_whitespace().take(32) {
+        if s.len() == 32 && s.bytes().all(|c| c.is_ascii_hexdigit()) {
+            let key = s.to_ascii_lowercase();
+            if !out.contains(&key) { out.push(key); }
+        }
+    }
+    out
+}
+
+fn watch_keys() -> &'static [String] {
+    static KEYS: OnceLock<Vec<String>> = OnceLock::new();
+    KEYS.get_or_init(|| parse_watch(&std::env::var("LARP_PSO_PREFETCH").unwrap_or_default()))
+}
+
+static LATE: AtomicU64 = AtomicU64::new(0);
+
+fn reserve_late(counter: &AtomicU64) -> bool {
+    counter.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| (n < 96).then(|| n + 1)).is_ok()
+}
+
+#[test]
+fn bounded_prefetch_deduplicates_keys_and_stops_speculation() {
+    let key = "db0ab44e880ea1abbbee2aec504b34ff";
+    assert_eq!(parse_watch(&format!("{} invalid {} !", key.to_uppercase(), key)), [key]);
+    assert!(parse_watch(&"x".repeat(32)).is_empty());
+    assert_eq!(parse_watch(&(0..99).map(|i| format!("{i:032x} ")).collect::<String>()).len(), 32);
+    let counter = AtomicU64::new(0);
+    for _ in 0..96 { assert!(reserve_late(&counter)); }
+    assert!(!reserve_late(&counter));
+    assert_eq!(counter.load(Ordering::Relaxed), 96);
+}
+
 fn keep_drawn_pipeline(key: &str) -> bool {
-    keep_drawn_pipelines_enabled() && !DRAWN_COMMIT_LOW.load(Ordering::Relaxed) && drawn_before(key)
+    keep_drawn_pipelines_enabled() && !DRAWN_COMMIT_LOW.load(Ordering::Relaxed)
+        && (drawn_before(key) || watch_keys().iter().any(|k| k == key))
 }
 
 /// Sets the startup policy before any host pipelines are created.
@@ -1610,7 +1656,8 @@ fn queue(p: &Arc<Pending>) {
         return;
     }
     if super::skipped_shader(&p.shaders).is_none() && !p.shaders.is_empty() {
-        start(p, QUEUED);
+        let urgent = holding_input() && watch_keys().iter().any(|k| k == p.key());
+        start(p, if urgent { REQUESTED } else { QUEUED });
     }
 }
 
@@ -1812,6 +1859,14 @@ fn progress() {
                 let since = *empty_since.get_or_insert_with(Instant::now);
                 if hold && LISTED_QUEUED.load(Ordering::Relaxed) && since.elapsed() >= HOLD_EMPTY {
                     let preload = preload_mode(std::env::var("LARP_PRELOAD").ok().as_deref());
+                    for key in watch_keys() {
+                        let (listed, resident) = {
+                            let map = SHARED.lock().unwrap_or_else(|e| e.into_inner());
+                            let p = map.as_ref().and_then(|m| m.get(key));
+                            (p.is_some(), p.is_some_and(|p| matches!(p.made.get(), Some(Some(_)))))
+                        };
+                        tracing::info!(pso=%key, listed, resident, "pipelines: prefetched before input");
+                    }
                     if preload == Preload::Play {
                         crate::driver_workers::limit_after_preload();
                         HOLD.store(false, Ordering::Relaxed);
@@ -2295,7 +2350,15 @@ fn workers() -> bool {
                             // Cleared however `make` ends: no stale maker
                             // for a waiter to raise.
                             let _making = Making::new(&p.maker, worker_id(i));
-                            p.make();
+                            if world_loaded() && !watch_keys().is_empty() {
+                                super::blobs::in_play(|| p.make());
+                                if began.elapsed() >= Duration::from_millis(40) {
+                                    tracing::info!(pso=%p.key(), worker_ms=began.elapsed().as_millis() as u64,
+                                        late_kept=LATE.load(Ordering::Relaxed), "pipeline: slow worker in play");
+                                }
+                            } else {
+                                p.make();
+                            }
                         }
                         BUSY.fetch_sub(1, Ordering::Relaxed);
                         // Raised by a waiter: only the worker sets itself

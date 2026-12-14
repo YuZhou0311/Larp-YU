@@ -508,7 +508,8 @@ pub(crate) fn passed_over() -> bool {
 }
 
 /// Runs `f` counting the pipelines it creates as in play: made by a title
-/// thread that waited for them ([`super::make::wait_for`]).
+/// thread that waited for them ([`super::make::wait_for`]) or by a
+/// monitored worker after world load.
 pub(crate) fn in_play<R>(f: impl FnOnce() -> R) -> R {
     /// Puts the thread's earlier state back, also if `f` unwinds.
     struct Restore(bool);
