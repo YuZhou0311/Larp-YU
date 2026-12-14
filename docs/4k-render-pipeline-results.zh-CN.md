@@ -40,9 +40,9 @@ Series X，3840×2160 输出，DLSS Performance，RR F，FG 关，Reflex 关，3
 
 机位与时长有差异，作为参考，不能据此宣布稳定提速。新版本的确定性变化是移出常规统计写入、跳过无纹理时的空工作、细分停顿、补充设备移除检查和修复独立启动脚本。默认不启用未通过比较的队列和着色器变动。
 
-### 正式启动器
+### 当时的启动验证
 
-使用 [独立入口](../tools/4k-arc/4K-Performance-Arc.cmd) 和 [启动脚本](../tools/4k-arc/bin/launch-arc.ps1)。仓库中是本机脚本备份，运行时需保留本机套件目录结构与共享的游戏位置配置、运行库、原始数据和缓存。实际入口在 `D:\GTA\CNF\Larp-yu-4K\4K-Performance-Arc.cmd`。回退可直接使用同目录的 `4K-Performance-Stages.cmd`。两者共用用户游戏数据，独立日志和程序目录。回放复制用户数据到本次的独立目录。测试没有写入用户存档。
+本节记录历史测试。Arc 启动脚本可在提交 `58774edb` 的 `tools/4k-arc` 中查阅。回放使用独立数据副本。当前试玩入口见 [Series S 和 Series X](../tools/standalone)。
 
 * 默认只启用异步统计、现有七线程及既定画质配置。若需同步日志对照用 `-SyncReports`。启动器通过 .NET 计算 SHA-256，驱动识别会重试，缓存仍由原有的适配器、驱动和 PIX 身份校验。旧入口不改。
 * `-PrimeOnly` 首次准备成功。发现当前 Windows PowerShell 的批处理入口可能没有 Get-FileHash，原先尽管预热完成也写不出身份标记。修复后再次通过该入口准备 94,596 条管线，未写入的缓存项为 0，成功记录标记。程序 SHA-256 为 `7C74D1B005648CB4BB19525BDAE38474B0A52A2F7C0B24EB5D2FF0730B2A24D1`。回退版 SHA-256 为 `1B50B320D84062741B3227080A6C993C8AED174A9CA9828EC5880CE508BAB9C0`。

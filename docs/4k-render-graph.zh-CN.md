@@ -53,7 +53,7 @@ GzWalk 用相同的手柄路线走出门，靠在栏杆后退步、重新面向�
 
 本机安装版的程序来自 `cc6eeebbb77f635033a4d0dcc13c9efbaa2a8c3f`，构建时设置 `LARP_BUILD=yu-graph-nv-release-20261214`，使用 `cargo build --locked --offline --release -p larp --bin larp`。本机 `bin\larp.exe` 的 SHA-256 为 `333B5F6B2BAF7EDB19857656C83934750CDE78BA6F81FFAB2F71B035B1692F1D`。上面的实机成绩来自此前的 Graph 测试程序。
 
-从仓库根目录运行 `powershell.exe -NoProfile -File tools\4k-graph\export-standalone.ps1 -Destination .\target\graph-launchers`，目标须为新目录。脚本仅导出启动文件和回放输入。独立版使用原有运行库、`bin\launch.ps1`、`game-dir.txt` 和 `options.ini`，另配本次构建的 `target\release\larp.exe` 和 `target\shader-replace` 到 `bin`。保留安装目录的 `data` 和 `cache`。两个 4K 入口为 `series-x.cmd` 和 `4K-Performance-Graph.cmd`，使用旧配置的入口为 `series-x-custom.cmd`。
+当时的启动器及回放脚本保存在提交 `58774edb`。当前试玩包只使用 [Series S、Series X 两个启动文件](../tools/standalone)和同一份 `bin/launch.ps1`，由 F10 管理画质。
 
 #### 和 Arc 并存的测试版
 
@@ -63,11 +63,11 @@ GzWalk 用相同的手柄路线走出门，靠在栏杆后退步、重新面向�
 - GI 着色器 SHA-256 为 `A41F361F8A557D6723BA329FFA4DCE776BF413056CB629886CC10762C2A80F5A`。
 - Arc 可执行文件 SHA-256 为 `7C74D1B005648CB4BB19525BDAE38474B0A52A2F7C0B24EB5D2FF0730B2A24D1`。
 
-### 正式启动器
+### 当时的启动验证
 
-使用 [Graph 脚本](../tools/4k-graph/bin/launch-graph.ps1)执行 `-PrimeOnly`。本机预热队列 94,602 项，未写入的缓存为 0。随后 `-Replay` 运行 185 秒，手柄脚本 32 条指令，三个慢管线键在开放输入前均已驻留。确认加载 GI 着色器、四引导执行图、RR F 和 NIS 0.2，正常挂起，退出码 0。第 56 到 175 秒之间有 4,518 个完整呈现间隔，均帧 37.97，1% / 0.1% low 为 35.83 / 31.47。该路线仅用于启动验证，与专项成绩分开。日志位于套件目录的 `graph\runs\20261214-095143-688\play.log`。末尾挂起前约 34 ms 有一次无音频输出警告，Arc 挂起时也出现过，未经听感验证。
+使用 旧版 Graph 脚本执行 `-PrimeOnly`。本机预热队列 94,602 项，未写入的缓存为 0。随后 `-Replay` 运行 185 秒，手柄脚本 32 条指令，三个慢管线键在开放输入前均已驻留。确认加载 GI 着色器、四引导执行图、RR F 和 NIS 0.2，正常挂起，退出码 0。第 56 到 175 秒之间有 4,518 个完整呈现间隔，均帧 37.97，1% / 0.1% low 为 35.83 / 31.47。该路线仅用于启动验证，与专项成绩分开。日志位于套件目录的 `graph\runs\20261214-095143-688\play.log`。末尾挂起前约 34 ms 有一次无音频输出警告，Arc 挂起时也出现过，未经听感验证。
 
-回放结束后收紧了验证条件。用 [PowerShell 回归脚本](../tools/4k-graph/test-replay.ps1)加参数 `-Run` 和回放目录即可复验。它只读原日志，在临时文件里改变 RR 预设、删除图或光照标记、改变输入尺寸、删除锐化、退出、呈现或输入记录、注入 SR 回退。旧版只检查输入、分辨率、RR 和时间覆盖，无法识别部分错误配置。
+回放结束后收紧了验证条件。用 当时的 PowerShell 回归脚本加参数 `-Run` 和回放目录即可复验。它只读原日志，在临时文件里改变 RR 预设、删除图或光照标记、改变输入尺寸、删除锐化、退出、呈现或输入记录、注入 SR 回退。旧版只检查输入、分辨率、RR 和时间覆盖，无法识别部分错误配置。
 
 ## 运行时路径
 

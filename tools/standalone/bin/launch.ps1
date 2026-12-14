@@ -1,0 +1,102 @@
+# Both console modes share the same copy of the game settings, saves and cache.
+param([switch]$SeriesS, [switch]$Intro)
+$ErrorActionPreference = 'Stop'
+$bin = $PSScriptRoot
+$here = Split-Path -Parent $bin
+$exe = Join-Path $bin 'larp.exe'
+$console = if ($SeriesS) { 'series-s' } else { 'series-x' }
+$gameFile = Join-Path $here 'game-dir.txt'
+if (!(Test-Path -LiteralPath $gameFile -PathType Leaf)) { throw "Put the game folder in $gameFile" }
+$gameDir = ([string](Get-Content -LiteralPath $gameFile -Encoding UTF8 -TotalCount 1)).Trim().Trim('"')
+if (!$gameDir) { throw "Put the game folder in $gameFile" }
+$title = Join-Path $gameDir 'game_scarlett_master.exe'
+if (!(Test-Path -LiteralPath $title -PathType Leaf)) { throw "Check the folder in $gameFile. Missing $title" }
+if (!(Test-Path -LiteralPath $exe -PathType Leaf)) { throw "Missing $exe" }
+
+# An old options.ini may contain frame_rate. F10 owns this value now.
+$budget = 'default'
+$ini = Join-Path $here 'options.ini'
+if (Test-Path -LiteralPath $ini) {
+    foreach ($line in Get-Content -LiteralPath $ini) {
+        if ($line -match '^\s*stream_budget\s*=\s*([^;#\s]+)\s*(?:[;#].*)?$') {
+            $budget = $Matches[1]
+        }
+    }
+}
+if ($budget -notmatch '^(default|[1-9][0-9]{0,6})$') { throw "Invalid stream_budget in $ini" }
+
+# A setting with an environment override is read-only in the menu. Keep
+# graphics and input choices in the user's files, including the RR switch.
+Get-ChildItem Env:LARP_* | ForEach-Object { Remove-Item -LiteralPath "Env:$($_.Name)" }
+$env:LARP_CACHE_DIR = Join-Path $here 'cache'
+$env:LARP_DATA_DIR = Join-Path $here 'data'
+$env:LARP_DLSS_PATH = Join-Path $bin 'dlss'
+$env:LARP_FSR_PATH = Join-Path $bin 'fsr'
+$env:LARP_TRAINER = '1'
+$env:LARP_BORDERLESS_EXACT = '1'
+$env:LARP_RENDER_GRAPH = '1'
+$env:LARP_STATIC_VIEW_METADATA = '0'
+$env:LARP_HIGH_GRAPHICS_QUEUE = '1'
+# Async presentation needs a period. Use the maximum base rate in the
+# menu so all three in-game caps work. Generated frames bypass this limit.
+$env:LARP_ASYNC_PRESENT = '1'
+$env:LARP_PRESENT_FPS = '60'
+$env:LARP_FG_PRESENT_QUEUE = '0'
+$env:LARP_SUBRENDER_WORKERS = '7'
+$env:LARP_DSTORAGE_WORKERS = '4'
+$env:LARP_DSTORAGE_REUSE_MB = '512'
+$env:LARP_LIMIT_DRIVER_WORKERS = '1'
+$env:LARP_KEEP_RT_INDICES = '1'
+$env:LARP_OPT_RECORD_PRIORITY = '1'
+$env:LARP_ASYNC_FRAME_LOG = '1'
+$env:LARP_LOG = 'info'
+$env:NO_COLOR = '1'
+
+$logs = Join-Path $here 'logs'
+New-Item -ItemType Directory -Force -Path $env:LARP_CACHE_DIR,$env:LARP_DATA_DIR,$logs | Out-Null
+$log = Join-Path $logs 'play.log'
+$output = Join-Path $logs 'stdout.log'
+$hintFile = Join-Path $logs 'slow-pipelines.txt'
+$known = @(
+    '79153f6951be40339dae8f529cd3aaa8'
+    '94241a429ad60a5202af3674646a91c6'
+    'c0c655eeb77a8d1241754cb88d1acfe0'
+)
+$recent = @()
+if (Test-Path -LiteralPath $hintFile) {
+    $recent = @(Get-Content -LiteralPath $hintFile -TotalCount 32 -ErrorAction SilentlyContinue |
+        Where-Object { $_ -cmatch '^[a-f0-9]{32}$' })
+}
+$env:LARP_PSO_PREFETCH = (@($known + $recent | Select-Object -Unique -First 32) -join ' ')
+
+$arguments = @('run', ('"' + $title + '"'), '--execute', '--console', $console)
+if ($budget -ne 'default') { $arguments += @('--stream-budget', $budget) }
+$arguments += '--'
+if (!$Intro) { $arguments += '-skipToIIS' }
+Write-Host "$console | F10 Settings | F9 Performance"
+Write-Host "Log $log"
+$p = Start-Process -FilePath $exe -WorkingDirectory $here -ArgumentList $arguments -NoNewWindow -PassThru -RedirectStandardOutput $output -RedirectStandardError $log
+$null = $p.Handle
+$until = $p.StartTime.AddSeconds(120)
+while (!$p.WaitForExit(700) -and (Get-Date) -lt $until) {
+    if (Select-String -LiteralPath $log -SimpleMatch 'every queued one is made' -Quiet -ErrorAction SilentlyContinue) {
+        try { $p.PriorityClass = 'AboveNormal' } catch { Write-Warning $_.Exception.Message }
+        break
+    }
+}
+$p.WaitForExit()
+$rc = $p.ExitCode
+if ($rc -eq 0) {
+    try {
+        $slow = @(foreach ($line in [IO.File]::ReadLines($log)) {
+            if ($line -match 'pipeline: (?:slow worker in play|a draw or dispatch waited for its pipeline in play).*?\bpso=([a-f0-9]{32})\b') {
+                $Matches[1]
+            }
+        })
+        if ($slow.Count) {
+            [Array]::Reverse($slow)
+            $slow + $recent | Select-Object -Unique -First 32 | Set-Content -LiteralPath $hintFile -Encoding ASCII
+        }
+    } catch { Write-Warning "Could not save pipeline hints. $($_.Exception.Message)" }
+}
+exit $rc
