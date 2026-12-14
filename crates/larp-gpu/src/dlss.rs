@@ -2082,156 +2082,149 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         let prepared_sharpen = crate::sharpen::prepare(list, out, hdr);
         let dlss_out = prepared_sharpen.as_ref().map_or(out, crate::sharpen::Prepared::target);
 
-        let mut rr_converted = false;
-        let mut evaluated_rr = false;
+        let guides = crate::rr::gather(list, render, title_render, named[1] as usize, ctx.flags, color_res.as_ref());
+        let rr_converted = guides.as_ref().is_some_and(|g| g.convert.is_some());
         let mut used_reset = reset;
-        // OM records title resource identities. The translated host depth pointer is a different object.
-        if let Some(guides) = crate::rr::gather(list, render, title_render, named[1] as usize, ctx.flags, color_res.as_ref()) {
-            rr_converted = guides.converted;
-            let (rr_feature, made_rr) = ensure_rr_feature(ngx, ctx, raw, render, wanted_render, upscale, auto_exposure, guides.packed);
-            if let Some(rr_feature) = rr_feature {
+        let ok = crate::render_graph::run(list, state, guides.as_ref(), prepared_sharpen, out, hdr, |state| {
+            let mut evaluated_rr = false;
+            // OM records title resource identities. The translated host depth pointer is a different object.
+            if let Some(guides) = guides.as_ref() {
+                let (rr_feature, made_rr) = ensure_rr_feature(ngx, ctx, raw, render, wanted_render, upscale, auto_exposure, guides.packed);
+                if let Some(rr_feature) = rr_feature {
+                    crate::cardzones::own(list, CARD_UPSCALING);
+                    let map = Map { params: rr_feature.params as *mut Params, layout: ngx.layout };
+                    let rr_reset = reset || crate::rr::switching(true);
+                    let wtv = guides.view.map(|v| v.world_to_view);
+                    let vtc = view_to_clip(planes, fov, render[0] as f32 / render[1].max(1) as f32, depth_inverted);
+                    let (result, rr_reset) = {
+                        let _held = lock();
+                        if rr_feature.history.skipped(dispatch) && !rr_reset {
+                            static SAID: AtomicU64 = AtomicU64::new(0);
+                            if SAID.fetch_add(1, Relaxed) < 3 {
+                                tracing::info!(
+                                    dispatch,
+                                    "DLSS: RR history restarted, the upscaler did not get the dispatch before this one (said 3 times at most)"
+                                );
+                            }
+                        }
+                        let rr_reset = rr_feature.history.needs_reset(dispatch, rr_reset);
+                        set_eval_common(&map, color, dlss_out, depth, vectors, exposure, jitter, scale, render, frame_ms, pre_exposure, rr_reset);
+                        map.set_resource(c"DLSS.Input.DiffuseAlbedo", guides.albedo.as_raw());
+                        map.set_resource(c"DLSS.Input.SpecularAlbedo", guides.specular.as_raw());
+                        map.set_resource(c"GBuffer.Normals", guides.normals.as_raw());
+                        map.set_resource(c"GBuffer.Roughness", guides.roughness.as_ref().map_or(std::ptr::null_mut(), Interface::as_raw));
+                        map.set_resource(c"DLSSD.SpecularHitDistance", guides.hit.as_ref().map_or(std::ptr::null_mut(), Interface::as_raw));
+                        map.set_resource(c"DLSS.Input.Bias.Current.Color.Mask", guides.reactive.as_ref().map_or(std::ptr::null_mut(), Interface::as_raw));
+                        map.set_resource(c"GBuffer.SpecularMvec", guides.specular_mv.as_ref().map_or(std::ptr::null_mut(), Interface::as_raw));
+                        map.set_pointer(c"WorldToViewMatrix", wtv.as_ref().map_or(std::ptr::null(), |m| m.as_ptr().cast()));
+                        map.set_pointer(c"ViewToClipMatrix", vtc.as_ref().map_or(std::ptr::null(), |m| m.as_ptr().cast()));
+                        // SAFETY: open host list, live RR feature and parameter map.
+                        let result = unsafe { (ngx.evaluate)(raw, rr_feature.handle as *const c_void, map.params, std::ptr::null()) };
+                        rr_feature.history.evaluated(dispatch, result);
+                        (result, rr_reset)
+                    };
+                    state.after_foreign(list);
+                    list.hold(Box::new(rr_feature));
+                    if succeeded(result) {
+                        let idle_sr = ctx.feature.lock().unwrap_or_else(|e| e.into_inner()).take();
+                        drop(idle_sr);
+                        crate::rr::took(true);
+                        crate::rr::eval_succeeded();
+                        EVALUATED.fetch_add(1, Relaxed);
+                        RESETS.fetch_add(u64::from(rr_reset), Relaxed);
+                        used_reset = rr_reset;
+                        code = FFX_OK;
+                        evaluated_rr = true;
+                    } else {
+                        crate::rr::eval_failed(result);
+                    }
+                } else if made_rr {
+                    state.after_foreign(list);
+                }
+            }
+
+            if !evaluated_rr {
+                if !crate::rr::asked() {
+                    let idle_rr = ctx.rr_feature.lock().unwrap_or_else(|e| e.into_inner()).take();
+                    drop(idle_rr);
+                }
+                let (feature, made_here) = ensure_sr_feature(ngx, ctx, raw, render, wanted_render, upscale, auto_exposure);
+                let Some(feature) = feature else {
+                    if made_here || rr_converted {
+                        state.after_foreign(list);
+                        crate::cardzones::own(list, crate::cardzones::AFTER_UPSCALER);
+                    }
+                    return false;
+                };
                 crate::cardzones::own(list, CARD_UPSCALING);
-                let map = Map { params: rr_feature.params as *mut Params, layout: ngx.layout };
-                let rr_reset = reset || crate::rr::switching(true);
-                let wtv = guides.view.map(|v| v.world_to_view);
-                let vtc = view_to_clip(planes, fov, render[0] as f32 / render[1].max(1) as f32, depth_inverted);
-                let (result, rr_reset) = {
+                let map = Map { params: feature.params as *mut Params, layout: ngx.layout };
+                let use_masks = want_bias_mask() && !BIAS_MASK_REFUSED.load(Relaxed);
+                let bias_ptr = if use_masks {
+                    reactive_res
+                        .or(transparency_res)
+                        .map_or(std::ptr::null_mut(), ID3D12Resource::as_raw)
+                } else {
+                    std::ptr::null_mut()
+                };
+                let transp_ptr = if use_masks {
+                    transparency_res
+                        .map(ID3D12Resource::as_raw)
+                        .filter(|&p| p != bias_ptr)
+                        .unwrap_or(std::ptr::null_mut())
+                } else {
+                    std::ptr::null_mut()
+                };
+                let sr_reset = reset || crate::rr::switching(false);
+                let (result, sr_reset) = {
                     let _held = lock();
-                    if rr_feature.history.skipped(dispatch) && !rr_reset {
+                    if feature.history.skipped(dispatch) && !sr_reset {
+                        // Said for the first few: a release build counts resets nowhere else.
                         static SAID: AtomicU64 = AtomicU64::new(0);
                         if SAID.fetch_add(1, Relaxed) < 3 {
                             tracing::info!(
                                 dispatch,
-                                "DLSS: RR history restarted, the upscaler did not get the dispatch before this one (said 3 times at most)"
+                                "DLSS: history restarted, the upscaler did not get the dispatch before this one (said 3 times at most)"
                             );
                         }
                     }
-                    let rr_reset = rr_feature.history.needs_reset(dispatch, rr_reset);
-                    set_eval_common(&map, color, dlss_out, depth, vectors, exposure, jitter, scale, render, frame_ms, pre_exposure, rr_reset);
-                    map.set_resource(c"DLSS.Input.DiffuseAlbedo", guides.albedo.as_raw());
-                    map.set_resource(c"DLSS.Input.SpecularAlbedo", guides.specular.as_raw());
-                    map.set_resource(c"GBuffer.Normals", guides.normals.as_raw());
-                    map.set_resource(c"GBuffer.Roughness", guides.roughness.as_ref().map_or(std::ptr::null_mut(), Interface::as_raw));
-                    map.set_resource(c"DLSSD.SpecularHitDistance", guides.hit.as_ref().map_or(std::ptr::null_mut(), Interface::as_raw));
-                    map.set_resource(c"DLSS.Input.Bias.Current.Color.Mask", guides.reactive.as_ref().map_or(std::ptr::null_mut(), Interface::as_raw));
-                    map.set_resource(c"GBuffer.SpecularMvec", guides.specular_mv.as_ref().map_or(std::ptr::null_mut(), Interface::as_raw));
-                    map.set_pointer(c"WorldToViewMatrix", wtv.as_ref().map_or(std::ptr::null(), |m| m.as_ptr().cast()));
-                    map.set_pointer(c"ViewToClipMatrix", vtc.as_ref().map_or(std::ptr::null(), |m| m.as_ptr().cast()));
-                    // SAFETY: open host list, live RR feature and parameter map.
-                    let result = unsafe { (ngx.evaluate)(raw, rr_feature.handle as *const c_void, map.params, std::ptr::null()) };
-                    rr_feature.history.evaluated(dispatch, result);
-                    (result, rr_reset)
+                    let sr_reset = feature.history.needs_reset(dispatch, sr_reset);
+                    set_eval_common(&map, color, dlss_out, depth, vectors, exposure, jitter, scale, render, frame_ms, pre_exposure, sr_reset);
+                    map.set_resource(c"DLSS.Input.Bias.Current.Color.Mask", bias_ptr);
+                    map.set_u32(c"DLSS.Input.Bias.Current.Color.SubrectBase.X", 0);
+                    map.set_u32(c"DLSS.Input.Bias.Current.Color.SubrectBase.Y", 0);
+                    map.set_resource(c"TransparencyMask", transp_ptr);
+                    // SAFETY: an open host list, a live feature and its map.
+                    let mut result = unsafe { (ngx.evaluate)(raw, feature.handle as *const c_void, map.params, std::ptr::null()) };
+                    if !succeeded(result) && (!bias_ptr.is_null() || !transp_ptr.is_null()) {
+                        tracing::warn!(
+                            result = %result_text(result),
+                            "DLSS: evaluation rejected reactive/transparency mask; disabling bias mask and retrying"
+                        );
+                        BIAS_MASK_REFUSED.store(true, Relaxed);
+                        map.set_resource(c"DLSS.Input.Bias.Current.Color.Mask", std::ptr::null_mut());
+                        map.set_resource(c"TransparencyMask", std::ptr::null_mut());
+                        // SAFETY: retry without optional masks on the same live feature.
+                        result = unsafe { (ngx.evaluate)(raw, feature.handle as *const c_void, map.params, std::ptr::null()) };
+                    }
+                    feature.history.evaluated(dispatch, result);
+                    (result, sr_reset)
                 };
                 state.after_foreign(list);
-                list.hold(Box::new(rr_feature));
+                list.hold(Box::new(feature));
                 if succeeded(result) {
-                    let idle_sr = ctx.feature.lock().unwrap_or_else(|e| e.into_inner()).take();
-                    drop(idle_sr);
-                    crate::rr::took(true);
-                    crate::rr::eval_succeeded();
+                    crate::rr::took(false);
                     EVALUATED.fetch_add(1, Relaxed);
-                    RESETS.fetch_add(u64::from(rr_reset), Relaxed);
-                    used_reset = rr_reset;
+                    RESETS.fetch_add(u64::from(sr_reset), Relaxed);
+                    used_reset = sr_reset;
                     code = FFX_OK;
-                    evaluated_rr = true;
                 } else {
-                    crate::rr::eval_failed(result);
+                    once_failed("evaluating", result);
                 }
-            } else if made_rr {
-                state.after_foreign(list);
             }
-        }
 
-        if !evaluated_rr {
-            if !crate::rr::asked() {
-                let idle_rr = ctx.rr_feature.lock().unwrap_or_else(|e| e.into_inner()).take();
-                drop(idle_rr);
-            }
-            let (feature, made_here) = ensure_sr_feature(ngx, ctx, raw, render, wanted_render, upscale, auto_exposure);
-            let Some(feature) = feature else {
-                if let Some(prepared) = prepared_sharpen {
-                    prepared.abort(list);
-                }
-                restore_barriers(list);
-                if made_here || rr_converted {
-                    state.after_foreign(list);
-                    crate::cardzones::own(list, crate::cardzones::AFTER_UPSCALER);
-                }
-                crate::rr::gbuffer::advance_dispatch_epoch();
-                return;
-            };
-            crate::cardzones::own(list, CARD_UPSCALING);
-            let map = Map { params: feature.params as *mut Params, layout: ngx.layout };
-            let use_masks = want_bias_mask() && !BIAS_MASK_REFUSED.load(Relaxed);
-            let bias_ptr = if use_masks {
-                reactive_res
-                    .or(transparency_res)
-                    .map_or(std::ptr::null_mut(), ID3D12Resource::as_raw)
-            } else {
-                std::ptr::null_mut()
-            };
-            let transp_ptr = if use_masks {
-                transparency_res
-                    .map(ID3D12Resource::as_raw)
-                    .filter(|&p| p != bias_ptr)
-                    .unwrap_or(std::ptr::null_mut())
-            } else {
-                std::ptr::null_mut()
-            };
-            let sr_reset = reset || crate::rr::switching(false);
-            let (result, sr_reset) = {
-                let _held = lock();
-                if feature.history.skipped(dispatch) && !sr_reset {
-                    // Said for the first few: a release build counts resets nowhere else.
-                    static SAID: AtomicU64 = AtomicU64::new(0);
-                    if SAID.fetch_add(1, Relaxed) < 3 {
-                        tracing::info!(
-                            dispatch,
-                            "DLSS: history restarted, the upscaler did not get the dispatch before this one (said 3 times at most)"
-                        );
-                    }
-                }
-                let sr_reset = feature.history.needs_reset(dispatch, sr_reset);
-                set_eval_common(&map, color, dlss_out, depth, vectors, exposure, jitter, scale, render, frame_ms, pre_exposure, sr_reset);
-                map.set_resource(c"DLSS.Input.Bias.Current.Color.Mask", bias_ptr);
-                map.set_u32(c"DLSS.Input.Bias.Current.Color.SubrectBase.X", 0);
-                map.set_u32(c"DLSS.Input.Bias.Current.Color.SubrectBase.Y", 0);
-                map.set_resource(c"TransparencyMask", transp_ptr);
-                // SAFETY: an open host list, a live feature and its map.
-                let mut result = unsafe { (ngx.evaluate)(raw, feature.handle as *const c_void, map.params, std::ptr::null()) };
-                if !succeeded(result) && (!bias_ptr.is_null() || !transp_ptr.is_null()) {
-                    tracing::warn!(
-                        result = %result_text(result),
-                        "DLSS: evaluation rejected reactive/transparency mask; disabling bias mask and retrying"
-                    );
-                    BIAS_MASK_REFUSED.store(true, Relaxed);
-                    map.set_resource(c"DLSS.Input.Bias.Current.Color.Mask", std::ptr::null_mut());
-                    map.set_resource(c"TransparencyMask", std::ptr::null_mut());
-                    // SAFETY: retry without optional masks on the same live feature.
-                    result = unsafe { (ngx.evaluate)(raw, feature.handle as *const c_void, map.params, std::ptr::null()) };
-                }
-                feature.history.evaluated(dispatch, result);
-                (result, sr_reset)
-            };
-            state.after_foreign(list);
-            list.hold(Box::new(feature));
-            if succeeded(result) {
-                crate::rr::took(false);
-                EVALUATED.fetch_add(1, Relaxed);
-                RESETS.fetch_add(u64::from(sr_reset), Relaxed);
-                used_reset = sr_reset;
-                code = FFX_OK;
-            } else {
-                once_failed("evaluating", result);
-            }
-        }
-
-        if code == FFX_OK {
-            if let Some(prepared) = prepared_sharpen {
-                prepared.sharpen(list, state, out);
-            } else {
-                crate::sharpen::note_dlss(hdr);
-            }
+            code == FFX_OK
+        });
+        if ok {
             restore_barriers(list);
             // The frame's depth, motion vectors and camera, for the frame
             // generated at its present.
@@ -2254,9 +2247,6 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 },
             );
         } else {
-            if let Some(prepared) = prepared_sharpen {
-                prepared.abort(list);
-            }
             restore_barriers(list);
         }
         crate::rr::gbuffer::advance_dispatch_epoch();

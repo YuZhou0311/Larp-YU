@@ -8786,19 +8786,34 @@ impl Host {
             (c.to.as_raw() as usize, c.from.as_raw() as usize, c.at, c.offset, c.len, c.class as usize)
         };
         let mut runs = copy_stream::prepare(copies.len(), info, || copy_runs(copies));
-        let count = runs.len();
+        let versions = if opt && runs.len() > 1 && crate::render_graph::enabled() {
+            copy_stream::versions(copies.len(), info)
+        } else {
+            None
+        };
+        let count = if versions.is_some() { 1 } else { runs.len() };
         if count == 0 {
             return;
         }
         let mut emit_run = |list: &ID3D12GraphicsCommandList, k: usize, local: &mut [u64; 2 * COPY_CLASSES]| {
-            runs.emit(k, info, opt, |i, len| {
+            let mut emit = |i: usize, skip: u64, len: u64| {
                 let c = &copies[i];
                 // SAFETY: the list is open and the caller keeps both buffers alive.
                 // Emission joins only contiguous ranges in the same pair of buffers.
-                unsafe { list.CopyBufferRegion(c.to, c.at, c.from, c.offset, len) };
+                unsafe { list.CopyBufferRegion(c.to, c.at + skip, c.from, c.offset + skip, len) };
                 local[2 * c.class as usize] += 1;
                 local[2 * c.class as usize + 1] += len;
-            });
+            };
+            if let Some(spans) = &versions {
+                static COMPILED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                let batch = COMPILED.fetch_add(1, Ordering::Relaxed) + 1;
+                if batch.is_power_of_two() {
+                    tracing::info!(batch, original=copies.len(), spans=spans.len(), removed=runs.len()-1, "render graph: versioned COPY export");
+                }
+                for span in spans { emit(span.index, span.skip, span.bytes); }
+            } else {
+                runs.emit(k, info, opt, |i, len| emit(i, 0, len));
+            }
         };
         let mut first_list: Option<Small> = None;
         if opt && count > 1 {

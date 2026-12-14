@@ -5,14 +5,13 @@
 //! - Normals + packed roughness (`RGBA16F`, `oct24` decoded + normalized, `1 - gloss`)
 //! - Optional hit distance (`R16F`, resampled from half-res reflection hit distance)
 
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::OnceLock;
+use crate::render_graph::{Lease, Pool};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
 use super::{Map, Normals, Roughness, Specular};
-use crate::barriers::{record_textures, srv_to_uav_around};
 use crate::host::HostList;
 
 pub(super) const NOV: f32 = 0.5;
@@ -272,6 +271,7 @@ pub(super) fn view_format(input: &Input<'_>) -> DXGI_FORMAT {
 struct Targets {
     size: [u32; 2],
     textures: Outputs,
+    views: Views,
 }
 
 pub(super) struct Outputs {
@@ -289,7 +289,7 @@ impl Outputs {
 }
 
 unsafe impl Send for Targets {}
-static TARGETS: Mutex<Option<Targets>> = Mutex::new(None);
+static TARGETS: Pool<Targets> = Pool::new();
 
 fn create_texture(device: &ID3D12Device, size: [u32; 2], format: DXGI_FORMAT) -> windows::core::Result<ID3D12Resource> {
     let mut texture: Option<ID3D12Resource> = None;
@@ -321,38 +321,28 @@ fn create_texture(device: &ID3D12Device, size: [u32; 2], format: DXGI_FORMAT) ->
 
 /// Number of descriptors written per RR conversion dispatch (6 SRVs + 5 UAVs).
 const VIEWS_PER_DISPATCH: u32 = 11;
-/// Ring depth of persistent shader-visible descriptor slots for RR conversion
-/// (far exceeds maximum in-flight frames, eliminating per-frame kernel heap allocs).
-const VIEW_RING_FRAMES: u32 = 16;
-
-struct ViewRing {
+struct Views {
     heap: ID3D12DescriptorHeap,
     cpu_start: usize,
     gpu_start: u64,
     step: usize,
-    next: AtomicU32,
 }
 
-// SAFETY: `ID3D12DescriptorHeap` is free-threaded and disjoint ring slots are
-// claimed atomically via `next`.
-unsafe impl Send for ViewRing {}
-unsafe impl Sync for ViewRing {}
-
-impl ViewRing {
+impl Views {
     fn new(device: &ID3D12Device) -> windows::core::Result<Self> {
         let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
         // SAFETY: plain shader-visible CBV/SRV/UAV descriptor heap creation.
         unsafe {
             let heap: ID3D12DescriptorHeap = device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                 Type: kind,
-                NumDescriptors: VIEWS_PER_DISPATCH * VIEW_RING_FRAMES,
+                NumDescriptors: VIEWS_PER_DISPATCH,
                 Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
                 ..Default::default()
             })?;
             let step = device.GetDescriptorHandleIncrementSize(kind) as usize;
             let cpu_start = heap.GetCPUDescriptorHandleForHeapStart().ptr;
             let gpu_start = heap.GetGPUDescriptorHandleForHeapStart().ptr;
-            Ok(Self { heap, cpu_start, gpu_start, step, next: AtomicU32::new(0) })
+            Ok(Self { heap, cpu_start, gpu_start, step })
         }
     }
 
@@ -364,9 +354,7 @@ impl ViewRing {
         color: Option<&ID3D12Resource>,
         outputs: &Outputs,
     ) -> (D3D12_GPU_DESCRIPTOR_HANDLE, Option<[u32; 2]>) {
-        let slot = (self.next.fetch_add(1, Ordering::Relaxed) % VIEW_RING_FRAMES) as usize;
-        let base_idx = slot * VIEWS_PER_DISPATCH as usize;
-        let at = |i: usize| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: self.cpu_start + (base_idx + i) * self.step };
+        let at = |i: usize| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: self.cpu_start + i * self.step };
         let srv = |format: DXGI_FORMAT| D3D12_SHADER_RESOURCE_VIEW_DESC {
             Format: format,
             ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
@@ -375,7 +363,7 @@ impl ViewRing {
         };
         // SAFETY: the live Texture2D is bound at mip zero.
         let hit_desc = hit.map(|h| unsafe { h.GetDesc() });
-        // SAFETY: writes into a freshly claimed disjoint slot of the live ring heap.
+        // SAFETY: writes into a freshly claimed disjoint slot of the live page heap.
         unsafe {
             for (i, input) in inputs.iter().enumerate() {
                 device.CreateShaderResourceView(input.texture, Some(&srv(view_format(input))), at(i));
@@ -404,32 +392,23 @@ impl ViewRing {
                 device.CreateUnorderedAccessView(output, None, Some(&desc), at(6 + i));
             }
         }
-        let table = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: self.gpu_start + (base_idx * self.step) as u64 };
+        let table = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: self.gpu_start };
         (table, hit_desc.map(|d| [d.Width as u32, d.Height]))
     }
 }
 
-fn view_ring(device: &ID3D12Device) -> Result<&'static ViewRing, String> {
-    static RING: OnceLock<Result<ViewRing, String>> = OnceLock::new();
-    RING.get_or_init(|| ViewRing::new(device).map_err(|e| format!("failed creating RR guide descriptor ring: {e}")))
-        .as_ref()
-        .map_err(Clone::clone)
-}
-
-fn targets(device: &ID3D12Device, size: [u32; 2], hit: bool, reactive: bool) -> windows::core::Result<Outputs> {
-    let mut guard = TARGETS.lock().unwrap_or_else(|e| e.into_inner());
-    let cached = match guard.as_mut() {
-        Some(t) if t.size == size => &mut t.textures,
-        _ => {
-            let main = [
-                create_texture(device, size, FORMAT)?,
-                create_texture(device, size, FORMAT)?,
-                create_texture(device, size, FORMAT)?,
-            ];
-            tracing::info!(?size, hit, reactive, "Ray Reconstruction: created guide targets");
-            &mut guard.insert(Targets { size, textures: Outputs { main, hit: None, reactive: None } }).textures
-        }
-    };
+fn targets(device: &ID3D12Device, size: [u32; 2], hit: bool, reactive: bool) -> windows::core::Result<(Outputs, Lease<Targets>)> {
+    let mut lease = TARGETS.acquire(|t| t.size == size, || {
+        let main = [
+            create_texture(device, size, FORMAT)?,
+            create_texture(device, size, FORMAT)?,
+            create_texture(device, size, FORMAT)?,
+        ];
+        let views = Views::new(device)?;
+        tracing::info!(?size, hit, reactive, "Ray Reconstruction: created guide targets");
+        Ok::<_, windows::core::Error>(Targets { size, textures: Outputs { main, hit: None, reactive: None }, views })
+    })?;
+    let cached = &mut lease.get().textures;
     // A missing hit input for a single frame must neither discard a cached
     // texture nor bind its stale contents in that frame.
     let optional = |slot: &mut Option<ID3D12Resource>, needed: bool, format| {
@@ -441,11 +420,11 @@ fn targets(device: &ID3D12Device, size: [u32; 2], hit: bool, reactive: bool) -> 
         }
         Ok::<_, windows::core::Error>(slot.clone())
     };
-    Ok(Outputs {
+    Ok((Outputs {
         main: cached.main.clone(),
         hit: optional(&mut cached.hit, hit, HIT_FORMAT)?,
         reactive: optional(&mut cached.reactive, reactive, REACTIVE_FORMAT)?,
-    })
+    }, lease))
 }
 
 fn constants(
@@ -496,7 +475,29 @@ fn constants(
     words
 }
 
-pub(super) fn record(
+pub(crate) struct Dispatch {
+    pipeline: &'static Made,
+    heap: ID3D12DescriptorHeap,
+    gpu_table: D3D12_GPU_DESCRIPTOR_HANDLE,
+    words: [u32; 18],
+}
+
+impl Dispatch {
+    pub(crate) fn encode(&self, list: &HostList) {
+        let words = &self.words;
+        // SAFETY: PSO is persistent. The list owns the page and source views.
+        unsafe {
+            list.list.SetDescriptorHeaps(&[Some(self.heap.clone())]);
+            list.list.SetComputeRootSignature(&self.pipeline.root);
+            list.list.SetPipelineState(&self.pipeline.pso);
+            list.list.SetComputeRoot32BitConstants(0, words.len() as u32, words.as_ptr().cast(), 0);
+            list.list.SetComputeRootDescriptorTable(1, self.gpu_table);
+            list.list.Dispatch(words[0].div_ceil(GROUP), words[1].div_ceil(GROUP), 1);
+        }
+    }
+}
+
+pub(super) fn prepare(
     list: &HostList,
     render: [u32; 2],
     title_render: [u32; 2],
@@ -506,37 +507,22 @@ pub(super) fn record(
     hit_signed: bool,
     color: Option<&ID3D12Resource>,
     view: Option<super::View>,
-) -> Result<Outputs, String> {
+) -> Result<(Outputs, Dispatch), String> {
     let Some(host) = crate::host::host() else {
         return Err("host device unavailable".to_owned());
     };
     let made = made(&host.device, kinds)?;
-    let outputs = targets(&host.device, render, hit.is_some(), color.is_some())
+    let (outputs, mut lease) = targets(&host.device, render, hit.is_some(), color.is_some())
         .map_err(|e| format!("failed creating {}x{} RR guide textures: {e}", render[0], render[1]))?;
-    let ring = view_ring(&host.device)?;
+    let ring = &lease.get().views;
+    for t in inputs.iter().map(|i| i.texture).chain(hit).chain(color) {
+        list.keep(t);
+    }
     let (gpu_table, hit_size) = ring.write(&host.device, inputs, hit, color, &outputs);
     let words = constants(render, title_render, view, hit_size, hit_signed, color.is_some());
-    let [first, back] = srv_to_uav_around(&outputs.main[0]);
-    let (mut to_uav, mut to_srv) = ([first; 5], [back; 5]);
-    let mut count = 0;
-    for tex in outputs.slots().into_iter().flatten() {
-        list.keep(tex);
-        [to_uav[count], to_srv[count]] = srv_to_uav_around(tex);
-        count += 1;
-    }
-
-    record_textures(&list.list, &to_uav[..count]);
-    // SAFETY: open command list, persistent shader-visible ring heap & compiled root signature/PSO.
-    unsafe {
-        list.list.SetDescriptorHeaps(&[Some(ring.heap.clone())]);
-        list.list.SetComputeRootSignature(&made.root);
-        list.list.SetPipelineState(&made.pso);
-        list.list.SetComputeRoot32BitConstants(0, words.len() as u32, words.as_ptr().cast(), 0);
-        list.list.SetComputeRootDescriptorTable(1, gpu_table);
-        list.list.Dispatch(render[0].div_ceil(GROUP), render[1].div_ceil(GROUP), 1);
-    }
-    record_textures(&list.list, &to_srv[..count]);
-    Ok(outputs)
+    let dispatch = Dispatch { pipeline: made, heap: ring.heap.clone(), gpu_table, words };
+    list.hold(Box::new(lease));
+    Ok((outputs, dispatch))
 }
 
 #[cfg(test)]

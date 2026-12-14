@@ -1110,7 +1110,15 @@ pub(crate) fn report() {
             ));
             if total >= 0.25 {
                 let mut work: Vec<_> = phase.work.iter().collect();
-                work.sort_unstable_by_key(|(name, s)| (std::cmp::Reverse(s.ticks), *name));
+                fn key<'a>((name, s): &(&'a String, &Sum)) -> (std::cmp::Reverse<u64>, &'a str) {
+                    (std::cmp::Reverse(s.ticks), name.as_str())
+                }
+                let count = work.len();
+                if count > 10 {
+                    work.select_nth_unstable_by_key(10, key);
+                    work.truncate(10);
+                }
+                work.sort_unstable_by_key(key);
                 let top: Vec<_> = work
                     .iter()
                     .take(10)
@@ -1126,7 +1134,7 @@ pub(crate) fn report() {
                 tracing::info!(
                     "work within {name}{tag} (LARP_CARD_TIMES), {total:.3} ms/frame over {frames:.0} frames, \
                      heaviest of {} as ms/frame (stretches/frame, longest ms): {}",
-                    work.len(),
+                    count,
                     top.join("; ")
                 );
             }

@@ -1279,6 +1279,42 @@ impl Wait {
     }
 }
 
+/// The split-dispatch scratch is owned by the recording and is never
+/// exposed to the title. Its only consumer fetches both the count and
+/// records via ExecuteIndirect. Budget accesses remain atomic and the
+/// source dependency remains the title's widened compute-read transition.
+pub(crate) fn indirect_ready(list: &HostList, scratch: &ID3D12Resource) {
+    if !crate::render_graph::enabled() {
+        return wait(list, Wait::ClampAfter);
+    }
+    use windows::Win32::Graphics::Direct3D12::{D3D12_BUFFER_BARRIER, D3D12_BARRIER_TYPE_BUFFER};
+    let spec = Wait::ClampAfter.global();
+    let barrier = BufferRecord {
+        sync: spec.sync,
+        access: spec.access,
+        resource: scratch.as_raw() as usize,
+        offset: 0,
+        size: u64::MAX,
+    };
+    const _: () = assert!(size_of::<BufferRecord>() == size_of::<D3D12_BUFFER_BARRIER>());
+    let group = D3D12_BARRIER_GROUP {
+        Type: D3D12_BARRIER_TYPE_BUFFER,
+        NumBarriers: 1,
+        Anonymous: D3D12_BARRIER_GROUP_0 { pBufferBarriers: (&raw const barrier).cast() },
+    };
+    list.noted_barrier();
+    #[cfg(feature = "diagnostics")]
+    {
+        recorded(list, Wait::ClampAfter.site());
+        crate::passes::by(Wait::ClampAfter.site());
+    }
+    static FIRST: std::sync::Once = std::sync::Once::new();
+    FIRST.call_once(|| tracing::info!("render graph: indirect argument barrier scoped to scratch"));
+    // SAFETY: one full live buffer, retained by the recording, borrowed
+    // only for this Barrier call. D3D12 does not allow byte ranges here.
+    unsafe { list.list7.Barrier(&[group]); }
+}
+
 /// Records the wait `wait` of the layer's own into `list`: its global
 /// barrier ([`Wait::global`]).
 pub(crate) fn wait(list: &HostList, wait: Wait) {

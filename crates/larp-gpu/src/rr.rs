@@ -439,7 +439,7 @@ pub(crate) struct Guides {
     pub reactive: Option<ID3D12Resource>,
     pub specular_mv: Option<ID3D12Resource>,
     pub packed: bool,
-    pub converted: bool,
+    pub convert: Option<convert::Dispatch>,
     _held: Vec<crate::resource::Held>,
 }
 
@@ -592,7 +592,7 @@ pub(crate) fn gather(
             .and_then(|slot| slot_tex(slot, "specular motion vectors").ok())
             .filter(|t| matches!(unsafe { t.GetDesc() }.Format.0, 16 | 34));
         let reactive_color = color.filter(|_| convert::reactive_enabled());
-        let made = match convert::record(
+        let (made, dispatch) = match convert::prepare(
             list,
             render,
             title_render,
@@ -617,7 +617,7 @@ pub(crate) fn gather(
             reactive: made.reactive,
             specular_mv,
             packed: true,
-            converted: true,
+            convert: Some(dispatch),
             _held: held,
         });
     }
@@ -656,7 +656,7 @@ pub(crate) fn gather(
         reactive: None,
         specular_mv,
         packed: map.roughness == Roughness::Packed,
-        converted: false,
+        convert: None,
         _held: held,
     })
 }

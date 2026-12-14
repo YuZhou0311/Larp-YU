@@ -18,16 +18,8 @@
 //! sharpening alone on its own cards (DLSS runs on no other), compiled by
 //! `D3DCompile` at the first pass (`crate::host::compile`, cs_5_1; NIS's
 //! HLSL 5 path takes both compilers it may be, Microsoft's and Wine's
-//! vkd3d-shader). NIS reads one texture and writes another; DLSS wrote the
-//! title's output, so the output's first subresource is copied into a
-//! texture of ours (made for its size and format, again when they change)
-//! and NIS writes from that back into the output. The output stands in the
-//! unordered access layout the title hands it in (`crate::dlss` `output`):
-//! it is taken to the copy's layout and back around the copy, and NIS
-//! writes it there. Our texture rests in the common layout, which holds
-//! the shader's read, and is taken to the copy's layout and back around
-//! the copy; those barriers order the copy after the previous pass's read
-//! and before this one's. Root
+//! vkd3d-shader). NGX writes an exclusive scratch texture. NIS reads
+//! it and writes the title's output directly in the UAV layout. Root
 //! signature, pipeline and the shader-visible heap of the two views are
 //! ours; the title's next draw or dispatch sets its own again
 //! (`crate::draw::State::after_foreign`, as after NGX).
@@ -49,7 +41,8 @@
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
-use std::sync::{Mutex, OnceLock};
+use std::sync::OnceLock;
+use crate::render_graph::Pool;
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -82,11 +75,6 @@ const NIS_SCALER: &str = include_str!("nis/NIS_Scaler.h");
 /// 32 by 32 pixels to a group of 128 threads.
 const BLOCK: u32 = 32;
 const THREADS: u32 = 128;
-
-/// Views in our heap, used as a ring: a pass writes two (our texture's
-/// shader view, the output's unordered access view), which last until its
-/// list has run.
-const VIEWS: u32 = 64;
 
 /// The first subresource, as a barrier's range.
 const FIRST: [u32; 6] = [0; 6];
@@ -201,14 +189,34 @@ fn source(hdr: bool) -> String {
 /// a pipeline for each mode (SDR, linear HDR; made at its first pass, None
 /// if it could not be), and our texture.
 struct Pass {
-    views: ID3D12DescriptorHeap,
-    cpu: usize,
-    gpu: u64,
     step: u32,
-    next: AtomicU32,
     root: ID3D12RootSignature,
     pipelines: [OnceLock<Option<ID3D12PipelineState>>; 2],
-    copy: Mutex<Option<ID3D12Resource>>,
+    pages: Pool<Page>,
+}
+
+struct Page {
+    key: (u64, u32, DXGI_FORMAT),
+    texture: ID3D12Resource,
+    views: ID3D12DescriptorHeap,
+}
+
+unsafe impl Send for Page {}
+
+impl Page {
+    fn new(pass: &Pass, device: &ID3D12Device, desc: &D3D12_RESOURCE_DESC, hdr: bool) -> Result<Self, ()> {
+        let texture = pass.copy(device, desc, hdr).ok_or(())?;
+        // SAFETY: the two descriptors stay exclusive to this texture's lease.
+        let views = unsafe {
+            device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                NumDescriptors: 2,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                NodeMask: 0,
+            })
+        }.map_err(|e| give_up(format!("NIS descriptor page ({e})")))?;
+        Ok(Self { key: (desc.Width, desc.Height, desc.Format), texture, views })
+    }
 }
 
 // SAFETY: D3D12 objects are free-threaded.
@@ -276,21 +284,11 @@ impl Pass {
             let blob = blob.ok_or_else(windows::core::Error::empty)?;
             let bytes = std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
             let root: ID3D12RootSignature = device.CreateRootSignature(0, bytes)?;
-            let views: ID3D12DescriptorHeap = device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
-                Type: kind,
-                NumDescriptors: VIEWS,
-                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
-                NodeMask: 0,
-            })?;
             Ok(Pass {
-                cpu: views.GetCPUDescriptorHandleForHeapStart().ptr,
-                gpu: views.GetGPUDescriptorHandleForHeapStart().ptr,
                 step: device.GetDescriptorHandleIncrementSize(kind),
-                views,
-                next: AtomicU32::new(0),
                 root,
                 pipelines: [OnceLock::new(), OnceLock::new()],
-                copy: Mutex::new(None),
+                pages: Pool::new(),
             })
         }
     }
@@ -322,14 +320,6 @@ impl Pass {
     /// Our texture for an output of `desc`: the one there is if it has the
     /// output's size and format, else a new one in the common layout.
     fn copy(&self, device: &ID3D12Device, desc: &D3D12_RESOURCE_DESC, hdr: bool) -> Option<ID3D12Resource> {
-        let mut copy = self.copy.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(c) = copy.as_ref() {
-            // SAFETY: a live resource.
-            let d = unsafe { c.GetDesc() };
-            if (d.Width, d.Height, d.Format) == (desc.Width, desc.Height, desc.Format) {
-                return Some(c.clone());
-            }
-        }
         if desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.DepthOrArraySize != 1 || desc.SampleDesc.Count != 1 {
             give_up(format!("the output is no plain 2D texture ({desc:?})"));
             return None;
@@ -347,14 +337,13 @@ impl Pass {
         };
         let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
         let mut made: Option<ID3D12Resource> = None;
-        // SAFETY: plain creation of a texture; the common state is the
-        // common layout.
+        // SAFETY: the initial layout matches the process-wide executor.
         let result = unsafe {
             device.CreateCommittedResource(
                 &heap,
                 D3D12_HEAP_FLAG_NONE,
                 &made_desc,
-                D3D12_RESOURCE_STATE_COMMON,
+                if crate::render_graph::enabled() { D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE } else { D3D12_RESOURCE_STATE_COMMON },
                 None,
                 &mut made,
             )
@@ -376,7 +365,6 @@ impl Pass {
             strength = strength(),
             "sharpening: NVIDIA Image Scaling on DLSS's picture; a copy of the output made for its size and format"
         );
-        *copy = Some(made.clone());
         Some(made)
     }
 }
@@ -403,7 +391,8 @@ fn usable(device: &ID3D12Device, format: DXGI_FORMAT) -> bool {
 pub(crate) struct Prepared {
     pass: &'static Pass,
     pipeline: &'static ID3D12PipelineState,
-    scratch: ID3D12Resource,
+    pub(crate) scratch: ID3D12Resource,
+    views: ID3D12DescriptorHeap,
     width: u32,
     height: u32,
     format: DXGI_FORMAT,
@@ -432,8 +421,9 @@ impl Prepared {
             return;
         };
         let constants = config(self.strength, self.width, self.height, self.hdr);
-        let slot = self.pass.next.fetch_add(1, Relaxed) % (VIEWS / 2) * 2;
-        let cpu = |at: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: self.pass.cpu + ((slot + at) * self.pass.step) as usize };
+        // SAFETY: the command list owns the lease through GPU completion.
+        let base = unsafe { self.views.GetCPUDescriptorHandleForHeapStart().ptr };
+        let cpu = |at: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: base + (at * self.pass.step) as usize };
         let read = D3D12_SHADER_RESOURCE_VIEW_DESC {
             Format: self.format,
             ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
@@ -474,16 +464,15 @@ impl Prepared {
             crate::shows::wrote(cpu(0), Some(&self.scratch), "as NIS's view of DLSS's upscaled picture");
             host.device.CreateUnorderedAccessView(output, None::<&ID3D12Resource>, Some(&write), cpu(1));
             crate::shows::wrote(cpu(1), Some(output), "as NIS's view of the upscaled picture");
-            crate::barriers::record_textures(l, &[to_srv]);
-            l.SetDescriptorHeaps(&[Some(self.pass.views.clone())]);
+            if !crate::render_graph::enabled() { crate::barriers::record_textures(l, &[to_srv]); }
+            l.SetDescriptorHeaps(&[Some(self.views.clone())]);
             l.SetComputeRootSignature(&self.pass.root);
             l.SetPipelineState(self.pipeline);
             l.SetComputeRoot32BitConstants(0, CONSTANTS, (&raw const constants).cast(), 0);
-            l.SetComputeRootDescriptorTable(1, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: self.pass.gpu + u64::from(slot * self.pass.step) });
+            l.SetComputeRootDescriptorTable(1, self.views.GetGPUDescriptorHandleForHeapStart());
             l.Dispatch(self.width.div_ceil(BLOCK), self.height.div_ceil(BLOCK), 1);
-            crate::barriers::record_textures(l, &[to_common]);
+            if !crate::render_graph::enabled() { crate::barriers::record_textures(l, &[to_common]); }
         }
-        list.keep(&self.scratch);
         state.after_foreign(list);
         PASSES.fetch_add(1, Relaxed);
     }
@@ -491,6 +480,7 @@ impl Prepared {
     /// Restores `self.scratch` to `LAYOUT_COMMON` if DLSS evaluation failed
     /// after [`prepare`] transitioned it to `LAYOUT_UNORDERED_ACCESS`.
     pub(crate) fn abort(self, list: &HostList) {
+        if crate::render_graph::enabled() { return; }
         let to_common = crate::barriers::texture(
             &self.scratch,
             FIRST,
@@ -499,7 +489,6 @@ impl Prepared {
             [LAYOUT_UNORDERED_ACCESS, LAYOUT_COMMON],
         );
         crate::barriers::record_textures(&list.list, &[to_common]);
-        list.keep(&self.scratch);
     }
 }
 
@@ -525,7 +514,14 @@ pub(crate) fn prepare(list: &HostList, output: *mut c_void, hdr: bool) -> Option
     let pipeline = pass.pipeline(&host.device, hdr)?;
     // SAFETY: a live resource.
     let desc = unsafe { output.GetDesc() };
-    let scratch = pass.copy(&host.device, &desc, hdr)?;
+    let mut lease = pass.pages.acquire(
+        |p| p.key == (desc.Width, desc.Height, desc.Format) && desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+            && desc.DepthOrArraySize == 1 && desc.SampleDesc.Count == 1,
+        || Page::new(pass, &host.device, &desc, hdr),
+    ).ok()?;
+    let scratch = lease.get().texture.clone();
+    let views = lease.get().views.clone();
+    list.hold(Box::new(lease));
     let to_uav = crate::barriers::texture(
         &scratch,
         FIRST,
@@ -533,11 +529,12 @@ pub(crate) fn prepare(list: &HostList, output: *mut c_void, hdr: bool) -> Option
         [ACCESS_COMMON, ACCESS_UNORDERED_ACCESS],
         [LAYOUT_COMMON, LAYOUT_UNORDERED_ACCESS],
     );
-    crate::barriers::record_textures(&list.list, &[to_uav]);
+    if !crate::render_graph::enabled() { crate::barriers::record_textures(&list.list, &[to_uav]); }
     Some(Prepared {
         pass,
         pipeline,
         scratch,
+        views,
         width: desc.Width as u32,
         height: desc.Height,
         format: desc.Format,

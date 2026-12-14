@@ -28,6 +28,9 @@
 #include "view_heap_layout.hlsli"
 
 // A/B only. Keep the early load by default so mixed neighborhoods can hide its latency.
+#ifndef LARP_FOLIAGE_INNER_UNROLL
+#define LARP_FOLIAGE_INNER_UNROLL 0
+#endif
 #ifndef LARP_FOLIAGE_DEFER_AO_GAMMA
 #define LARP_FOLIAGE_DEFER_AO_GAMMA 0
 #endif
@@ -417,7 +420,13 @@ PSOutput main(PSInput input)
                             continue;
                         uint z_row = (uint)vz * dimY;
 
+#if LARP_FOLIAGE_INNER_UNROLL
+                        // Overlap the three independent Y rows. The outer
+                        // loop bounds the number of simultaneous loads.
+                        [unroll]
+#else
                         [loop]
+#endif
                         for (uint iy = 0u; iy < 3u; ++iy)
                         {
                             int vy = cpos.y + (int)iy - 1;
@@ -538,7 +547,13 @@ PSOutput main(PSInput input)
                                 float fy   = float(cpos.y + dy) + off.y;
                                 float fxy2 = mad(fy, fy, fx2);
 
+#if LARP_FOLIAGE_INNER_UNROLL
+                                // Independent distances, same Z order for
+                                // both floating point accumulation chains.
+                                [unroll]
+#else
                                 [loop]
+#endif
                                 for (int dz = -1; dz <= 1; ++dz)
                                 {
                                     float fz = float(cpos.z + dz) + off.z;

@@ -56,6 +56,7 @@ pub mod dof;
 pub mod mfg;
 pub mod slfg;
 pub mod xefg;
+mod render_graph;
 pub mod rr;
 pub mod ffx;
 pub mod fsr;

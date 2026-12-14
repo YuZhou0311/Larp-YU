@@ -67,7 +67,10 @@ impl<'a> MakeWriter<'a> for Reports {
     }
     fn make_writer_for(&'a self, meta: &tracing::Metadata<'_>) -> Self::Writer {
         if *meta.level() == tracing::Level::INFO
-            && matches!(meta.target(), "larp_gpu::host" | "larp_gpu::host::flip")
+            && matches!(
+                meta.target(),
+                "larp_gpu::host" | "larp_gpu::host::flip" | "larp_gpu::cardzones" | "larp_gpu::shadow"
+            )
         {
             return Sink(CHANNEL.get());
         }

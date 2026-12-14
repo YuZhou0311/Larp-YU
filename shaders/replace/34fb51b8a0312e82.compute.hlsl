@@ -324,8 +324,9 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     float2 prev_px_f = mad(dims.xy, prev_uv, -0.5f);
     float2 prev_gather_uv = (floor(prev_px_f) + 1.0f) * dims.zw;
 
-    // Shared previous-exposure buffer (A +1216) — opened once lazily when needed
-    bool  prev_exp_loaded = false;
+    // The only assignment to blend_a follows the previous exposure load.
+    // Both secondary paths require blend_a > 0, so the value dominates
+    // every history read even on mixed-material waves.
     float prev_exp_val = 0.0f;
 
     float4 tap_weights = 0.0f; // .x=w0(0,0), .y=w1(1,0), .z=w2(0,1), .w=w3(1,1)
@@ -436,7 +437,6 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
             ViewRef v_a1216 = open_raw(tableA, 1216u);
             ByteAddressBuffer b_a1216 = ResourceDescriptorHeap[v_a1216.slot];
             prev_exp_val = asfloat(b_a1216.Load(v_a1216.off));
-            prev_exp_loaded = true;
 
             Texture2D<float4> tex_prev_gi = ResourceDescriptorHeap[table_slot(tableB, 288u)];
             float4 gr = tex_prev_gi.GatherRed(s1, prev_gather_uv);
@@ -580,8 +580,14 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     ByteAddressBuffer cb_a3840 = ResourceDescriptorHeap[v_a3840.slot];
     bool pack_aux_9e5 = (cb_a3840.Load4(v_a3840.off + 672u).x != 0u);
 
-    bool  tonemap_k_loaded = false;
+    // Resolve the shared tone curve once, only on pixels which consume it.
     float tonemap_k = 0.0f;
+    if (has_spec_hist || ((b256_y & 8u) != 0u && blend_a > 0.0f))
+    {
+        Texture2D<float4> tex_a2560 = ResourceDescriptorHeap[table_slot(tableA, 2560u)];
+        float a2560_0 = tex_a2560.Load(int3(0, 0, 0)).x;
+        tonemap_k = asfloat(cb_a3840.Load4(v_a3840.off + 144u).x) * a2560_0;
+    }
 
     // Secondary specular history path (b256_y bit 2)
     if (has_spec_hist)
@@ -589,23 +595,11 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
         Texture2D<float4> tex_b352 = ResourceDescriptorHeap[table_slot(tableB, 352u)];
         float3 cur_s = tex_b352.Load(int3(px, py, 0)).xyz * exp_pair.x;
 
-        Texture2D<float4> tex_a2560 = ResourceDescriptorHeap[table_slot(tableA, 2560u)];
-        float a2560_0 = tex_a2560.Load(int3(0, 0, 0)).x;
-        tonemap_k = asfloat(cb_a3840.Load4(v_a3840.off + 144u).x) * a2560_0;
-        tonemap_k_loaded = true;
-
         float luma_c = mad(asfloat(0x3d93a92au), cur_s.z, mad(asfloat(0x3e59999au), cur_s.x, asfloat(0x3f372474u) * cur_s.y));
         float3 tm_c = cur_s * rcp(mad(tonemap_k, luma_c, 1.0f));
 
         if (blend_a > 0.0f)
         {
-            if (!prev_exp_loaded)
-            {
-                ViewRef v_a1216 = open_raw(tableA, 1216u);
-                ByteAddressBuffer b_a1216 = ResourceDescriptorHeap[v_a1216.slot];
-                prev_exp_val = asfloat(b_a1216.Load(v_a1216.off));
-                prev_exp_loaded = true;
-            }
             Texture2D<float4> tex_b160 = ResourceDescriptorHeap[table_slot(tableB, 160u)];
             float4 sr = tex_b160.GatherRed(s1, prev_gather_uv);
             float4 sg = tex_b160.GatherGreen(s1, prev_gather_uv);
@@ -673,14 +667,6 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
             float4 tr = tex_b416.GatherRed(s1, prev_gather_uv);
             float4 tb = tex_b416.GatherBlue(s1, prev_gather_uv);
 
-            if (!tonemap_k_loaded)
-            {
-                Texture2D<float4> tex_a2560 = ResourceDescriptorHeap[table_slot(tableA, 2560u)];
-                float a2560_0 = tex_a2560.Load(int3(0, 0, 0)).x;
-                tonemap_k = asfloat(cb_a3840.Load4(v_a3840.off + 144u).x) * a2560_0;
-                tonemap_k_loaded = true;
-            }
-
             float tw_z = ((tg.z + tr.z + tb.z) > 0.0f) ? tap_weights.y : 0.0f;
             float tw_w = ((tg.w + tr.w + tb.w) > 0.0f) ? tap_weights.x : 0.0f;
             float tw_y = ((tg.y + tr.y + tb.y) > 0.0f) ? tap_weights.w : 0.0f;
@@ -703,13 +689,6 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
 
             if (pt.x > 0.0f || pt.y > 0.0f || pt.z > 0.0f)
             {
-                if (!prev_exp_loaded)
-                {
-                    ViewRef v_a1216 = open_raw(tableA, 1216u);
-                    ByteAddressBuffer b_a1216 = ResourceDescriptorHeap[v_a1216.slot];
-                    prev_exp_val = asfloat(b_a1216.Load(v_a1216.off));
-                    prev_exp_loaded = true;
-                }
                 float3 pts = pt * prev_exp_val;
                 float  luma_pt = mad(asfloat(0x3d93a92au), pts.z, mad(asfloat(0x3e59999au), pts.x, asfloat(0x3f372474u) * pts.y));
                 float  inv_pt  = rcp(mad(luma_pt, tonemap_k, 1.0f));

@@ -196,3 +196,101 @@ mod tests {
         assert!(!linear(v.len(), &|i| v[i]));
     }
 }
+
+
+// A CopyRef batch contains immutable upload sources, non-aliased buffer
+// destinations and no intervening readers. Treat each later write as a
+// version of its exact byte interval. The only consumer is the export at
+// the end of this batch. Split older versions at the boundaries of newer
+// ones; emitted writes are then disjoint, so a single COPY run suffices.
+// Never carry byte liveness across a submission or a signal.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Span {
+    pub index: usize,
+    pub skip: u64,
+    pub bytes: u64,
+}
+
+pub(super) fn versions(n: usize, info: impl Fn(usize) -> Info) -> Option<Vec<Span>> {
+    use std::collections::{BinaryHeap, BTreeSet};
+    if !(2..=8192).contains(&n) { return None; }
+    let mut edges = Vec::with_capacity(n * 2);
+    let mut dests = BTreeSet::new();
+    for i in 0..n {
+        let (d, s, at, off, len, _) = info(i);
+        if len == 0 || d == 0 || s == 0 { return None; }
+        off.checked_add(len)?;
+        let end = at.checked_add(len)?;
+        dests.insert(d);
+        edges.push((d, at, Some((i, end))));
+        edges.push((d, end, None));
+    }
+    if (0..n).any(|i| dests.contains(&info(i).1)) { return None; }
+    edges.sort_unstable();
+    let mut out: Vec<Span> = Vec::with_capacity(n);
+    let mut live = BinaryHeap::<(usize, u64)>::new();
+    let mut last = (0, 0);
+    for (d, at, start) in edges {
+        if d != last.0 {
+            live.clear();
+        } else if at > last.1 && let Some(&(index, _)) = live.peek() {
+            let skip = last.1 - info(index).2;
+            let bytes = at - last.1;
+            if let Some(tail) = out.last_mut()
+                && tail.index == index && tail.skip + tail.bytes == skip
+            {
+                tail.bytes += bytes;
+            } else {
+                out.push(Span { index, skip, bytes });
+            }
+        }
+        if let Some(entry) = start { live.push(entry); }
+        while live.peek().is_some_and(|x| x.1 <= at) { live.pop(); }
+        last = (d, at);
+    }
+    // A pathological pattern of small holes may cost more commands than
+    // the eliminated sync. Keep the original path for fragmented exports.
+    (out.len() <= n + 8).then_some(out)
+}
+
+#[cfg(test)]
+mod version_tests {
+    use super::*;
+
+    #[test]
+    fn upload_sweep_matches_bytewise_last_writer_and_has_no_overlap() {
+        let mut seed = 37u64;
+        let mut ran = 0;
+        for count in (2..42).cycle().take(1600) {
+            let mut v = Vec::new();
+            let mut expected = [[None; 96]; 3];
+            for i in 0..count {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                let (d, s) = (1 + (seed % 3) as usize, 8 + i);
+                let (at, off, len) = ((seed >> 20) % 64, seed >> 37, 1 + (seed >> 13) % 32);
+                v.push((d, s, at, off, len, i % 3));
+                for j in 0..len { expected[d - 1][(at + j) as usize] = Some((s, off + j)); }
+            }
+            let Some(spans) = versions(count, |i| v[i]) else { continue };
+            ran += 1;
+            let mut actual = [[None; 96]; 3];
+            for a in spans {
+                let (d, s, at, off, len, _) = v[a.index];
+                assert!(a.skip + a.bytes <= len);
+                for j in a.skip..a.skip + a.bytes {
+                    assert!(actual[d - 1][(at + j) as usize].replace((s, off + j)).is_none());
+                }
+            }
+            assert_eq!(actual, expected);
+        }
+        assert!(ran > 1500);
+    }
+
+    #[test]
+    fn rejects_source_alias_and_overflow() {
+        let a = (1, 3, 0, 5, 6, 0);
+        for b in [(2, 1, 0, 0, 4, 0), (3, 4, 0, 0, 4, 0), (2, 4, u64::MAX, 0, 2, 0), (2, 4, 0, u64::MAX, 2, 0)] {
+            assert!(versions(2, |i| [a, b][i]).is_none());
+        }
+    }
+}
