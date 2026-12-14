@@ -36,7 +36,10 @@
 //!   number joins a queue in the items' order, or with no number waiting
 //!   (a frame no tick built: the loading screen) a new one does.
 //! - The submit thread runs that item as the origin event and takes the
-//!   queue's oldest number; the present that follows carries it.
+//!   queue's oldest number. The worker may still be processing a previous
+//!   present when the next origin arrives. With LARP_REFLEX_HANDOFF the
+//!   producer queues SubmitStart in the same FIFO and hands the number
+//!   over with the planes before this shared slot can be reused.
 //!
 //! A tick that builds no frame (a change of the game's state) marks a
 //! simulation whose number no present takes.
@@ -549,14 +552,52 @@ pub(crate) fn submit_begin() {
         submitting.current = Some(frame);
         frame.0
     };
-    mark(api, frame, Kind::SubmitStart);
+    if !handoff() || !crate::queue::ordered_submit_marker(frame) {
+        mark(api, frame, Kind::SubmitStart);
+    }
 }
 
-/// The title presents: the frame its submission ends and its present
-/// begins with, for [`present_end`]; 0 without the mode.
-pub(crate) fn present_begin() -> u64 {
+pub(crate) fn worker_begin(frame: u64) {
+    if ACTIVE.load(Relaxed) && let Some(Ok(api)) = API.get() {
+        mark(api, frame, Kind::SubmitStart);
+    }
+}
+
+/// Ownership of a present's marker. A queued present never goes back to
+/// the producer's shared slot, even if Reflex changed modes in the FIFO.
+pub(crate) enum Ticket {
+    AtPresent,
+    Queued(Option<Frame>),
+}
+
+impl Submitting {
+    fn detach(&mut self, active: bool, fallback: impl FnOnce() -> u64) -> Ticket {
+        let frame = self.current.take();
+        Ticket::Queued(active.then(|| frame.unwrap_or_else(|| (fallback(), false))))
+    }
+}
+
+fn handoff() -> bool {
+    static HANDOFF: OnceLock<bool> = OnceLock::new();
+    *HANDOFF.get_or_init(|| !crate::host::on_wine() && larp_core::switch::on("LARP_REFLEX_HANDOFF"))
+        && matches!(API.get(), Some(Ok(api)) if !api.streamline)
+}
+
+pub(crate) fn queued_present() -> Ticket {
+    if !handoff() {
+        return Ticket::AtPresent;
+    }
+    submitting().detach(ACTIVE.load(Relaxed), number)
+}
+
+/// Emit the actual markers only on the thread that submits to DXGI.
+pub(crate) fn present_begin(ticket: Ticket) -> u64 {
     let Some(api) = api() else { return 0 };
-    let (frame, ticked) = submitting().current.take().unwrap_or_else(|| (number(), false));
+    let (frame, ticked) = match ticket {
+        Ticket::AtPresent => submitting().current.take().unwrap_or_else(|| (number(), false)),
+        Ticket::Queued(Some(frame)) => frame,
+        Ticket::Queued(None) => return 0,
+    };
     if ticked { &OF_A_TICK } else { &OF_THEIR_OWN }.fetch_add(1, Relaxed);
     mark(api, frame, Kind::SubmitEnd);
     mark(api, frame, Kind::PresentStart);
@@ -655,6 +696,28 @@ pub(crate) mod testing {
 #[cfg(test)]
 mod tests {
     use super::{Pacing, SleepPolicy, parse_sleep_enabled, policy};
+
+    #[test]
+    fn queued_present_retains_its_origin_across_a_later_origin() {
+        let mut state = super::Submitting::default();
+        state.current = Some((29, true));
+        let previous = state.detach(true, || unreachable!());
+        state.current = Some((30, true));
+        assert!(matches!(previous, super::Ticket::Queued(Some((29, true)))));
+        assert_eq!(state.current, Some((30, true)));
+        assert!(matches!(state.detach(true, || unreachable!()), super::Ticket::Queued(Some((30, true)))));
+        assert!(state.current.is_none());
+        assert!(matches!(state.detach(true, || 31), super::Ticket::Queued(Some((31, false)))));
+    }
+
+    #[test]
+    fn disabled_present_never_takes_an_origin_after_reactivation() {
+        let mut state = super::Submitting::default();
+        state.current = Some((40, true));
+        let previous = state.detach(false, || unreachable!());
+        assert!(matches!(previous, super::Ticket::Queued(None)));
+        assert!(state.current.is_none());
+    }
 
     #[test]
     fn adaptive_sleep_honors_overrides_and_requires_sustained_load() {

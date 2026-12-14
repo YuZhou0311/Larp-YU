@@ -245,6 +245,7 @@ struct CopiedPlane {
 }
 
 enum QueueOp {
+    ReflexStart(u64),
     SubmitCut {
         queue: ComHold,
         head: Option<(Vec<crate::list::Detached>, Vec<usize>)>,
@@ -263,6 +264,7 @@ enum QueueOp {
     },
     Present {
         planes: Vec<CopiedPlane>,
+        reflex: crate::reflex::Ticket,
     },
 }
 
@@ -378,6 +380,7 @@ fn enqueue_async_op(
             QueueOp::Signal { .. } => 1,
             QueueOp::Wait { .. } => 2,
             QueueOp::Present { .. } => 3,
+            QueueOp::ReflexStart(_) => 4,
         };
         crate::host::timeline::push("issued", crate::host::timeline::CPU,
             [seq, kind, seq - st.done_seq, crate::frame::current()]);
@@ -439,6 +442,16 @@ fn can_raise_submit_worker(class: u32, current: i32) -> bool {
     class != 0 && class != REALTIME_PRIORITY_CLASS.0 && current < THREAD_PRIORITY_HIGHEST.0
 }
 
+/// A CPU marker follows the command stream without adding GPU work,
+/// incrementing the pending-work count or reserving a present slot.
+pub(crate) fn ordered_submit_marker(frame: u64) -> bool {
+    if !use_async_submit() {
+        return false;
+    }
+    enqueue_async_op(QueueOp::ReflexStart(frame), false, false);
+    true
+}
+
 fn async_queue_worker() {
     ON_ASYNC_WORKER.set(true);
     crate::host::frame_thread();
@@ -463,6 +476,7 @@ fn async_queue_worker() {
             [seq, local.len() as u64, 0, 0]);
         let mut is_present = false;
         match op {
+            QueueOp::ReflexStart(frame) => crate::reflex::worker_begin(frame),
             QueueOp::SubmitCut { queue, head, tail, fg_inputs } => {
                 submit_cut_detached(queue.as_this(), head, tail, fg_inputs);
             }
@@ -472,9 +486,9 @@ fn async_queue_worker() {
             QueueOp::Wait { queue, fence, value } => {
                 wait_inner(queue.as_this(), fence.as_this(), value);
             }
-            QueueOp::Present { planes } => {
+            QueueOp::Present { planes, reflex } => {
                 is_present = true;
-                present_copied(&planes);
+                present_copied(&planes, reflex);
             }
         }
         if tracks_work {
@@ -1425,7 +1439,7 @@ fn copy_planes(planes: u32, plane_parameters: *const Plane) -> Vec<CopiedPlane> 
         .collect()
 }
 
-fn present_copied(all: &[CopiedPlane]) {
+fn present_copied(all: &[CopiedPlane], ticket: crate::reflex::Ticket) {
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Present);
     #[cfg(feature = "diagnostics")]
     crate::copystat::present_begins();
@@ -1495,7 +1509,7 @@ fn present_copied(all: &[CopiedPlane]) {
                 (!res.is_null()).then(|| crate::resource::host_copy(res)).flatten()
             })
             .collect();
-        let reflex = crate::reflex::present_begin();
+        let reflex = crate::reflex::present_begin(ticket);
         let shown = host.present(&texture, &over, frame);
         crate::reflex::present_end(reflex, frame);
         #[cfg(feature = "diagnostics")]
@@ -1521,12 +1535,13 @@ extern "system" fn present(
     let _timed = crate::framewaits::call(crate::framewaits::Call::Present);
     let copied = copy_planes(planes, plane_parameters);
     if use_async_submit() {
-        let pace_target = enqueue_async_op(QueueOp::Present { planes: copied }, true, true);
+        let reflex = crate::reflex::queued_present();
+        let pace_target = enqueue_async_op(QueueOp::Present { planes: copied, reflex }, true, true);
         crate::dlssfg::wait_for_gen_pace(pace_target);
         return S_OK;
     }
     let pace_target = crate::dlssfg::last_pace_target();
-    present_copied(&copied);
+    present_copied(&copied, crate::reflex::Ticket::AtPresent);
     crate::dlssfg::wait_for_gen_pace(pace_target);
     S_OK
 }
