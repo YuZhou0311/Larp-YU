@@ -19,6 +19,8 @@
 
 The bundled `series-s.cmd` / `series-x.cmd` launchers clear inherited `LARP_*` variables in `Larp\bin\launch.ps1`. To override a variable through those launchers, add it **after the cleanup block** in that script. When invoking `larp.exe run` directly, shell variables are inherited.
 
+The [Windows launchers](../tools/standalone) share F10 settings. They enable the native render graph, asynchronous presentation with a 60 FPS base ceiling, seven subrender workers and pipeline prefetch. F10 selects a target of 30, 40 or 60 FPS. The old `frame_rate` entry in `options.ini` is ignored. Defaults in the tables describe direct invocation unless marked otherwise.
+
 ### 4K rendering experiments
 
 These options are off by default. See the [execution notes](4k-execution.zh-CN.md) for measured scope and rollback.
@@ -183,6 +185,8 @@ These options are off by default. See the [execution notes](4k-execution.zh-CN.m
 | `LARP_CAPTURE_FULL` | `0`/`off`, `1`/`on` | `0` (half-res) | When `LARP_CAPTURE` is active, saves full 1:1 output resolution PNGs instead of 2x decimated half-size frames. |
 | `LARP_CAPTURE_MANUAL` | `0`, `1` | `0` | With `LARP_CAPTURE`, suppress automatic power-of-two and periodic captures during timing tests. Create a file named `now` in the capture directory for a manual check. Explicit frame lists and world markers still apply. |
 | `LARP_PRESENT_INTERVALS` | `0`, `1` | `0` | Batches raw title present intervals in microseconds in the info log for [frame-report](../tools/frame-report/README.md). Streamline's reported frame counts are logged separately when active. |
+| `LARP_RENDER_GRAPH` | `1` / `0` | off | Schedule native post-processing passes and retire resources with the recording that uses them. Enabled in the Windows launchers. |
+| `LARP_PSO_PREFETCH` | Space-separated pipeline keys | unset | Give known slow pipeline creations priority at startup. Launchers store recent keys in `logs/slow-pipelines.txt`. |
 | `LARP_PRESENT_FPS` | `30`–`60` (integer) | unset | Optional gameplay cap before DXGI Present, after GPU submission. A slow frame incurs no extra wait. The title clock and resolution are unchanged. Bypassed while frame generation is requested or Streamline owns the swap chain. A cap can add latency. Keep the title's own frame rate higher than the cap. |
 | `LARP_HIGH_GRAPHICS_QUEUE` | `1` / `0` | off | Request D3D12 HIGH priority for the native Windows graphics queue. Retry at normal priority if unavailable. Does not alter Streamline's queue, process priority or the system power plan. Can compete with other GPU workloads. |
 | `LARP_LIMIT_DRIVER_WORKERS` | `1` / `0` | off | Once the title pipeline preload completes, confine low-priority D3D background compilation threads in this process to one logical processor. Opt-in for native Windows on discrete NVIDIA GPUs with one processor group and at least eight available logical processors. Leaves application and foreground driver threads alone. May extend background compilation or make a first-use stall worse. |

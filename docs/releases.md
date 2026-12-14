@@ -2,36 +2,25 @@
 
 Releases are published on [GitHub Releases](https://github.com/YuZhou0311/Larp-YU/releases).
 
-## Channels
+## Windows x64 · v1.3.0-yu.3
 
-| Channel | Release title looks like | Who it's for |
-|---|---|---|
-| **Stable** | `vX.Y.Z - Windows (NVIDIA) + Linux/Proton [Stable]` (marked **Latest**) | NVIDIA on Windows, and Linux/Proton (both NVIDIA and Linux zips are attached to this same release) |
-| **AMD test** | `vX.Y.Z-amd - Windows (AMD Radeon) [Pre-release Test]` (marked **Pre-release**) | AMD Radeon on Windows — includes AMD-specific shader/heap/compiler fixes (`LARP_NO_LIVE_QUADS`, `LARP_HEAP_FIRST_LANE`, `LARP_COMPILER_GUARD`, `LARP_ANTILAG2`, `LARP_LOOP_EXIT`, `LARP_EVEN_PACING`). **AMD users should use this one, not the NVIDIA Stable `larp.exe`.** |
-| **Linux test** | `vX.Y.Z - Linux/Proton [Test]` (marked **Pre-release**, when shipped ahead of Stable) | Linux / SteamOS / Proton + `vkd3d-proton` users testing early Linux/RADV fixes |
-| **Previous** | the two releases below the current pair | Rollback/bisecting only. **Don't use these for playing.** |
-| **Archive** | *(not on the Releases page)* | Older builds (`v1.0.6`–`v1.0.11`, the date-based `Enhanced` builds, the DualSense test build, stock `1c2a608`) were removed from the Releases page to keep it readable. Their **git tags and source remain** in the repo (e.g. tag `v1c2a608-stock-original`, branch `stock-original`) — build from the tag if you ever need one. |
-
-Version numbers are `MAJOR.MINOR.PATCH`: patch = fixes, minor = new features, major = breaking changes.
-
-## Files in each release
-
-| File | Use it when |
+| Download | Contents |
 |---|---|
-| `larp-yu-vX.Y.Z-yu.N-windows-x64-FULL.zip` | First install on Windows x64 — complete ready-to-run `Larp\` folder (including `bin\larp.exe`, 267 replacement shaders, D3D12 Agility SDK, DLSS/RR/FG & FSR runtime DLLs, and launch scripts) |
-| `larp-yu-vX.Y.Z-yu.N-windows-x64-UPDATE.zip` | Updating an existing `Larp\` folder (replaces `bin\larp.exe` and `bin\shader-replace\`, keeping saves, settings, and cache intact) |
+| [FULL](https://github.com/YuZhou0311/Larp-YU/releases/download/v1.3.0-yu.3/larp-yu-v1.3.0-yu.3-windows-x64-FULL.zip) | First install. Includes the executable, shaders, Windows support libraries, D3D12, DLSS, FSR, P5 support and the two launchers. You supply the game files. |
+| [UPDATE](https://github.com/YuZhou0311/Larp-YU/releases/download/v1.3.0-yu.3/larp-yu-v1.3.0-yu.3-windows-x64-UPDATE.zip) | Upgrade from yu.2. Includes the executable, replacement shaders, launchers, P5 support, documentation and notices. Requires the existing Windows runtime libraries. |
+| [SHA256SUMS.txt](https://github.com/YuZhou0311/Larp-YU/releases/download/v1.3.0-yu.3/SHA256SUMS.txt) | SHA-256 of each ZIP. Use `Get-FileHash -Algorithm SHA256` on the downloaded file. |
 
-The FULL zip is the whole package (`configure.cmd`, `series-x.cmd`, `series-s.cmd`, `bin\larp.exe`, `bin\dlss\`, `bin\fsr\`, `bin\D3D12\`, `bin\shader-replace\`). **No Xbox Series game files are included** — you supply your own Xbox Series title folder.
+Both ZIPs have a top-level `Larp\` folder. Close the game first. Merge that folder into the existing installation without creating a second `Larp\` level. Back up customized launch scripts before updating. UPDATE leaves `data\`, `cache\`, `game-dir.txt`, `controls.ini` and `options.ini` intact. The optional xess-cuda and Streamline components are separate downloads.
 
-## Updating without recompiling shaders
+Start `series-s.cmd` or `series-x.cmd`. Supply your game directory if prompted, wait for pipeline preparation, then press A or Enter. Both modes share F10 settings and saves. [Full setup instructions](setup-and-quickstart.md).
 
-Extract a new FULL zip to a *new* folder, then copy `cache\`, `data\` and `game-dir.txt` from the old folder — or simply extract the **UPDATE** zip over your existing folder. Starting from an empty `cache\` forces a full shader recompile.
+## Cache impact
+
+**FULL compared with v1.3.0-yu.2** for both downloads. Keep your cache folder. Shader translation and replacement programs changed, so the first launch can take longer.
 
 Since **v1.1.7 (PR #376)**, native Windows pipeline blobs are stored per adapter, driver version, and PIX mode (`cache\pipelines\blobs-windows-v1-<adapter>-<driver>-plain`), so driver updates automatically start a clean cache folder without colliding with older driver blobs. You can also relocate `cache\pipelines` to another drive with `LARP_PIPELINE_CACHE_DIR` or `pipeline_cache_dir` in `settings.ini` (**#512**).
 
-**Release policy:** Patch releases (`v1.1.x`) stay **Cache: NONE** whenever possible; shader-translator upgrades are batched together into major milestones (such as `v1.2.0`) so users only recompile once.
-
-## Shader/pipeline cache label (in every release's notes)
+## Shader and pipeline cache labels
 
 Every release states, right under its title, what updating from the previous release does to your cache — so you can skip an update if you don't want to recompile:
 
@@ -41,8 +30,4 @@ Every release states, right under its title, what updating from the previous rel
 | **PARTIAL** | Only pipelines for new/changed features are created on first launch (a bit longer, not a full recompile). The existing shader cache is reused. |
 | **FULL** | The shader translator or replacement shaders changed, so the first launch recompiles all shaders/pipelines (can take a while). Later launches reuse the new cache. Keep your `cache\` folder — it is invalidated automatically, deleting it changes nothing. |
 
-The label is per file when a release ships different builds (e.g. the NVIDIA zip can be **NONE** while the Linux zip in the same release is **FULL**). Maintainers: the label is decided by whether `crates/larp-shader/`, `crates/larp-gpu/src/shader_cache.rs` or `shaders/replace/` changed since the previous tag (`git diff <prev-tag>..<tag> -- crates/larp-shader crates/larp-gpu/src/shader_cache.rs shaders`) — any change there means **FULL** for that build; pipeline-only feature work is **PARTIAL**; neither is **NONE**.
-
-## Verifying a download
-
-Every release lists the SHA-256 of its zips and of `bin\larp.exe` in its notes. In PowerShell: `Get-FileHash .\the-file.zip -Algorithm SHA256`.
+The release notes also include the executable checksum. The native Windows pipeline cache stays scoped to the adapter, driver and PIX mode.

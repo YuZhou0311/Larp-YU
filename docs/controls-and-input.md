@@ -2,6 +2,14 @@
 
 ---
 
+## Gamepad P5
+
+Connect the USB controller before starting either launcher. The Windows package includes SDL 3.4.22 under `bin\p5` and a mapping for the Gamepad P5 device `36E6:3005`. The launcher selects this copy of SDL when it finds that device. The P5 reports its triggers as buttons in this mode. Check `logs\play.log` for `host pads: connected: Gamepad P5 slot=0`.
+
+Input and button icons are separate. If the controller works but the game shows keyboard icons, close the game and set `prompts = xbox` in `data\7952987A\menu_style.ini`. Leave controls on auto for keyboard hand-off. Other controllers can use the standard backends below.
+
+---
+
 ## 1. Mouse & Keyboard (`LARP_CONTROLS=auto|mnk|pad`)
 
 Stock `larp` only supported keyboard-as-gamepad buttons with no mouse input. Our **Enhanced Fork (v2+)** adds Raw Input (`WM_INPUT`) mouse camera look, mouse triggers, scroll-wheel cycling, PC keyboard key-cap prompts, and customizable `controls.ini` keybinds.
@@ -98,7 +106,7 @@ Enhanced `larp.exe` includes **native HID support** over **both USB and Bluetoot
 
 Without extra files, `larp.exe` reads pads through **XInput**, which only sees Xbox controllers (and pads that pretend to be one). A Nintendo Switch Pro Controller, 8BitDo pads in Switch/Android mode, or a generic Bluetooth gamepad can work everywhere else in Windows and still do nothing in the game.
 
-`larp.exe` can read those through **SDL3**'s gamepad API. It loads `SDL3.dll` at startup if the file is there; the package does not ship it.
+`larp.exe` can read those through **SDL3**'s gamepad API. It loads `SDL3.dll` at startup if the file is there; the P5-specific copy is in its own subdirectory.
 
 1. Download the official Windows build from the [SDL releases](https://github.com/libsdl-org/SDL/releases): `SDL3-<version>-win32-x64.zip` (larp is built against SDL 3.4's headers; take a 3.4.x or newer release).
 2. Extract **`SDL3.dll`** only, into **`Larp\bin\`** (next to `larp.exe`). To keep it somewhere else, set `$env:LARP_SDL_PATH` in `Larp\bin\launch.ps1` to that folder.

@@ -1,6 +1,6 @@
 # 日常试玩版
 
-双击 `series-x.cmd` 或 `series-s.cmd`。两个入口只切换主机型号，都运行 `bin\larp.exe`，共用本目录的 `data`、`cache` 和 `controls.ini`。在 `game-dir.txt` 的第一行写入游戏目录的完整路径。如需片头，可在命令行传入 `-Intro`。
+双击 `series-x.cmd` 或 `series-s.cmd`。两个入口只切换主机型号，都运行 `bin\larp.exe`，共用本目录的 `data`、`cache` 和 `controls.ini`。首次启动时，粘贴含有 `game_scarlett_master.exe` 的文件夹路径。验证后保存在 `game-dir.txt`，升级时会沿用。如需片头，可在命令行传入 `-Intro`。
 
 - F10 打开设置。分辨率、光线重建（RR）和部分帧生成后端需要重启后生效。切换 DLSS 档位时，游戏会重新创建部分渲染资源。
 - F9 打开性能面板。帧率上限在 F10 中选择 30、40 或 60。帧生成开启时，显示帧率可以高于基础帧率。

@@ -8,7 +8,7 @@
 
 To run your Xbox Series title on Windows, you need **two things**:
 1. **Your own unpacked Xbox Series game files folder** (legally obtained Xbox Series title files).
-2. **The full Larp-YU runtime folder** (which includes `configure.cmd`, `series-s.cmd`, `series-x.cmd`, `options.ini`, `bin\larp.exe`, `bin\D3D12\`, `bin\dlss\`, `bin\fsr\`, and `bin\shader-replace\`).
+2. **The full Larp-YU runtime folder** (which includes `series-s.cmd`, `series-x.cmd`, `options.ini`, `bin\larp.exe`, `bin\D3D12\`, `bin\dlss\`, `bin\fsr\`, and `bin\shader-replace\`).
 
 > [!WARNING]
 > **Download a `...-FULL.zip` release package (not "Source code (zip)")!**
@@ -19,18 +19,17 @@ To run your Xbox Series title on Windows, you need **two things**:
 Expected `Larp\` folder layout:
 ```text
 Larp\
-├── configure.cmd
 ├── series-s.cmd
 ├── series-x.cmd
 ├── options.ini
 ├── controls.ini          (optional — see docs/controls.example.ini)
-├── game-dir.txt          (created by configure.cmd)
+├── game-dir.txt          (created after the first folder prompt)
 ├── mods\                 (optional — drop .dll / .asi trainers here)
 ├── mfg\                  (optional — drop external winmm.dll / MFGUnlocker.dll here; also needs bin\streamline\ and LARP_MFG_UNLOCKER=1)
 └── bin\
-    ├── larp.exe          <-- replace this with the Enhanced release binary
+    ├── larp.exe
     ├── launch.ps1
-    ├── SDL3.dll
+    ├── p5\SDL3.dll       (USB Gamepad P5)
     ├── dlss\
     ├── fsr\
     ├── streamline\       (optional — NVIDIA Streamline: sl.interposer.dll, sl.common.dll, sl.dlss_g.dll, sl.reflex.dll, sl.pcl.dll; needed by MFGUnlocker)
@@ -42,10 +41,10 @@ Larp\
 ## 2. Step-by-Step First Launch
 
 ### Step 1 — Point Larp-YU to your Xbox Series game files folder
-Double-click **`configure.cmd`** inside your `Larp\` folder and select your unpacked **Xbox Series game files folder**. This writes `game-dir.txt`.
+Start `series-x.cmd` or `series-s.cmd`. When prompted, paste the path to the **folder** containing `game_scarlett_master.exe`. The launcher validates the folder and saves its path to `game-dir.txt`. Existing valid paths are reused. Both launchers share saves and F10 settings, including any explicit output resolution.
 
-### Step 2 — Apply the NVIDIA Shader Heap Fix (NVIDIA GPUs only)
-By default, NVIDIA's D3D12 driver limits the shader heap to **512 MiB**, which causes **`exit -2005270523` (`0x887A0005` Device Removed)** right after the loading screen.
+### Step 2 — Optional NVIDIA shader heap troubleshooting
+If you see a device removal error after loading, check the NVIDIA profile and the [troubleshooting guide](troubleshooting-and-crashes.md). Skip this step if your current profile works.
 
 With the Enhanced `larp.exe`, you **do not** need NVIDIA Profile Inspector. Open **Windows PowerShell as Administrator** and run **one** line (replace the path with your actual `Larp\bin\larp.exe` path):
 
@@ -79,7 +78,7 @@ Since **v1.1.8 (#852)**, `larp.exe` automatically prefers high-performance hardw
 > **Do I always launch via `series-s.cmd` or `series-x.cmd`?**
 > Yes! Do **not** double-click `larp.exe` directly — `series-s.cmd` and `series-x.cmd` set `LARP_CACHE_DIR`, `LARP_DATA_DIR`, `LARP_DLSS_PATH`, and `LARP_FSR_PATH`. You can right-click `series-s.cmd` or `series-x.cmd` and click **Send to > Desktop (create shortcut)** for one-click launching.
 >
-> **Prefer separate one-click launchers for KB+M, Xbox, and PlayStation gamepads?** See [docs/launchers/README.md](launchers/README.md) for pure-ASCII `.bat` templates with matching on-screen prompts (`keys` / `xbox` / `playstation` + DualSense adaptive triggers).
+> For a **Gamepad P5** in USB mode, connect it before launch. See the [P5 setup notes](controls-and-input.md#gamepad-p5).
 
 ### Step 5 — Wait for Shader Precompilation at Startup!
 On first launch (or after clearing `Larp\cache`), **all keyboard, mouse, and controller input is intentionally held** until the pipeline compilation counter at the top of the window reaches 100%. Once `play.log` prints:
@@ -96,7 +95,7 @@ Right after the counter reaches 100%, the title lands on its idle screen, which 
 
 - **Driver updates (v1.1.7+):** Native Windows pipeline caches are automatically scoped by adapter, driver version, and PIX mode (`cache\pipelines\blobs-windows-v1-<adapter>-<driver>-plain`, PR #376), so driver updates safely create a fresh folder without colliding with old blobs. You can delete older driver folders (or the legacy `cache\pipelines\blobs\` folder) to reclaim ~6 GB of disk space.
 - **Move pipeline cache to another drive (#512):** Set `LARP_PIPELINE_CACHE_DIR=D:\larp-pipelines` or add `pipeline_cache_dir = D:\larp-pipelines` in `data\7952987A\settings.ini`.
-- **Faster first compilation on Windows:** Optionally run `2b-Optional-Defender-Exclusion-RunAsAdmin.bat` (included in Windows zips) to exclude `cache\pipelines` from real-time antivirus scans.
+- **Upgrading from yu.2** — Close the game, back up any customized launch scripts, then merge the UPDATE archive’s `Larp` directory with the existing one. Retain `data`, `cache`, `controls.ini`, `options.ini` and `game-dir.txt`. Set the frame-rate cap in F10. The old `options.ini` frame_rate entry is ignored.
 - **Deleting `Larp\cache` never touches your saves** — saves always live in `Larp\data\`.
 
 ---

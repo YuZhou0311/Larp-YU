@@ -5,13 +5,22 @@ $bin = $PSScriptRoot
 $here = Split-Path -Parent $bin
 $exe = Join-Path $bin 'larp.exe'
 $console = if ($SeriesS) { 'series-s' } else { 'series-x' }
-$gameFile = Join-Path $here 'game-dir.txt'
-if (!(Test-Path -LiteralPath $gameFile -PathType Leaf)) { throw "Put the game folder in $gameFile" }
-$gameDir = ([string](Get-Content -LiteralPath $gameFile -Encoding UTF8 -TotalCount 1)).Trim().Trim('"')
-if (!$gameDir) { throw "Put the game folder in $gameFile" }
-$title = Join-Path $gameDir 'game_scarlett_master.exe'
-if (!(Test-Path -LiteralPath $title -PathType Leaf)) { throw "Check the folder in $gameFile. Missing $title" }
 if (!(Test-Path -LiteralPath $exe -PathType Leaf)) { throw "Missing $exe" }
+$gameFile = Join-Path $here 'game-dir.txt'
+$gameDir = ''
+if (Test-Path -LiteralPath $gameFile -PathType Leaf) {
+    $gameDir = ([string](Get-Content -LiteralPath $gameFile -Encoding UTF8 -TotalCount 1)).Trim().Trim('"')
+}
+if (!$gameDir -or !(Test-Path -LiteralPath ([IO.Path]::Combine($gameDir, 'game_scarlett_master.exe')) -PathType Leaf -ErrorAction SilentlyContinue)) {
+    $gameDir = ([string](Read-Host 'Game folder containing game_scarlett_master.exe')).Trim().Trim('"')
+    if (!$gameDir) { throw 'No game folder selected.' }
+    if (!(Test-Path -LiteralPath ([IO.Path]::Combine($gameDir, 'game_scarlett_master.exe')) -PathType Leaf)) {
+        throw 'Game executable not found. Check the folder and start again.'
+    }
+    $gameDir = (Resolve-Path -LiteralPath $gameDir).ProviderPath
+    Set-Content -LiteralPath $gameFile -Encoding UTF8 -Value $gameDir
+}
+$title = Join-Path $gameDir 'game_scarlett_master.exe'
 
 # An old options.ini may contain frame_rate. F10 owns this value now.
 $budget = 'default'
