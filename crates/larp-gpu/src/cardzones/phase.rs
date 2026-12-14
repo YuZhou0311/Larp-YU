@@ -67,6 +67,19 @@ pub(super) fn label(scope: Option<&str>, name: &str) -> u64 {
         "layer: ray-tracing structure builds" => 5,
         "layer: position copies for the builds" => 6,
         "layer: depth textures and their twins" => 7,
+        // 8 remains the catch-all. Keep auxiliary lists distinguishable
+        // from title work, including their independent sends on GRAPHICS.
+        "layer: the present's copy" => 9,
+        "layer: readback objects' bytes up" => 10,
+        "layer: texture uploads" => 11,
+        "layer: mip handles' copies" => 12,
+        "layer: uploads into texture objects" => 13,
+        "layer: card copies brought up to date" => 14,
+        "layer: copies between card copies" => 15,
+        "layer: compare of card copies" => 16,
+        "layer: preludes" => 17,
+        "layer: copies back behind the lists" => 18,
+        "layer: title's waits for earlier work, recorded again" => 19,
         _ => class_name_id(name).unwrap_or(8),
     };
     (id << 8) | kind
@@ -124,6 +137,14 @@ mod tests {
         }
         assert_eq!(label(None, "pipeline class 128"), 8);
         assert_eq!(label(None, "pipeline class x"), 8);
+    }
+
+    #[test]
+    fn auxiliary_lists_are_identifiable_in_and_out_of_phases() {
+        assert_eq!(label(None, "layer: the present's copy"), 9);
+        assert_eq!(label(None, "layer: card copies brought up to date"), 14);
+        assert_eq!(label(None, "layer: copies between card copies"), 15);
+        assert_eq!(label(Some("phase 7"), "layer: preludes"), (8 << 8) | 17);
     }
 
     #[test]

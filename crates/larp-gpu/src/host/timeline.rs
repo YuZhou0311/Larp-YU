@@ -143,7 +143,7 @@ mod tests {
             "display_error", "cadence_full"] {
             assert!(summary_event(event));
         }
-        for event in ["submit", "gpu", "signal", "execute", "sent", "wait"] {
+        for event in ["submit", "gpu", "gpu_feed", "signal", "execute", "sent", "wait"] {
             assert!(!summary_event(event));
         }
     }

@@ -745,11 +745,19 @@ impl Sending {
     /// A submission about to go to host queue `queue`.
     fn now(host: &crate::host::Host, queue: usize) -> Self {
         static SUBMISSIONS: AtomicU64 = AtomicU64::new(0);
-        Sending {
+        let sending = Sending {
             submission: SUBMISSIONS.fetch_add(1, Ordering::Relaxed) + 1,
             clock: phase::clock(host, queue),
             behind: WAITS[queue].swap(0, Ordering::Relaxed),
+        };
+        if phase::timeline() {
+            // Full traces only. Standalone uploads can consume a queue
+            // wait before the title submission represented by "sent".
+            crate::host::timeline::push("gpu_feed", queue, [
+                sending.submission, sending.clock, u64::from(sending.behind), 0,
+            ]);
         }
+        sending
     }
 }
 
