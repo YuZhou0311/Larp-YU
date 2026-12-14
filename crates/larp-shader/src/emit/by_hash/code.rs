@@ -750,5 +750,55 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
             // 1d8 s_nop 0
         ],
     },
+    // 03e3e26783a5799b, ray budgeting. Install both spans together. The branch
+    // uses the padding after endpgm and rejoins the original rate tests at 0x9c4.
+    // Only alpha (UD[6] = 1) and water (2) on a 1920x1088 reference view opt in.
+    // Spread the four-frame phase changes across 2x2 cells. For each cell use
+    // k = (frame + (((x >> 1) ^ (y & 2)) & 3)) >> 2, (kx, ky) = (k ^ (k >> 1), k >> 1).
+    // Only the low bits feed the original selection. A zero mask recovers the
+    // original phase. Nothing changes the rates, counter or compacted list format.
+    // s[40:43] is the bounds CBV. s[10:13], v10 are dead at this site. The
+    // disrupted scalar shifts have no live users beyond the two vector adds.
+    #[cfg(windows)]
+    Code {
+        len: 3456, fnv: 0xeb2ad04b850573f6, from: 0x9b4, to: 0x9b8,
+        every_host: true,
+        words: &[
+            0xBF8200C3,                          // 09b4 s_branch label_0CC4
+        ],
+    },
+    #[cfg(windows)]
+    Code {
+        len: 3456, fnv: 0xeb2ad04b850573f6, from: 0xcc4, to: 0xd38,
+        every_host: true,
+        words: &[
+            0xF4240294, 0xFA000040,              // 0cc4 s_buffer_load_dwordx2 s[10:11], s[40:43], 0x000040
+            0xF4240314, 0xFA000050,              // 0ccc s_buffer_load_dwordx2 s[12:13], s[40:43], 0x000050
+            0xBF068106,                          // 0cd4 s_cmp_eq_u32 s6, 1
+            0x85088083,                          // 0cd8 s_cselect_b32 s8, 3, 0
+            0xBF068206,                          // 0cdc s_cmp_eq_u32 s6, 2
+            0x85080883,                          // 0ce0 s_cselect_b32 s8, 3, s8
+            0xBF8CC07F,                          // 0ce4 s_waitcnt lgkmcnt(0)
+            0x850A0A0C,                          // 0ce8 s_cselect_b32 s10, s12, s10
+            0x850B0B0D,                          // 0cec s_cselect_b32 s11, s13, s11
+            0xBF06FF0A, 0x44F00000,              // 0cf0 s_cmp_eq_u32 s10, lit(0x44f00000)
+            0x85088008,                          // 0cf8 s_cselect_b32 s8, s8, 0
+            0xBF06FF0B, 0x44880000,              // 0cfc s_cmp_eq_u32 s11, lit(0x44880000)
+            0x85088008,                          // 0d04 s_cselect_b32 s8, s8, 0
+            0x2C100481,                          // 0d08 v_lshrrev_b32 v8, 1, v2
+            0x36120682,                          // 0d0c v_and_b32 v9, 2, v3
+            0x3A101109,                          // 0d10 v_xor_b32 v8, v9, v8
+            0x36101008,                          // 0d14 v_and_b32 v8, s8, v8
+            0x4A101007,                          // 0d18 v_add_nc_u32 v8, s7, v8
+            0x2C101082,                          // 0d1c v_lshrrev_b32 v8, 2, v8
+            0x2C121081,                          // 0d20 v_lshrrev_b32 v9, 1, v8
+            0x36141208,                          // 0d24 v_and_b32 v10, s8, v9
+            0x3A10110A,                          // 0d28 v_xor_b32 v8, v10, v8
+            0x4A100508,                          // 0d2c v_add_nc_u32 v8, v8, v2
+            0x4A120709,                          // 0d30 v_add_nc_u32 v9, v9, v3
+            0xBF82FF23,                          // 0d34 s_branch label_09C4
+        ],
+    },
+
 ]
 }
