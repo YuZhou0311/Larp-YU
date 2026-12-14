@@ -1,5 +1,8 @@
 # 4K 渲染管线下一阶段优化方案
 
+> [本轮执行记录与未达项](4k-render-pipeline-results.zh-CN.md) · [逐段成绩](4k-arc-metrics.csv)
+> 本页保留立项时的假设，实际启用范围和交付配置以执行记录为准。
+
 2026-12-14 · 分支基线 `1e53bfc9` · Windows D3D12 · RTX 5070 12 GB
 
 [本轮实测与排除项](4k-queue-experiments.zh-CN.md) · [逐段 CSV](4k-queue-trials.csv) · [上轮交付基线](4k-execution.zh-CN.md) · [画质回退点](4k-rr-guides.zh-CN.md)
