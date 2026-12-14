@@ -403,9 +403,47 @@ pub(crate) fn flush_async_if_external() {
     }
 }
 
+/// With the recorders at HIGHEST, the only consumer of their FIFO can be
+/// preempted even when the GPU is running out of work. Match the producers
+/// on the dedicated worker only. This never changes a device queue, the
+/// process priority class, a title thread or any synchronisation policy.
+#[cfg(windows)]
+fn align_submit_worker() {
+    use windows::Win32::System::Threading::{
+        GetCurrentProcess, GetCurrentThread, GetPriorityClass, GetThreadPriority, SetThreadPriority,
+        THREAD_PRIORITY_HIGHEST,
+    };
+    if crate::host::on_wine() || !larp_core::switch::on("LARP_SUBMIT_PRIORITY") {
+        return;
+    }
+    // SAFETY: both pseudo-handles belong to this process and the latter
+    // names this worker, whose lifetime is dedicated to the submit loop.
+    unsafe {
+        let thread = GetCurrentThread();
+        let class = GetPriorityClass(GetCurrentProcess());
+        let was = GetThreadPriority(thread);
+        if can_raise_submit_worker(class, was) {
+            match SetThreadPriority(thread, THREAD_PRIORITY_HIGHEST) {
+                Ok(()) => tracing::info!(was, now = GetThreadPriority(thread), "raised D3D12 submission worker"),
+                Err(error) => tracing::warn!(%error, "could not raise D3D12 submission worker"),
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn can_raise_submit_worker(class: u32, current: i32) -> bool {
+    use windows::Win32::System::Threading::{REALTIME_PRIORITY_CLASS, THREAD_PRIORITY_HIGHEST};
+    // GetPriorityClass returns zero and GetThreadPriority returns i32::MAX
+    // on error. Leave an already higher priority untouched as well.
+    class != 0 && class != REALTIME_PRIORITY_CLASS.0 && current < THREAD_PRIORITY_HIGHEST.0
+}
+
 fn async_queue_worker() {
     ON_ASYNC_WORKER.set(true);
     crate::host::frame_thread();
+    #[cfg(windows)]
+    align_submit_worker();
     let handoff = queue_handoff();
     let mut local = std::collections::VecDeque::new();
     loop {
@@ -1603,6 +1641,20 @@ static NEWER_FUNCTIONS: Table<38> = Table(queue_table(true));
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn submission_worker_keeps_higher_and_unavailable_priorities() {
+        use windows::Win32::System::Threading::{NORMAL_PRIORITY_CLASS, REALTIME_PRIORITY_CLASS};
+        let normal = NORMAL_PRIORITY_CLASS.0;
+        assert!(can_raise_submit_worker(normal, 0));
+        assert!(can_raise_submit_worker(normal, 1));
+        for current in [2, 15, i32::MAX] {
+            assert!(!can_raise_submit_worker(normal, current));
+        }
+        assert!(!can_raise_submit_worker(0, 0));
+        assert!(!can_raise_submit_worker(REALTIME_PRIORITY_CLASS.0, 0));
+    }
 
     #[test]
     fn detached_prefix_precedes_new_work_without_waiting_for_a_batch() {
