@@ -111,6 +111,7 @@ use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 use windows::core::Interface;
 
 pub(crate) mod cadence;
+pub(crate) mod transfers;
 mod counts;
 mod phase;
 
@@ -262,6 +263,14 @@ pub(crate) fn discard(list: &HostList) {
 /// measures its read-back takes.
 fn stamps(count: u32) -> Option<Stamps> {
     let device = &crate::host::host()?.device;
+    stamps_of(device, count, D3D12_QUERY_HEAP_TYPE_TIMESTAMP)
+}
+
+fn stamps_of(
+    device: &windows::Win32::Graphics::Direct3D12::ID3D12Device,
+    count: u32,
+    kind: windows::Win32::Graphics::Direct3D12::D3D12_QUERY_HEAP_TYPE,
+) -> Option<Stamps> {
     let mut heap: Option<ID3D12QueryHeap> = None;
     let mut back: Option<ID3D12Resource> = None;
     let readback = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() };
@@ -280,7 +289,7 @@ fn stamps(count: u32) -> Option<Stamps> {
     unsafe {
         device
             .CreateQueryHeap(
-                &D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP, Count: count, NodeMask: 0 },
+                &D3D12_QUERY_HEAP_DESC { Type: kind, Count: count, NodeMask: 0 },
                 &mut heap,
             )
             .ok()?;

@@ -247,6 +247,7 @@ pub(crate) struct Host {
     /// card's memory, run beside the host queues ([`Host::copy_send`]); its
     /// fence, signalled behind each send.
     copy_queue: ID3D12CommandQueue,
+    copy_times: Option<crate::cardzones::transfers::Copies>,
     copy_fence: ID3D12Fence,
     /// The last value signalled on `copy_fence` (sent under the submission
     /// lock).
@@ -3031,6 +3032,7 @@ fn create() -> windows::core::Result<Host> {
         say_card(adapter.as_ref());
         tracing::info!("host device: D3D12 device made");
         Ok(Host {
+            copy_times: crate::cardzones::transfers::Copies::new(&device, &copy_queue),
             native: native::Native::create(&device),
             device,
             queues: [queue, compute],
@@ -9000,6 +9002,11 @@ impl Host {
                 runs.emit(k, info, opt, |i, len| emit(i, 0, len));
             }
         };
+        let measure = |list: &ID3D12GraphicsCommandList| {
+            self.copy_times.as_ref()?.begin(
+                &self.copy_queue, &self.copy_fence, self.copy_sent.load(Ordering::Acquire), number, list,
+            )
+        };
         let mut first_list: Option<Small> = None;
         if opt && count > 1 {
             let Some((lease, list)) = self.copy_list() else {
@@ -9023,11 +9030,15 @@ impl Host {
                 // enhanced barrier orders overlapping runs on a COPY queue.
                 let sent = unsafe {
                     crate::submitzones::host(|| -> windows::core::Result<()> {
+                        let sample = measure(&list);
                         for r_idx in 0..count {
                             if r_idx > 0 {
                                 list7.Barrier(&[group]);
                             }
                             emit_run(&list, r_idx, &mut local);
+                        }
+                        if let Some(s) = sample {
+                            s.finish(&list);
                         }
                         list.Close()?;
                         self.copy_queue.ExecuteCommandLists(&[Some(list.cast()?)]);
@@ -9059,7 +9070,11 @@ impl Host {
             // caller keeps them until this one has).
             let sent = unsafe {
                 crate::submitzones::host(|| -> windows::core::Result<()> {
+                    let sample = measure(&list);
                     emit_run(&list, r_idx, &mut local);
+                    if let Some(s) = sample {
+                        s.finish(&list);
+                    }
                     list.Close()?;
                     self.copy_queue.ExecuteCommandLists(&[Some(list.cast()?)]);
                     Ok(())

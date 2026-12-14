@@ -54,6 +54,7 @@ fn summary_event(name: &str) -> bool {
         | "inline_begin" | "inline_end" | "present_copy" | "idle_gap" | "tile_work" | "copy_bytes"
         | "rt_plan" | "rt_dependency" | "rt_batch" | "gpu_phase" | "gpu_cal" | "native"
         | "gpu_work" | "gpu_draw" | "gpu_miss"
+        | "copy_gpu" | "copy_full" | "copy_issue"
         | "rx_link" | "rx_gpu" | "rx_os" | "rx_driver" | "rx_cpu" | "rx_poll"
         | "present_gpu" | "cadence_full" | "display" | "refresh" | "display_error")
 }
