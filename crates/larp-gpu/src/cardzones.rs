@@ -111,6 +111,7 @@ use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 use windows::core::Interface;
 
 pub(crate) mod cadence;
+mod counts;
 mod phase;
 
 /// The mark at the start of a list ([`own`]): what the title records before
@@ -203,6 +204,7 @@ struct Mark {
 #[derive(Default)]
 struct Marks {
     stamps: Option<Stamps>,
+    counts: counts::Capture,
     /// Mark `i` is at timestamp `i`.
     marks: Vec<Mark>,
     /// Whether this recording takes timestamps: a profiler was connected
@@ -236,6 +238,7 @@ impl OnList {
         self.key.store(0, Ordering::Relaxed);
         let mut m = self.marks();
         m.marks.clear();
+        m.counts.reset();
         (m.on, m.closed, m.probed) = (false, 0, false);
     }
 
@@ -357,6 +360,7 @@ fn marked(
     if !m.on {
         return;
     }
+    m.counts.end(list);
     if m.marks.len() == limit() {
         FULL.fetch_add(1, Ordering::Relaxed);
         return;
@@ -366,6 +370,12 @@ fn marked(
         // SAFETY: an open list and its own heap.
         for cmd in std::iter::once(list).chain(other) {
             unsafe { cmd.EndQuery(&stamps.heap, D3D12_QUERY_TYPE_TIMESTAMP, at) };
+        }
+    }
+    if other.is_none() && phase::mode() == phase::Mode::Classes && counts::enabled() {
+        let label = phase::label(scope, &name);
+        if label & 128 != 0 {
+            m.counts.begin(list, at, label);
         }
     }
     m.marks.push(Mark { scope, name });
@@ -392,6 +402,7 @@ fn close_on(
     if !m.on || count == 0 {
         return;
     }
+    m.counts.close(list, other.is_none());
     let Some(stamps) = &m.stamps else {
         return;
     };
@@ -884,6 +895,7 @@ fn landed_on(queue: usize, zones: &OnList, sent: Sending) {
         sum(queue, &m.marks, t);
         if phase::timeline() && crate::host::timeline::on() {
             phase::spans(queue, sent.submission, &m.marks, t);
+            m.counts.landed(queue, t);
         }
         // The list's end: its close, or behind the read-back a close that
         // measured it took first, so that the time to the next list holds

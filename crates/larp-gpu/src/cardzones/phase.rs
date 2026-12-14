@@ -54,7 +54,7 @@ pub(super) fn class_name(flags: u8) -> &'static str {
     &NAMES.get_or_init(|| std::array::from_fn(|i| format!("pipeline class {i}")))[usize::from(flags)]
 }
 
-fn label(scope: Option<&str>, name: &str) -> u64 {
+pub(super) fn label(scope: Option<&str>, name: &str) -> u64 {
     let id = scope.and_then(|s| s.strip_prefix("phase "))
         .and_then(|s| s.split(':').next()?.parse::<u32>().ok())
         .map_or(0, |n| u64::from(n) + 1);
