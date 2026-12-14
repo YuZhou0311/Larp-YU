@@ -14,6 +14,8 @@
 
 `-NativeCompute` 也允许图形队列在上一批计算运行时上传尚未公开的新纹理，已公开的旧纹理仅可并行读取。需要单独关闭这项调度时，在启动前将 `LARP_ASYNC_MIP_UPLOADS` 设为 `0`。
 
+`series-x.cmd -NativeCompute -AdaptiveMips` 还可在原生 Windows 的 NVIDIA 独显上按复用情况和显存预算保留更多暂时不用的完整纹理。需要独立纹理上传可用。不会修改纹理层级或游戏流送设置。RTX 5070 的海边转向测试中平均多用约 467 MiB 本地显存，平均帧率约提高 0.8%。去掉 `-AdaptiveMips` 恢复原缓存策略。若同时指定这两个参数，已有的 `LARP_KEPT_MIPS_MB` 有效数值会优先于动态上限，设为 0 可关闭保留。
+
 ## Gamepad P5
 
 如果 Windows 将手柄识别为 `Gamepad P5`（USB `36E6:3005`），请在启动游戏前接好手柄。启动器会在检测到这款手柄时加载 `bin\p5\SDL3.dll`，其他情况下保留原来的输入方式。当前 USB 模式的两个扳机按按键读取，只有松开和按下两种状态。

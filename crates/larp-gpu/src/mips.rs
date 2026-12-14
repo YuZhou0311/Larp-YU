@@ -151,9 +151,15 @@
 //! slots, their holds and lingers) is the registry's, by handle.
 //!
 //! **The limit.** The kept textures are a cache of the card's budget
-//! (`crate::cardmem`): they may hold what the target leaves. While the
-//! card's use is far under the target nothing is dropped, and the host
-//! textures' heaps grow as they fill (`crate::texheap`). Near it they stop
+//! (`crate::cardmem`). Every release enforces a ceiling on the unreferenced
+//! textures. An explicit `LARP_KEPT_MIPS_MB` always takes precedence over
+//! the default [`kept_limit`] and optional [`reuse_limit`]. With independent
+//! uploads on a discrete NVIDIA GPU, `LARP_ADAPTIVE_MIPS=1` can increase
+//! the default ceiling while complete textures are being reused and the
+//! system reports sufficient local headroom. No budget means no retention.
+//!
+//! Below the target the host textures' heaps can grow as they fill
+//! (`crate::texheap`). Near it they stop
 //! growing, and the kept side is dropped least recently kept first until
 //! the heaps' free space is the budget's reserve and what the use is past
 //! the target less the reserve: `free >= use + reserve - target`, so that
@@ -1653,6 +1659,7 @@ struct Store {
     looked: Option<u64>,
     /// The kept-side ceiling at that look (zero without a budget).
     limit: u64,
+    reuse: ReuseWindow,
 }
 
 impl Store {
@@ -1661,6 +1668,7 @@ impl Store {
     /// hashes; none: not on the card (counted).
     fn find(&mut self, name: Name, key: &[u32; 14], texinfo: usize) -> Option<(Arc<Hosted>, Option<Arc<Hashes>>)> {
         let Some(s) = self.by_name.get_mut(&name) else {
+            self.reuse.request(false);
             add(NOT_FOUND, 1);
             return None;
         };
@@ -1677,6 +1685,7 @@ impl Store {
             return None;
         }
         if s.users == 0 {
+            self.reuse.request(true);
             self.kept.remove(&s.since);
             self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
             add(FROM_KEPT, 1);
@@ -1746,6 +1755,7 @@ impl Store {
             return;
         }
         self.looked = Some(frame);
+        let useful = self.reuse.advance();
         self.prune_going(finished, frame);
         if self.kept.is_empty() {
             return;
@@ -1756,7 +1766,13 @@ impl Store {
             self.trim_to_limit(frame);
             return;
         };
-        self.limit = kept_limit(f.target(), kept_cap());
+        let cap = kept_cap();
+        let base = kept_limit(f.target(), cap);
+        self.limit = if cap.is_none() && adaptive_kept() {
+            reuse_limit(base, f.target(), f.used, f.reserve(), self.kept_bytes, self.limit, useful)
+        } else {
+            base
+        };
         self.trim_to_limit(frame);
         let asked = f.used.saturating_add(f.reserve()).saturating_sub(f.target());
         if asked == 0 {
@@ -1883,6 +1899,132 @@ mod going_tests {
         eprintln!(
             "pending queue entries={ENTRIES}, iterations={ITERATIONS}, old={old_elapsed:?}, new={new_elapsed:?}"
         );
+    }
+}
+
+fn adaptive_kept() -> bool {
+    static ENABLED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        let enabled = cfg!(windows)
+            && larp_core::switch::on("LARP_ADAPTIVE_MIPS")
+            && crate::host::host().is_some_and(|h| h.independent_mips() && h.is_discrete_nvidia());
+        if enabled {
+            tracing::info!("inactive mip textures: adapting to recent reuse and local memory budget");
+        }
+        enabled
+    });
+    *ENABLED
+}
+
+/// Only the inactive side of the immutable texture store may grow. Track
+/// hits on kept entries, excluding lookups of textures currently shown.
+/// A history of misses alone (a one-way streaming workload) is insufficient.
+#[derive(Default)]
+struct ReuseWindow {
+    history: [(u32, u32); 30],
+    next: usize,
+    current: (u32, u32),
+    total: (u64, u64),
+}
+
+impl ReuseWindow {
+    fn request(&mut self, found: bool) {
+        self.current.0 = self.current.0.saturating_add(u32::from(found));
+        self.current.1 = self.current.1.saturating_add(1);
+    }
+
+    fn advance(&mut self) -> bool {
+        let (old_hits, old_requests) = self.history[self.next];
+        self.total.0 += u64::from(self.current.0);
+        self.total.1 += u64::from(self.current.1);
+        self.total.0 -= u64::from(old_hits);
+        self.total.1 -= u64::from(old_requests);
+        self.history[self.next] = std::mem::take(&mut self.current);
+        self.next = (self.next + 1) % self.history.len();
+        self.total.0 >= 16 && self.total.0 * 8 >= self.total.1
+    }
+}
+
+fn reuse_limit(
+    base: u64,
+    target: u64,
+    used: u64,
+    reserve: u64,
+    kept: u64,
+    previous: u64,
+    useful: bool,
+) -> u64 {
+    const EXTRA_RESERVE: u64 = 192 << 20;
+    const MAX_KEPT: u64 = 1 << 30;
+    const DECAY: u64 = 8 << 20;
+    let high = (target / 10).min(MAX_KEPT);
+    let spare = target.saturating_sub(used).saturating_sub(reserve).saturating_sub(EXTRA_RESERVE);
+    if useful && spare > 0 {
+        base.max(high.min(kept.saturating_add(spare)))
+    } else {
+        // Trim gradually as demand subsides. Actual memory pressure retains
+        // its own eviction loop independently of this soft limit.
+        base.max(high.min(previous.min(kept).saturating_sub(DECAY)))
+    }
+}
+
+#[cfg(test)]
+mod reuse_window_tests {
+    use super::{ReuseWindow, reuse_limit};
+    const G: u64 = 1 << 30;
+    const M: u64 = 1 << 20;
+
+    #[test]
+    fn idle_or_one_way_streaming_does_not_expand_the_store() {
+        let mut window = ReuseWindow::default();
+        assert!(!window.advance());
+        for _ in 0..120 {
+            for _ in 0..64 {
+                window.request(false);
+            }
+            assert!(!window.advance());
+        }
+        for _ in 0..30 {
+            assert!(!window.advance());
+        }
+        for _ in 0..15 {
+            window.request(true);
+        }
+        assert!(!window.advance());
+        window.request(true);
+        assert!(window.advance());
+        for _ in 0..28 {
+            assert!(window.advance());
+        }
+        assert!(!window.advance());
+    }
+
+    #[test]
+    fn explicit_reuse_must_be_a_material_fraction_of_inactive_lookups() {
+        let mut window = ReuseWindow::default();
+        for i in 0..129 {
+            window.request(i < 16);
+        }
+        assert!(!window.advance());
+        window.request(true);
+        assert!(window.advance());
+        window.request(false);
+        assert!(window.advance());
+    }
+
+    #[test]
+    fn growth_is_bounded_by_real_headroom_and_reverses_gradually() {
+        let base = 428 * M;
+        let target = 10 * G;
+        let reserve = 256 * M;
+        let f = |used, kept, last, reuse| reuse_limit(base, target, used, reserve, kept, last, reuse);
+        assert_eq!(f(8 * G, base, base, true), G);
+        assert_eq!(f(target - reserve - 260 * M, base, base, true), base + 68 * M);
+        assert_eq!(f(target - reserve - 192 * M, G, G, true), G - 8 * M);
+        assert_eq!(f(target + G, base, G, true), base);
+        assert_eq!(f(0, G, G, false), G - 8 * M);
+        assert_eq!(f(0, 0, 0, false), base);
+        assert_eq!(f(0, u64::MAX, u64::MAX, true), G);
+        assert_eq!(reuse_limit(128 * M, 768 * M, 1, 64 * M, 0, 0, true), 128 * M);
     }
 }
 
