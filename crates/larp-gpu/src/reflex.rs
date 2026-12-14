@@ -116,7 +116,10 @@ enum Kind {
     PresentEnd = 5,
 }
 
+mod report;
+
 struct Api {
+    report: Option<report::Reader>,
     /// Through Streamline (`crate::slfg`, whose frame generation needs its
     /// Reflex): the NVAPI fields are not used.
     streamline: bool,
@@ -260,7 +263,14 @@ fn load() -> Result<Api, String> {
             -1
         }
         tracing::info!("Reflex: through Streamline (its frame generation needs Streamline's Reflex and PCL markers)");
-        return Ok(Api { streamline: true, device: 0, set_sleep_mode: unused_mode, sleep: unused_sleep, marker: unused_marker });
+        return Ok(Api {
+            streamline: true,
+            device: 0,
+            set_sleep_mode: unused_mode,
+            sleep: unused_sleep,
+            marker: unused_marker,
+            report: None,
+        });
     }
     let name: Vec<u16> = "nvapi64.dll\0".encode_utf16().collect();
     // SAFETY: a terminated name.
@@ -300,7 +310,14 @@ fn load() -> Result<Api, String> {
     if status != 0 {
         return Err(format!("NvAPI_Initialize: status {status}"));
     }
-    Ok(Api { streamline: false, device: host.device.as_raw() as usize, set_sleep_mode, sleep, marker })
+    Ok(Api {
+        streamline: false,
+        device: host.device.as_raw() as usize,
+        set_sleep_mode,
+        sleep,
+        marker,
+        report: report::Reader::load(query),
+    })
 }
 
 /// The counter the frames' numbers come from (the first is 1).
@@ -556,11 +573,14 @@ pub(crate) fn presenting() -> u64 {
 }
 
 /// The present [`present_begin`] opened has been made.
-pub(crate) fn present_end(frame: u64) {
+pub(crate) fn present_end(frame: u64, title: u64) {
     if frame != 0
         && let Some(api) = api()
     {
         mark(api, frame, Kind::PresentEnd);
+        if let Some(report) = &api.report {
+            report.present(api.device, frame, title);
+        }
     }
 }
 

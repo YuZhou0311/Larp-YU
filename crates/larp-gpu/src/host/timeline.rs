@@ -54,6 +54,7 @@ fn summary_event(name: &str) -> bool {
         | "inline_begin" | "inline_end" | "present_copy" | "idle_gap" | "tile_work" | "copy_bytes"
         | "rt_plan" | "rt_dependency" | "rt_batch" | "gpu_phase" | "gpu_cal" | "native"
         | "gpu_work" | "gpu_draw" | "gpu_miss"
+        | "rx_link" | "rx_gpu" | "rx_os" | "rx_driver" | "rx_cpu" | "rx_poll"
         | "present_gpu" | "cadence_full" | "display" | "refresh" | "display_error")
 }
 
@@ -139,6 +140,7 @@ mod tests {
     fn summary_keeps_both_present_paths_without_per_list_traffic() {
         for event in ["present", "queued", "flip", "inline_begin", "inline_end", "idle_gap", "rt_plan",
             "tile_work", "copy_bytes", "gpu_cal", "gpu_phase", "gpu_work", "gpu_draw", "gpu_miss",
+            "rx_link", "rx_gpu", "rx_os", "rx_driver", "rx_cpu", "rx_poll",
             "present_gpu", "display", "refresh",
             "display_error", "cadence_full"] {
             assert!(summary_event(event));
