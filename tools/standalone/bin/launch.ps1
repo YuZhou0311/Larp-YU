@@ -32,6 +32,24 @@ $env:LARP_CACHE_DIR = Join-Path $here 'cache'
 $env:LARP_DATA_DIR = Join-Path $here 'data'
 $env:LARP_DLSS_PATH = Join-Path $bin 'dlss'
 $env:LARP_FSR_PATH = Join-Path $bin 'fsr'
+# The P5 in USB HID mode exposes a joystick with no built-in SDL gamepad
+# mapping. Keep the native XInput / PlayStation path for other devices.
+$padDir = Join-Path $bin 'p5'
+if (Test-Path -LiteralPath (Join-Path $padDir 'SDL3.dll') -PathType Leaf) {
+    $p5 = $null
+    try {
+        $p5 = Get-CimInstance -ClassName Win32_PnPEntity -OperationTimeoutSec 3 -Filter "PNPClass='HIDClass' AND DeviceID LIKE '%VID_36E6&PID_3005%'" |
+            Where-Object { $_.Present -and $_.DeviceID -like 'HID\VID_36E6&PID_3005\*' } |
+            Select-Object -First 1
+    } catch { Write-Warning "Could not query USB gamepads. $($_.Exception.Message)" }
+    if ($p5) {
+        $env:LARP_SDL_PATH = $padDir
+        $mapping = '0300b03ee63600000530000000000000,Gamepad P5,a:b0,b:b1,x:b3,y:b4,back:b10,guide:b12,start:b11,leftstick:b13,rightstick:b14,leftshoulder:b6,rightshoulder:b7,dpup:h0.1,dpright:h0.2,dpdown:h0.4,dpleft:h0.8,leftx:a0,lefty:a1,rightx:a3,righty:a4,lefttrigger:b8,righttrigger:b9,platform:Windows,'
+        $env:SDL_GAMECONTROLLERCONFIG = ($mapping + [char]10 + $env:SDL_GAMECONTROLLERCONFIG).TrimEnd()
+        Write-Host 'Gamepad P5 | SDL'
+    }
+}
+
 $env:LARP_TRAINER = '1'
 $env:LARP_BORDERLESS_EXACT = '1'
 $env:LARP_RENDER_GRAPH = '1'
