@@ -466,6 +466,32 @@ pub(crate) fn texture(
     Texture { sync, access, layout, resource: texture.as_raw(), sub, flags: 0 }
 }
 
+/// Logical uses of a hosted texture are tracked as state bits, including
+/// simultaneous shader and copy reads. A shared native compute queue cannot
+/// consume the corresponding legacy PIXEL_SHADER_RESOURCE state. Use explicit
+/// queue-neutral layouts for the texture's entire life, starting at COMMON.
+pub(crate) fn hosted(texture: &ID3D12Resource, before: u32, after: u32) -> Texture {
+    use windows::core::Interface;
+    hosted_barrier(texture.as_raw(), before, after)
+}
+
+fn hosted_barrier(resource: *mut std::ffi::c_void, before: u32, after: u32) -> Texture {
+    // Only a newly allocated texture starts in COMMON. The first
+    // publication transitions it even when the batch only shows it.
+    let (sync_before, access_before) = if before == 0 {
+        (SYNC_NONE, ACCESS_NO_ACCESS)
+    } else {
+        state_sync_access(before)
+    };
+    let (sync_after, access_after) = state_sync_access(after);
+    Texture {
+        sync: [sync_before, sync_after],
+        access: [access_before, access_after],
+        layout: [state_layout(before), state_layout(after)],
+        resource, sub: WHOLE, flags: 0,
+    }
+}
+
 /// Transitions all subresources of a `LAYOUT_SHADER_RESOURCE` texture into
 /// `LAYOUT_UNORDERED_ACCESS` for compute writes and back to `LAYOUT_SHADER_RESOURCE`.
 pub(crate) fn srv_to_uav_around(texture: &ID3D12Resource) -> [Texture; 2] {
@@ -1358,7 +1384,7 @@ pub(crate) fn compute_scope(globals: &[Global], textures: &[Texture]) -> bool {
         })
 }
 
-fn on_title(list: &HostList, globals: &[Global], textures: &[Texture]) {
+pub(crate) fn on_title(list: &HostList, globals: &[Global], textures: &[Texture]) {
     list.list7.typed_barriers(globals, textures, |l| record(l, globals, textures));
 }
 
@@ -2454,6 +2480,31 @@ mod tests {
         let all: Vec<Transition> = (0..MOST_RECORDS as usize + 5).map(t).collect();
         let runs: Vec<usize> = transition_runs(&all).map(<[Transition]>::len).collect();
         assert_eq!(runs, vec![MOST_RECORDS as usize, 5]);
+    }
+
+    #[test]
+    fn hosted_upload_and_loaded_handle_agree_on_queue_neutral_reads() {
+        let barrier = |a, b| hosted_barrier(std::ptr::null_mut(), a, b);
+        let first = barrier(0, 0x400);
+        assert_eq!(first.layout, [LAYOUT_COMMON, LAYOUT_COPY_DEST]);
+        assert_eq!(first.access, [ACCESS_NO_ACCESS, ACCESS_COPY_DEST]);
+        assert_eq!(first.sync, [SYNC_NONE, SYNC_COPY]);
+        for (rest, layout, extra_sync, extra_access) in [
+            (0xc0, LAYOUT_SHADER_RESOURCE, 0, 0),
+            (0x8c0, LAYOUT_GENERIC_READ, SYNC_COPY, ACCESS_COPY_SOURCE),
+        ] {
+            let publish = barrier(0x400, rest);
+            let update = barrier(rest, 0x400);
+            assert_eq!(publish.layout, [LAYOUT_COPY_DEST, layout]);
+            assert_eq!(publish.sync, [SYNC_COPY, SYNC_ALL_SHADING | extra_sync]);
+            assert_eq!(publish.access, [ACCESS_COPY_DEST, ACCESS_SHADER_RESOURCE | extra_access]);
+            assert_eq!(publish.sub, WHOLE);
+            assert_eq!(barrier(0, rest).layout, [LAYOUT_COMMON, layout]);
+            assert_eq!(update.layout, [layout, LAYOUT_COPY_DEST]);
+            assert_eq!(update.access, [publish.access[1], publish.access[0]]);
+            assert!(compute_scope(&[], &[publish, update]));
+            assert!(!compute_scope(&[], &[barrier(rest, 0x4)]));
+        }
     }
 
     #[test]

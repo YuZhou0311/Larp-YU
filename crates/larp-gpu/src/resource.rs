@@ -1286,7 +1286,7 @@ pub(crate) struct HostTexture {
     /// ([`cast_at`]): counted while it lives.
     cast_viewed: std::sync::atomic::AtomicBool,
     /// For a texture of the layer's own, which no barrier of the title's
-    /// is passed to: the legacy state it is in whenever no command of a
+    /// is passed to: the use bits it holds whenever no command of a
     /// list is using it otherwise. A list that needs another state for a
     /// use moves it there and back before it closes
     /// (`HostList::own_use`), so every list finds it there with no word
@@ -1296,6 +1296,9 @@ pub(crate) struct HostTexture {
     /// in, which holds the views' reads and the copies out of it). None
     /// for a title texture's host copy.
     rest: Option<u32>,
+    /// The loaded handle and all its upload lists use enhanced barriers
+    /// when the host has a native compute queue. Twins stay on legacy.
+    pub(crate) shared_read_layout: bool,
 }
 
 /// The layouts of a host texture's subresources ([`HostTexture::layouts`]):
@@ -2219,6 +2222,7 @@ impl HostTexture {
             casts: Box::default(),
             cast_viewed: std::sync::atomic::AtomicBool::new(false),
             rest: None,
+            shared_read_layout: false,
         }
     }
 
@@ -2237,6 +2241,10 @@ impl HostTexture {
     fn at_handle(texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource, rest: u32) -> HostTexture {
         use std::sync::atomic::Ordering::Relaxed;
         let mut own = HostTexture::own(texture, rest);
+        if crate::host::host().is_some_and(|h| h.shared_host_textures()) {
+            own.shared_read_layout = true;
+            own.layouts.get_mut().unwrap_or_else(|e| e.into_inner()).all = crate::barriers::state_layout(rest);
+        }
         HOST_TEXTURES[1].fetch_sub(own.bytes, Relaxed);
         own.bytes = 0;
         own
@@ -3436,12 +3444,13 @@ pub(crate) fn placed_host_desc(desc: &[u32; 14]) -> Option<windows::Win32::Graph
 }
 
 /// A host texture for a texture the title placed in memory, with the
-/// resource description `desc` (words), made in the copy destination state.
+/// resource description `desc` (words). Start at COMMON for enhanced
+/// barriers or at COPY_DEST for legacy upload lists.
 pub(crate) fn placed_host_texture(desc: &[u32; 14]) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, u64)> {
-    const COPY_DEST: u32 = 0x400;
+    let initial = crate::host::host()?.hosted_initial().0 as u32;
     // SAFETY: 56 bytes in the description's layout.
     let d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
-    host_texture(&d, COPY_DEST, std::ptr::null(), None, 0).map(|(t, _, bytes)| (t, bytes))
+    host_texture(&d, initial, std::ptr::null(), None, 0).map(|(t, _, bytes)| (t, bytes))
 }
 
 /// Textures the title placed in its own memory and views without a

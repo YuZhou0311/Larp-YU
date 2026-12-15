@@ -9267,21 +9267,16 @@ impl Host {
                 .filter(|h| seen.insert(std::ptr::from_ref(*h) as usize))
                 .filter_map(|h| Some((h, h.texture(crate::texevents::Maker::Drain)?)))
                 .collect();
-            let to_copy: Vec<D3D12_RESOURCE_BARRIER> = textures
-                .iter()
-                .filter(|(h, _)| h.ready())
-                .map(|(_, texture)| transition(texture, read, D3D12_RESOURCE_STATE_COPY_DEST))
-                .collect();
-            let to_read: Vec<D3D12_RESOURCE_BARRIER> =
-                textures.iter().map(|(_, texture)| transition(texture, D3D12_RESOURCE_STATE_COPY_DEST, read)).collect();
+            let mut barriers = HostedBarriers::new(self);
+            let initial = self.hosted_initial();
             // SAFETY: the list's last submission finished; live textures and
             // upload buffers (retired below, held by the drain until then),
             // footprints inside them.
             let sent = unsafe {
                 (|| -> windows::core::Result<()> {
-                    if !to_copy.is_empty() {
-                        list.ResourceBarrier(&to_copy);
-                    }
+                    barriers.record(&list, textures.iter().map(|&(h, t)| {
+                        (t, if h.ready() { read } else { initial }, D3D12_RESOURCE_STATE_COPY_DEST)
+                    }));
                     for upload in &drained.uploads {
                         let Some((buffer, copies)) = upload.copies() else { continue };
                         let Some(texture) = upload.hosted.made() else { continue };
@@ -9299,9 +9294,7 @@ impl Host {
                             list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
                         }
                     }
-                    if !to_read.is_empty() {
-                        list.ResourceBarrier(&to_read);
-                    }
+                    barriers.record(&list, textures.iter().map(|&(_, t)| (t, D3D12_RESOURCE_STATE_COPY_DEST, read)));
                     crate::cardzones::layer_close(&list);
                     crate::submitzones::host(|| -> windows::core::Result<()> {
                         list.Close()?;
@@ -9383,7 +9376,7 @@ impl Host {
                 return Some(i);
             }
             let texture = hosted.texture(crate::texevents::Maker::Drain)?.clone();
-            let state = if hosted.ready() { hosted.rest() } else { D3D12_RESOURCE_STATE_COPY_DEST };
+            let state = if hosted.ready() { hosted.rest() } else { host()?.hosted_initial() };
             let i = seen.len();
             seen.push(Seen { hosted: hosted.clone(), texture, state });
             if let Some(map) = seen_idx.as_mut() {
@@ -9467,14 +9460,10 @@ impl Host {
         let sent = unsafe {
             (|| -> windows::core::Result<()> {
                 let mut states: Vec<D3D12_RESOURCE_STATES> = seen.iter().map(|s| s.state).collect();
-                let mut d3d_barriers: Vec<D3D12_RESOURCE_BARRIER> = Vec::new();
+                let mut d3d_barriers = HostedBarriers::new(self);
                 emit_mips_waves(&mut states, &steps, |barriers, wave_steps| {
                     if !barriers.is_empty() {
-                        d3d_barriers.clear();
-                        d3d_barriers.extend(
-                            barriers.iter().map(|&(i, before, after)| transition(&seen[i].texture, before, after)),
-                        );
-                        list.ResourceBarrier(&d3d_barriers);
+                        d3d_barriers.record(&list, barriers.iter().map(|&(i, a, b)| (&seen[i].texture, a, b)));
                     }
                     for &s_idx in wave_steps {
                         match (&steps[s_idx], &ops[step_ops[s_idx]]) {
@@ -9512,17 +9501,7 @@ impl Host {
                         }
                     }
                 });
-                d3d_barriers.clear();
-                for (i, s) in seen.iter().enumerate() {
-                    let rest = s.hosted.rest();
-                    if states[i] != rest {
-                        d3d_barriers.push(transition(&s.texture, states[i], rest));
-                        states[i] = rest;
-                    }
-                }
-                if !d3d_barriers.is_empty() {
-                    list.ResourceBarrier(&d3d_barriers);
-                }
+                d3d_barriers.record(&list, seen.iter().zip(states).map(|(s, at)| (&s.texture, at, s.hosted.rest())));
                 crate::cardzones::layer_close(&list);
                 crate::submitzones::host(|| -> windows::core::Result<()> {
                     list.Close()?;
@@ -13226,6 +13205,10 @@ impl HostList {
             }
             from
         };
+        if copy.shared_read_layout {
+            crate::barriers::on_title(self, &[], &[crate::barriers::hosted(&copy.texture, from, to)]);
+            return;
+        }
         let barrier = transition(&copy.texture, D3D12_RESOURCE_STATES(from as i32), D3D12_RESOURCE_STATES(to as i32));
         // SAFETY: an open list and a live texture.
         unsafe { self.list.ResourceBarrier(&[barrier]) };
@@ -13238,13 +13221,19 @@ impl HostList {
             return;
         }
         let away = std::mem::take(&mut *self.away.lock().unwrap_or_else(|e| e.into_inner()));
-        let barriers: Vec<D3D12_RESOURCE_BARRIER> = away
-            .iter()
-            .filter_map(|(copy, state)| {
-                let rest = copy.rest()?;
-                Some(transition(&copy.texture, D3D12_RESOURCE_STATES(*state as i32), D3D12_RESOURCE_STATES(rest as i32)))
-            })
-            .collect();
+        let mut barriers = Vec::new();
+        let mut shared = Vec::new();
+        for (copy, state) in &away {
+            let Some(rest) = copy.rest() else { continue };
+            if copy.shared_read_layout {
+                shared.push(crate::barriers::hosted(&copy.texture, *state, rest));
+            } else {
+                barriers.push(transition(&copy.texture, D3D12_RESOURCE_STATES(*state as i32), D3D12_RESOURCE_STATES(rest as i32)));
+            }
+        }
+        if !shared.is_empty() {
+            crate::barriers::on_title(self, &[], &shared);
+        }
         if !barriers.is_empty() {
             // SAFETY: an open list and live textures (`away`).
             unsafe { self.list.ResourceBarrier(&barriers) };
@@ -20370,7 +20359,51 @@ enum MipsStep {
     Copy { from: usize, into: usize },
 }
 
+/// Texture event and mip uploads always run on DIRECT. Their views can
+/// be reached on COMPUTE through the heap, even without a named resource
+/// use on the consuming list. Select one API per texture at creation.
+enum HostedBarriers {
+    Legacy(Vec<D3D12_RESOURCE_BARRIER>),
+    Shared(Vec<crate::barriers::Texture>),
+}
+
+impl HostedBarriers {
+    fn new(host: &Host) -> Self {
+        if host.shared_host_textures() { Self::Shared(Vec::new()) } else { Self::Legacy(Vec::new()) }
+    }
+
+    fn record<'a>(
+        &mut self, list: &ID3D12GraphicsCommandList,
+        changes: impl Iterator<Item = (&'a ID3D12Resource, D3D12_RESOURCE_STATES, D3D12_RESOURCE_STATES)>,
+    ) {
+        let changes = changes.filter(|(_, a, b)| a != b);
+        match self {
+            Self::Legacy(batch) => {
+                batch.clear();
+                batch.extend(changes.map(|(t, a, b)| transition(t, a, b)));
+                if !batch.is_empty() {
+                    // SAFETY: the open upload list holds these textures through retirement.
+                    unsafe { list.ResourceBarrier(batch) };
+                }
+            }
+            Self::Shared(batch) => {
+                batch.clear();
+                batch.extend(changes.map(|(t, a, b)| crate::barriers::hosted(t, a.0 as u32, b.0 as u32)));
+                crate::barriers::record_textures(list, batch);
+            }
+        }
+    }
+}
+
 impl Host {
+    pub(crate) fn shared_host_textures(&self) -> bool {
+        self.native.is_some()
+    }
+
+    pub(crate) fn hosted_initial(&self) -> D3D12_RESOURCE_STATES {
+        if self.shared_host_textures() { D3D12_RESOURCE_STATE_COMMON } else { D3D12_RESOURCE_STATE_COPY_DEST }
+    }
+
     pub(crate) fn independent_mips(&self) -> bool {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         self.native.is_some() && *ON.get_or_init(|| larp_core::switch::on("LARP_ASYNC_MIP_UPLOADS"))
