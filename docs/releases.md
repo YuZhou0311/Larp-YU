@@ -2,21 +2,21 @@
 
 Releases are published on [GitHub Releases](https://github.com/YuZhou0311/Larp-YU/releases).
 
-## Windows x64 · v1.3.0-yu.3
+## Windows x64 · v1.3.0-yu.4
 
 | Download | Contents |
 |---|---|
-| [FULL](https://github.com/YuZhou0311/Larp-YU/releases/download/v1.3.0-yu.3/larp-yu-v1.3.0-yu.3-windows-x64-FULL.zip) | First install. Includes the executable, shaders, Windows support libraries, D3D12, DLSS, FSR, P5 support and the two launchers. You supply the game files. |
-| [UPDATE](https://github.com/YuZhou0311/Larp-YU/releases/download/v1.3.0-yu.3/larp-yu-v1.3.0-yu.3-windows-x64-UPDATE.zip) | Upgrade from yu.2. Includes the executable, replacement shaders, launchers, P5 support, documentation and notices. Requires the existing Windows runtime libraries. |
-| [SHA256SUMS.txt](https://github.com/YuZhou0311/Larp-YU/releases/download/v1.3.0-yu.3/SHA256SUMS.txt) | SHA-256 of each ZIP. Use `Get-FileHash -Algorithm SHA256` on the downloaded file. |
+| [FULL](https://github.com/YuZhou0311/Larp-YU/releases/download/v1.3.0-yu.4/larp-yu-v1.3.0-yu.4-windows-x64-FULL.zip) | First install. Includes the executable, shaders, Windows support libraries, D3D12, DLSS, FSR, P5 support and three launchers. You supply the game files. |
+| [UPDATE](https://github.com/YuZhou0311/Larp-YU/releases/download/v1.3.0-yu.4/larp-yu-v1.3.0-yu.4-windows-x64-UPDATE.zip) | Upgrade from yu.3. Includes the executable, replacement shaders, launchers, P5 support, documentation and notices. Requires the existing Windows runtime libraries. |
+| [SHA256SUMS.txt](https://github.com/YuZhou0311/Larp-YU/releases/download/v1.3.0-yu.4/SHA256SUMS.txt) | SHA-256 of each ZIP. Use `Get-FileHash -Algorithm SHA256` on the downloaded file. |
 
 Both ZIPs have a top-level `Larp\` folder. Close the game first. Merge that folder into the existing installation without creating a second `Larp\` level. Back up customized launch scripts before updating. UPDATE leaves `data\`, `cache\`, `game-dir.txt`, `controls.ini` and `options.ini` intact. The optional xess-cuda and Streamline components are separate downloads.
 
-Start `series-s.cmd` or `series-x.cmd`. Supply your game directory if prompted, wait for pipeline preparation, then press A or Enter. Both modes share F10 settings and saves. [Full setup instructions](setup-and-quickstart.md).
+Start `series-s.cmd` or `series-x.cmd` for your saved settings. Choose `series-x-4k.cmd` on NVIDIA RTX for Series X at 3840×2160 with DLSS Performance, RR F, frame generation off and native compute. Supply your game directory if prompted, wait for pipeline preparation, then press A or Enter. Both modes share F10 settings and saves. [Full setup instructions](setup-and-quickstart.md).
 
 ## Cache impact
 
-**FULL compared with v1.3.0-yu.2** for both downloads. Keep your cache folder. Shader translation and replacement programs changed, so the first launch can take longer.
+**NONE compared with v1.3.0-yu.3** for both downloads. Keep your cache folder. Shader translation and replacement programs are unchanged.
 
 Since **v1.1.7 (PR #376)**, native Windows pipeline blobs are stored per adapter, driver version, and PIX mode (`cache\pipelines\blobs-windows-v1-<adapter>-<driver>-plain`), so driver updates automatically start a clean cache folder without colliding with older driver blobs. You can also relocate `cache\pipelines` to another drive with `LARP_PIPELINE_CACHE_DIR` or `pipeline_cache_dir` in `settings.ini` (**#512**).
 

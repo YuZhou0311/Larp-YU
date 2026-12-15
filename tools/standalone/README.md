@@ -1,4 +1,12 @@
-# 日常试玩版
+# Larp-YU · Windows x64
+
+## Series X 4K 性能入口
+
+双击 `series-x-4k.cmd`。适用于支持 DLSS 光线重建的 NVIDIA 显卡。本次启动使用无边框 3840×2160、DLSS 性能档、RR 预设 F、关闭帧生成，基础帧率上限为 60。启用原生计算队列、异步纹理上传和自适应纹理保留。全局光照、反射、太阳阴影沿用 F10 的设置，实测时三项均为超高。
+
+该入口与常规入口共用存档和缓存。预设覆盖的选项在本次运行中只读。用常规入口可恢复之前保存的设置。此入口将 DirectStorage 磁盘缓存的新增写入限制在 10 GiB 容量内，保留已有缓存。
+
+## 常规入口
 
 双击 `series-x.cmd` 或 `series-s.cmd`。两个入口只切换主机型号，都运行 `bin\larp.exe`，共用本目录的 `data`、`cache` 和 `controls.ini`。首次启动时，粘贴含有 `game_scarlett_master.exe` 的文件夹路径。验证后保存在 `game-dir.txt`，升级时会沿用。如需片头，可在命令行传入 `-Intro`。
 
@@ -26,4 +34,4 @@
 
 ## 部署
 
-将这里的两个 CMD 和 `bin\launch.ps1` 复制到现有运行包的对应位置。首次安装可复制 `options.ini`，更新时保留原有流送预算。将同一次构建得到的 `target\release\larp.exe` 和完整的 `target\shader-replace` 目录配套放入 `bin`，保留运行库、游戏目录配置、按键配置、设置、存档及缓存。无需复制任何回放或测试脚本。
+将这里的三个 CMD 和 `bin\launch.ps1` 复制到现有运行包的对应位置。首次安装可复制 `options.ini`，更新时保留原有流送预算。将同一次构建得到的 `target\release\larp.exe` 和完整的 `target\shader-replace` 目录配套放入 `bin`，保留运行库、游戏目录配置、按键配置、设置、存档及缓存。无需复制任何回放或测试脚本。

@@ -14,45 +14,33 @@
 
 ---
 
-## v1.3.0-yu.3 · Windows x64
+## v1.3.0-yu.4 · Windows x64
 
-**[下载完整包](https://github.com/YuZhou0311/Larp-YU/releases/download/v1.3.0-yu.3/larp-yu-v1.3.0-yu.3-windows-x64-FULL.zip)** · **[下载更新包](https://github.com/YuZhou0311/Larp-YU/releases/download/v1.3.0-yu.3/larp-yu-v1.3.0-yu.3-windows-x64-UPDATE.zip)** · [SHA-256 校验](https://github.com/YuZhou0311/Larp-YU/releases/download/v1.3.0-yu.3/SHA256SUMS.txt) · [更新日志](CHANGELOG.md)
+**[下载完整包](https://github.com/YuZhou0311/Larp-YU/releases/download/v1.3.0-yu.4/larp-yu-v1.3.0-yu.4-windows-x64-FULL.zip)** · **[下载更新包](https://github.com/YuZhou0311/Larp-YU/releases/download/v1.3.0-yu.4/larp-yu-v1.3.0-yu.4-windows-x64-UPDATE.zip)** · [SHA-256 校验](https://github.com/YuZhou0311/Larp-YU/releases/download/v1.3.0-yu.4/SHA256SUMS.txt) · [更新日志](CHANGELOG.md)
 
-**首次安装**请下载 FULL，解压得到 `Larp\`。**已有 yu.2** 请退出游戏，把 UPDATE 内的 `Larp\` 与现有同名目录合并，确认程序位于 `Larp\bin\larp.exe`。更新包会替换启动脚本，若曾自行修改脚本请先备份。存档、设置、游戏路径和缓存均保留。
+**首次安装**请下载 FULL，解压得到 `Larp\`。**从 yu.3 升级**请退出游戏，把 UPDATE 内的 `Larp\` 与现有同名目录合并，确认程序位于 `Larp\bin\larp.exe`。曾自行修改启动脚本的用户请先备份。保留存档、设置、游戏路径和缓存。相对 yu.3 的着色器缓存影响为 **NONE**。
 
-> **缓存变更为 FULL**。与 yu.2 相比，本版更新了着色器翻译和替换程序。首次启动会自动重建受影响的缓存。请保留 `cache\`，等预加载完成后再按确认键。
+### 选择启动方式
 
-### 这次更新了什么
-
-| 变化 | 游戏中的表现 |
+| 启动入口 | 适用场景 |
 |---|---|
-| 车窗与水面反射 | 在 4K 输出、DLSS 性能档对应的网格上，错开相邻区域的反射射线采样，用当前帧的深度、法线和直接采样结果重建空缺。默认和最高全局光照均可使用。保留 RR F 和原有历史权重。 |
-| 渲染与管线预加载 | Render Graph 管理光线重建引导数据及部分后处理的执行顺序和资源回收。启动时优先准备曾造成等待的管线。 |
-| 画质控制 | 两个入口共用设置。F10 可修改分辨率、帧率、超分、光线重建、帧生成和 Reflex。取消测试版的 38 FPS 限制。 |
-| 手柄与键鼠 | 增加 Gamepad P5 的 USB 映射，保留键鼠自动切换。Xbox 与 PlayStation 手柄仍有原生输入路径。 |
-| 帧生成 | 提供 xess-cuda 后端选项。该选项需要另行安装兼容的 xess-cuda 与 Streamline 组件，切换后重启。常规 DLSS 和 FSR 运行库随完整包提供。 |
+| `series-x-4k.cmd` | NVIDIA RTX 的 Series X 性能预设。无边框 3840×2160、DLSS 性能档、光线重建 F、关闭帧生成，基础帧率上限 60。启用原生计算队列、异步纹理上传和自适应纹理保留。 |
+| `series-x.cmd` 或 `series-s.cmd` | 沿用 F10 保存的画质和帧生成设置。希望保留自选画质并试用新调度时，可运行 `series-x.cmd -NativeCompute -AdaptiveMips`。 |
+
+三个入口共用存档和缓存。4K 入口仅在本次运行覆盖预设选项。全局光照、反射、太阳阴影仍由 F10 控制，复现实测时请将三项设为超高。更多选项见[启动说明](tools/standalone/README.md)。
 
 ### 快速开始
 
-1. 运行 `series-x.cmd` 或 `series-s.cmd`。首次输入包含 `game_scarlett_master.exe` 的**文件夹**路径，回车确认。启动器会记住已验证的路径。
+1. 按上表选择启动入口。首次输入包含 `game_scarlett_master.exe` 的**文件夹**路径，回车确认。启动器会记住已验证的路径。
 2. 等待预加载完成，按手柄 A 或键盘 Enter 进入游戏。使用 P5 时请先连接手柄再启动。若想固定 Xbox 图标，可在关闭游戏后将 `data\7952987A\menu_style.ini` 的 `prompts` 设为 `xbox`。
 3. 按 F10 调画质。分辨率和光线重建在下次启动生效。S 与 X 会沿用同一份设置，切换主机模式后请核对输出分辨率。按 F9 查看帧率和显存。
 4. 流送预算默认由菜单控制。显存吃紧时可先尝试 Series S 或降低输出分辨率。若在 `options.ini` 中指定数字形式的 `stream_budget`，该值将优先于菜单。帧率请直接在 F10 调整。
 
 ### 画质与性能参考
 
-在 Ryzen 5 7500F、RTX 5070 12 GB 和 32 GB 内存上，使用 Series X、3840×2160 输出、DLSS 性能档、RR F、关闭帧生成。下表是反射改动前后的实机转向短测，沿用测试阶段的 38 FPS 上限。**对照版为反射改动前的 Graph 构建**，这些数据不能直接当作相对 yu.2 的整版性能变化。
+Ryzen 5 7500F、RTX 5070 12 GB、32 GB 内存。Series X 4K、DLSS 性能档、RR F、关闭帧生成，三项超高。在海边连续转视角的配对测试中，yu.3 到优化组合的平均帧率为 **24.83 → 26.60 FPS**，1% low 为 **20.20 → 21.09 FPS**。后续加入回读保护的版本在另一组测试中为 **26.51 FPS，1% low 20.99 FPS**。未验证全地图稳定 30 FPS。
 
-| 全局光照与场景 | 对照均帧 | 本版均帧 | 本版 1% low |
-|---|---:|---:|---:|
-| 默认 · 海边 | 35.76 | 35.50 | 34.16 |
-| 默认 · 停车场 | 36.60 | 37.24 | 31.91 |
-| 最高 · 海边 | 29.23 | 29.10 | 27.24 |
-| 最高 · 停车场 | 31.96 | 31.24 | 26.05 |
-
-重视帧率时建议从默认全局光照开始。最高档可提升反射网格分辨率，海边仍可能低于 30 FPS。水面高光仍能看到细颗粒，细枝倒影略软。不同天气、车流、视角和硬件都会影响结果。另一次 2560×1440、DLSS 质量档、关闭 RR 的 Series X 试玩中，作者机器的基础帧率通常在 30 FPS 以上。
-
-[反射测试与局限](docs/reflection-quality.zh-CN.md) · [渲染图与资源回收](docs/4k-render-graph.zh-CN.md) · [安装和存档迁移](docs/setup-and-quickstart.md) · [发布包选择](docs/releases.md) · [键鼠和手柄](docs/controls-and-input.md) · [按键示例](docs/controls.example.ini) · [环境变量](docs/environment-variables.md) · [故障排查](docs/troubleshooting-and-crashes.md) · [FAQ](docs/faq.md)
+[测试方法、阶段对照与限制](docs/4k-architecture.zh-CN.md) · [反射测试与局限](docs/reflection-quality.zh-CN.md) · [渲染图与资源回收](docs/4k-render-graph.zh-CN.md) · [安装和存档迁移](docs/setup-and-quickstart.md) · [发布包选择](docs/releases.md) · [键鼠和手柄](docs/controls-and-input.md) · [按键示例](docs/controls.example.ini) · [环境变量](docs/environment-variables.md) · [故障排查](docs/troubleshooting-and-crashes.md) · [FAQ](docs/faq.md)
 
 ### 常用热键
 

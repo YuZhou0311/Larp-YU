@@ -8,7 +8,7 @@
 
 To run your Xbox Series title on Windows, you need **two things**:
 1. **Your own unpacked Xbox Series game files folder** (legally obtained Xbox Series title files).
-2. **The full Larp-YU runtime folder** (which includes `series-s.cmd`, `series-x.cmd`, `options.ini`, `bin\larp.exe`, `bin\D3D12\`, `bin\dlss\`, `bin\fsr\`, and `bin\shader-replace\`).
+2. **The full Larp-YU runtime folder** (which includes `series-s.cmd`, `series-x.cmd`, `series-x-4k.cmd`, `options.ini`, `bin\larp.exe`, `bin\D3D12\`, `bin\dlss\`, `bin\fsr\`, and `bin\shader-replace\`).
 
 > [!WARNING]
 > **Download a `...-FULL.zip` release package (not "Source code (zip)")!**
@@ -21,6 +21,7 @@ Expected `Larp\` folder layout:
 Larp\
 ├── series-s.cmd
 ├── series-x.cmd
+├── series-x-4k.cmd
 ├── options.ini
 ├── controls.ini          (optional — see docs/controls.example.ini)
 ├── game-dir.txt          (created after the first folder prompt)
@@ -42,6 +43,8 @@ Larp\
 
 ### Step 1 — Point Larp-YU to your Xbox Series game files folder
 Start `series-x.cmd` or `series-s.cmd`. When prompted, paste the path to the **folder** containing `game_scarlett_master.exe`. The launcher validates the folder and saves its path to `game-dir.txt`. Existing valid paths are reused. Both launchers share saves and F10 settings, including any explicit output resolution.
+
+On NVIDIA RTX, `series-x-4k.cmd` selects the Series X 4K profile for this session. It uses borderless 3840×2160, DLSS Performance, RR F, frame generation off, a 60 FPS cap, native compute, asynchronous mip uploads and adaptive texture retention. To reproduce the [coast test](4k-architecture.zh-CN.md), set global illumination, reflections and directional shadows to Ultra in F10. The regular launchers restore your saved choices.
 
 ### Step 2 — Optional NVIDIA shader heap troubleshooting
 If you see a device removal error after loading, check the NVIDIA profile and the [troubleshooting guide](troubleshooting-and-crashes.md). Skip this step if your current profile works.
@@ -75,8 +78,8 @@ Since **v1.1.8 (#852)**, `larp.exe` automatically prefers high-performance hardw
 | **6 GB** (RTX 2060, 3060 Laptop, 4050 Laptop — *tight!*) | **`series-s.cmd`** | `stream_budget = 1500` | DLSS Performance, Texture Detail -2, close browsers/overlays |
 
 > [!NOTE]
-> **Do I always launch via `series-s.cmd` or `series-x.cmd`?**
-> Yes! Do **not** double-click `larp.exe` directly — `series-s.cmd` and `series-x.cmd` set `LARP_CACHE_DIR`, `LARP_DATA_DIR`, `LARP_DLSS_PATH`, and `LARP_FSR_PATH`. You can right-click `series-s.cmd` or `series-x.cmd` and click **Send to > Desktop (create shortcut)** for one-click launching.
+> **Do I always launch via a CMD file?**
+> Yes! Do **not** double-click `larp.exe` directly — all three launchers set `LARP_CACHE_DIR`, `LARP_DATA_DIR`, `LARP_DLSS_PATH`, and `LARP_FSR_PATH`. You can right-click `series-s.cmd` or `series-x.cmd` and click **Send to > Desktop (create shortcut)** for one-click launching.
 >
 > For a **Gamepad P5** in USB mode, connect it before launch. See the [P5 setup notes](controls-and-input.md#gamepad-p5).
 
@@ -95,7 +98,7 @@ Right after the counter reaches 100%, the title lands on its idle screen, which 
 
 - **Driver updates (v1.1.7+):** Native Windows pipeline caches are automatically scoped by adapter, driver version, and PIX mode (`cache\pipelines\blobs-windows-v1-<adapter>-<driver>-plain`, PR #376), so driver updates safely create a fresh folder without colliding with old blobs. You can delete older driver folders (or the legacy `cache\pipelines\blobs\` folder) to reclaim ~6 GB of disk space.
 - **Move pipeline cache to another drive (#512):** Set `LARP_PIPELINE_CACHE_DIR=D:\larp-pipelines` or add `pipeline_cache_dir = D:\larp-pipelines` in `data\7952987A\settings.ini`.
-- **Upgrading from yu.2** — Close the game, back up any customized launch scripts, then merge the UPDATE archive’s `Larp` directory with the existing one. Retain `data`, `cache`, `controls.ini`, `options.ini` and `game-dir.txt`. Set the frame-rate cap in F10. The old `options.ini` frame_rate entry is ignored.
+- **Upgrading from yu.3** — Close the game, back up any customized launch scripts, then merge the UPDATE archive’s `Larp` directory with the existing one. Retain `data`, `cache`, `controls.ini`, `options.ini` and `game-dir.txt`. Set the frame-rate cap in F10. The old `options.ini` frame_rate entry is ignored.
 - **Deleting `Larp\cache` never touches your saves** — saves always live in `Larp\data\`.
 
 ---
