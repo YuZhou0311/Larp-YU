@@ -2,6 +2,8 @@
 
 双击 `series-x.cmd` 启动 Series X，或双击 `series-s.cmd` 启动 Series S。画质、分辨率、超分、光线重建和帧生成均由 F10 控制。两个入口运行 `bin\larp.exe`，共用 `data`、`cache` 和 `controls.ini`。
 
+请使用已核验的发布包。两个 CMD 仅对本次启动的 PowerShell 进程指定执行策略，不修改用户或系统的长期设置。
+
 首次启动时，粘贴含有 `game_scarlett_master.exe` 的文件夹路径。验证后保存在 `game-dir.txt`，升级时会沿用。如需片头，可在命令行传入 `-Intro`。
 
 - F10 打开设置。分辨率、光线重建（RR）和部分帧生成后端需要重启后生效。切换 DLSS 档位时，游戏会重新创建部分渲染资源。

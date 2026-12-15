@@ -1,5 +1,5 @@
 @echo off
-powershell.exe -NoProfile -File "%~dp0bin\launch.ps1" %*
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0bin\launch.ps1" %*
 if errorlevel 1 (
     echo Launch failed. See logs\play.log and logs\stdout.log.
     pause

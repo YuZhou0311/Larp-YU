@@ -43,7 +43,9 @@ Larp\
 ### Step 1 — Point Larp-YU to your Xbox Series game files folder
 Start `series-x.cmd` or `series-s.cmd`. When prompted, paste the path to the **folder** containing `game_scarlett_master.exe`. The launcher validates the folder and saves its path to `game-dir.txt`. Existing valid paths are reused. Both launchers share saves and F10 settings, including any explicit output resolution.
 
-The Series X launcher in this source tree enables native compute, asynchronous mip uploads and adaptive texture retention on supported hardware. With the original yu.4 ZIP, use `series-x.cmd -NativeCompute -AdaptiveMips` for this scheduling mode. Adjust picture settings in F10. To reproduce the [coast test](4k-architecture.zh-CN.md), choose 3840×2160, DLSS Performance, RR F, frame generation off and Ultra global illumination, reflections and directional shadows.
+The Series X launcher enables native compute, asynchronous mip uploads and adaptive texture retention on supported hardware. Adjust picture settings in F10. To reproduce the [coast test](4k-architecture.zh-CN.md), choose 3840×2160, DLSS Performance, RR F, frame generation off and Ultra global illumination, reflections and directional shadows.
+
+If an older release stops with an unsigned script error, update both CMD files and `bin\launch.ps1` together from a verified package. Each launcher uses `-ExecutionPolicy Bypass` only for the [current PowerShell session](https://learn.microsoft.com/powershell/module/microsoft.powershell.core/about/about_powershell_exe?view=powershell-5.1#-executionpolicy). No system policy change or administrator rights are required. Managed devices still follow organizational policy.
 
 ### Step 2 — Optional NVIDIA shader heap troubleshooting
 If you see a device removal error after loading, check the NVIDIA profile and the [troubleshooting guide](troubleshooting-and-crashes.md). Skip this step if your current profile works.
@@ -97,7 +99,7 @@ Right after the counter reaches 100%, the title lands on its idle screen, which 
 
 - **Driver updates (v1.1.7+):** Native Windows pipeline caches are automatically scoped by adapter, driver version, and PIX mode (`cache\pipelines\blobs-windows-v1-<adapter>-<driver>-plain`, PR #376), so driver updates safely create a fresh folder without colliding with old blobs. You can delete older driver folders (or the legacy `cache\pipelines\blobs\` folder) to reclaim ~6 GB of disk space.
 - **Move pipeline cache to another drive (#512):** Set `LARP_PIPELINE_CACHE_DIR=D:\larp-pipelines` or add `pipeline_cache_dir = D:\larp-pipelines` in `data\7952987A\settings.ini`.
-- **Upgrading from yu.3** — Close the game, back up any customized launch scripts, then merge the UPDATE archive’s `Larp` directory with the existing one. Retain `data`, `cache`, `controls.ini`, `options.ini` and `game-dir.txt`. Set the frame-rate cap in F10. The old `options.ini` frame_rate entry is ignored.
+- **Upgrading from yu.3 or yu.4** — Close the game, back up any customized launch scripts, then merge the UPDATE archive’s `Larp` directory with the existing one. Retain `data`, `cache`, `controls.ini`, `options.ini` and `game-dir.txt`. Set the frame-rate cap in F10. The old `options.ini` frame_rate entry is ignored.
 - **Deleting `Larp\cache` never touches your saves** — saves always live in `Larp\data\`.
 
 ---

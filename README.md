@@ -14,20 +14,20 @@
 
 ---
 
-## v1.3.0-yu.4 · Windows x64
+## v1.3.0-yu.5 · Windows x64
 
-**[下载完整包](https://github.com/YuZhou0311/Larp-YU/releases/download/v1.3.0-yu.4/larp-yu-v1.3.0-yu.4-windows-x64-FULL.zip)** · **[下载更新包](https://github.com/YuZhou0311/Larp-YU/releases/download/v1.3.0-yu.4/larp-yu-v1.3.0-yu.4-windows-x64-UPDATE.zip)** · [SHA-256 校验](https://github.com/YuZhou0311/Larp-YU/releases/download/v1.3.0-yu.4/SHA256SUMS.txt) · [更新日志](CHANGELOG.md)
+**[下载完整包](https://github.com/YuZhou0311/Larp-YU/releases/download/v1.3.0-yu.5/larp-yu-v1.3.0-yu.5-windows-x64-FULL.zip)** · **[下载更新包](https://github.com/YuZhou0311/Larp-YU/releases/download/v1.3.0-yu.5/larp-yu-v1.3.0-yu.5-windows-x64-UPDATE.zip)** · [SHA-256 校验](https://github.com/YuZhou0311/Larp-YU/releases/download/v1.3.0-yu.5/SHA256SUMS.txt) · [更新日志](CHANGELOG.md)
 
-**首次安装**请下载 FULL，解压得到 `Larp\`。**从 yu.3 升级**请退出游戏，把 UPDATE 内的 `Larp\` 与现有同名目录合并，确认程序位于 `Larp\bin\larp.exe`。曾自行修改启动脚本的用户请先备份。保留存档、设置、游戏路径和缓存。相对 yu.3 的着色器缓存影响为 **NONE**。
+**首次安装**请下载 FULL，解压得到 `Larp\`。**从 yu.3 或 yu.4 升级**请退出游戏，把 UPDATE 内的 `Larp\` 与现有同名目录合并，确认程序位于 `Larp\bin\larp.exe`。曾自行修改启动脚本的用户请先备份。保留存档、设置、游戏路径和缓存。本次只更新启动器和说明，程序及着色器沿用 yu.4。缓存影响为 **NONE**。
 
 ### 选择启动方式
 
 | 启动入口 | 适用场景 |
 |---|---|
-| `series-x.cmd` | Series X。当前源码的启动器默认启用原生计算队列、异步纹理上传和自适应纹理保留。 |
+| `series-x.cmd` | Series X。默认启用原生计算队列、异步纹理上传和自适应纹理保留。 |
 | `series-s.cmd` | Series S。默认沿用 7 个录制线程。 |
 
-两个入口共用存档和缓存，画质与帧生成由 F10 控制。已发布的 yu.4 压缩包使用较早的启动器，运行 `series-x.cmd -NativeCompute -AdaptiveMips` 即可在保留自选画质的同时启用计算与纹理调度。更多选项见[启动说明](tools/standalone/README.md)。
+两个入口共用存档和缓存，分辨率、超分、光线重建和帧生成由 F10 控制。请从可信发布包启动。两个 CMD 仅为本次 PowerShell 会话指定执行策略，不修改系统设置。更多选项见[启动说明](tools/standalone/README.md)。
 
 ### 快速开始
 
