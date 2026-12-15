@@ -690,8 +690,8 @@ fn drain_held(all: bool) {
             // SAFETY: a live queue: one is freed and taken off the list
             // only with `RELEASING` held, which this pass holds
             // ([`release`]).
-            let held = unsafe { &(*(q as *const Queue)).held };
-            let mut held = lock(held);
+            let queue = unsafe { &*(q as *const Queue) };
+            let mut held = lock(&queue.held);
             loop {
                 let met = match held.first() {
                     None => break,
@@ -710,7 +710,17 @@ fn drain_held(all: bool) {
                     Some(_) => None,
                 };
                 match held.remove(0) {
-                    Held::Wait(..) => {}
+                    Held::Wait(fence, goal) => {
+                        // The second pass also drains ready fences. Distinguish
+                        // them from the ones still short of their target.
+                        if all && crate::host::timeline::on() {
+                            let observed = crate::fence::value(fence.as_this());
+                            if observed < goal {
+                                crate::host::timeline::push("forced_fence", crate::queues::for_kind(queue.kind),
+                                    [FRAMES.load(Ordering::Relaxed) + 1, goal, observed, held.len() as u64]);
+                            }
+                        }
+                    }
                     Held::Value(wait) => {
                         // The part behind the wait goes behind the write
                         // that meets it, on whichever host queue.
@@ -724,6 +734,12 @@ fn drain_held(all: bool) {
                         // Passed at a present without being met: what the
                         // queue stood at.
                         if all && met.is_none() {
+                            if crate::host::timeline::on() {
+                                let frame = FRAMES.load(Ordering::Relaxed) + 1;
+                                let [wanted, observed, flags] = wait.trace_sample();
+                                crate::host::timeline::push("forced_value", crate::queues::for_kind(queue.kind),
+                                    [frame, wanted, observed, flags]);
+                            }
                             static SEEN: AtomicU64 = AtomicU64::new(0);
                             if SEEN.fetch_add(1, Ordering::Relaxed) < 16 {
                                 tracing::warn!(
@@ -735,6 +751,10 @@ fn drain_held(all: bool) {
                         }
                     }
                     Held::Run(lists, order, after) => {
+                        if all && crate::host::timeline::on() {
+                            crate::host::timeline::push("forced_run", crate::queues::for_kind(queue.kind),
+                                [FRAMES.load(Ordering::Relaxed) + 1, order.len() as u64, after[0], after[1]]);
+                        }
                         // Diagnostics: the fed heap's check names the
                         // lists a released part (`crate::heapfeed::Released`).
                         #[cfg(feature = "diagnostics")]
@@ -765,9 +785,7 @@ fn drain_held(all: bool) {
                         {
                             // Not waited for: the host keeps the lists
                             // until they are settled.
-                            // SAFETY: a live queue, as above.
-                            let kind = unsafe { (*(q as *const Queue)).kind };
-                            host.execute_late(lists, order, crate::queues::for_kind(kind), after);
+                            host.execute_late(lists, order, crate::queues::for_kind(queue.kind), after);
                         } else {
                             let _ = after;
                             let ran = {

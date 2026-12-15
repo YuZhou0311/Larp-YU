@@ -3092,6 +3092,18 @@ impl ValueWait {
             .then(|| u64::from_le_bytes(raw))
     }
 
+    /// Re-sample after a forced drain decision, for tracing only. A concurrent
+    /// producer may have reached the target in the meantime. Bit 32 records a
+    /// successful read, bit 33 a match, bit 34 a masked comparison.
+    pub(crate) fn trace_sample(&self) -> [u64; 3] {
+        let now = self.now();
+        let flags = u64::from(self.comparison)
+            | (u64::from(now.is_some()) << 32)
+            | (u64::from(now.is_some_and(|v| self.holds_for(v))) << 33)
+            | (u64::from(self.mask.is_some()) << 34);
+        [self.reference, now.unwrap_or_default(), flags]
+    }
+
     /// Where the value waited for is: address and bytes.
     pub(crate) fn place(&self) -> (usize, usize) {
         (self.address as usize, if self.mask.is_some() { 4 } else { 8 })
@@ -3112,6 +3124,21 @@ impl ValueWait {
             _ => true,
         }
     }
+}
+
+#[test]
+fn wait_trace_distinguishes_a_late_match_from_an_unreadable_value() {
+    let word = 0x1000_0000_ffff_0007u64;
+    let wait = ValueWait {
+        address: std::ptr::addr_of!(word) as u64,
+        comparison: 7,
+        reference: 8,
+        mask: Some(255),
+    };
+    assert_eq!(wait.trace_sample(), [8, 0xffff_0007, (5 << 32) | 7]);
+    assert_eq!(ValueWait { reference: 7, ..wait }.trace_sample(), [7, 0xffff_0007, (7 << 32) | 7]);
+    assert_eq!(ValueWait { mask: None, ..wait }.trace_sample(), [8, word, (3 << 32) | 7]);
+    assert_eq!(ValueWait { address: 0, mask: None, ..wait }.trace_sample(), [8, 0, 7]);
 }
 
 fn wait_for(this: This, address: u64, comparison: u32, reference: u64, mask: Option<u32>) {

@@ -55,6 +55,7 @@ fn summary_event(name: &str) -> bool {
         | "rt_plan" | "rt_dependency" | "rt_batch" | "gpu_phase" | "gpu_cal" | "native"
         | "gpu_work" | "gpu_draw" | "gpu_miss"
         | "copy_gpu" | "copy_full" | "copy_issue"
+        | "forced_value" | "forced_fence" | "forced_run"
         | "rx_link" | "rx_gpu" | "rx_os" | "rx_driver" | "rx_cpu" | "rx_poll"
         | "present_gpu" | "cadence_full" | "display" | "refresh" | "display_error")
 }
@@ -142,6 +143,7 @@ mod tests {
         for event in ["present", "queued", "flip", "inline_begin", "inline_end", "idle_gap", "rt_plan",
             "tile_work", "copy_bytes", "gpu_cal", "gpu_phase", "gpu_work", "gpu_draw", "gpu_miss",
             "rx_link", "rx_gpu", "rx_os", "rx_driver", "rx_cpu", "rx_poll",
+            "forced_value", "forced_fence", "forced_run",
             "present_gpu", "display", "refresh",
             "display_error", "cadence_full"] {
             assert!(summary_event(event));
