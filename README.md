@@ -24,10 +24,10 @@
 
 | 启动入口 | 适用场景 |
 |---|---|
-| `series-x-4k.cmd` | NVIDIA RTX 的 Series X 性能预设。无边框 3840×2160、DLSS 性能档、光线重建 F、关闭帧生成，基础帧率上限 60。启用原生计算队列、异步纹理上传和自适应纹理保留。 |
-| `series-x.cmd` 或 `series-s.cmd` | 沿用 F10 保存的画质和帧生成设置。希望保留自选画质并试用新调度时，可运行 `series-x.cmd -NativeCompute -AdaptiveMips`。 |
+| `series-x.cmd` | Series X。当前源码的启动器默认启用原生计算队列、异步纹理上传和自适应纹理保留。 |
+| `series-s.cmd` | Series S。默认沿用 7 个录制线程。 |
 
-三个入口共用存档和缓存。4K 入口仅在本次运行覆盖预设选项。全局光照、反射、太阳阴影仍由 F10 控制，复现实测时请将三项设为超高。更多选项见[启动说明](tools/standalone/README.md)。
+两个入口共用存档和缓存，画质与帧生成由 F10 控制。已发布的 yu.4 压缩包使用较早的启动器，运行 `series-x.cmd -NativeCompute -AdaptiveMips` 即可在保留自选画质的同时启用计算与纹理调度。更多选项见[启动说明](tools/standalone/README.md)。
 
 ### 快速开始
 

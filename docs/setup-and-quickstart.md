@@ -8,7 +8,7 @@
 
 To run your Xbox Series title on Windows, you need **two things**:
 1. **Your own unpacked Xbox Series game files folder** (legally obtained Xbox Series title files).
-2. **The full Larp-YU runtime folder** (which includes `series-s.cmd`, `series-x.cmd`, `series-x-4k.cmd`, `options.ini`, `bin\larp.exe`, `bin\D3D12\`, `bin\dlss\`, `bin\fsr\`, and `bin\shader-replace\`).
+2. **The full Larp-YU runtime folder** (which includes `series-s.cmd`, `series-x.cmd`, `options.ini`, `bin\larp.exe`, `bin\D3D12\`, `bin\dlss\`, `bin\fsr\`, and `bin\shader-replace\`).
 
 > [!WARNING]
 > **Download a `...-FULL.zip` release package (not "Source code (zip)")!**
@@ -21,7 +21,6 @@ Expected `Larp\` folder layout:
 Larp\
 ├── series-s.cmd
 ├── series-x.cmd
-├── series-x-4k.cmd
 ├── options.ini
 ├── controls.ini          (optional — see docs/controls.example.ini)
 ├── game-dir.txt          (created after the first folder prompt)
@@ -44,7 +43,7 @@ Larp\
 ### Step 1 — Point Larp-YU to your Xbox Series game files folder
 Start `series-x.cmd` or `series-s.cmd`. When prompted, paste the path to the **folder** containing `game_scarlett_master.exe`. The launcher validates the folder and saves its path to `game-dir.txt`. Existing valid paths are reused. Both launchers share saves and F10 settings, including any explicit output resolution.
 
-On NVIDIA RTX, `series-x-4k.cmd` selects the Series X 4K profile for this session. It uses borderless 3840×2160, DLSS Performance, RR F, frame generation off, a 60 FPS cap, native compute, asynchronous mip uploads and adaptive texture retention. To reproduce the [coast test](4k-architecture.zh-CN.md), set global illumination, reflections and directional shadows to Ultra in F10. The regular launchers restore your saved choices.
+The Series X launcher in this source tree enables native compute, asynchronous mip uploads and adaptive texture retention on supported hardware. With the original yu.4 ZIP, use `series-x.cmd -NativeCompute -AdaptiveMips` for this scheduling mode. Adjust picture settings in F10. To reproduce the [coast test](4k-architecture.zh-CN.md), choose 3840×2160, DLSS Performance, RR F, frame generation off and Ultra global illumination, reflections and directional shadows.
 
 ### Step 2 — Optional NVIDIA shader heap troubleshooting
 If you see a device removal error after loading, check the NVIDIA profile and the [troubleshooting guide](troubleshooting-and-crashes.md). Skip this step if your current profile works.
@@ -79,7 +78,7 @@ Since **v1.1.8 (#852)**, `larp.exe` automatically prefers high-performance hardw
 
 > [!NOTE]
 > **Do I always launch via a CMD file?**
-> Yes! Do **not** double-click `larp.exe` directly — all three launchers set `LARP_CACHE_DIR`, `LARP_DATA_DIR`, `LARP_DLSS_PATH`, and `LARP_FSR_PATH`. You can right-click `series-s.cmd` or `series-x.cmd` and click **Send to > Desktop (create shortcut)** for one-click launching.
+> Yes! Do **not** double-click `larp.exe` directly — both launchers set `LARP_CACHE_DIR`, `LARP_DATA_DIR`, `LARP_DLSS_PATH`, and `LARP_FSR_PATH`. You can right-click `series-s.cmd` or `series-x.cmd` and click **Send to > Desktop (create shortcut)** for one-click launching.
 >
 > For a **Gamepad P5** in USB mode, connect it before launch. See the [P5 setup notes](controls-and-input.md#gamepad-p5).
 

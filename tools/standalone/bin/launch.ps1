@@ -1,6 +1,10 @@
 # Both console modes share the same copy of the game settings, saves and cache.
-param([switch]$SeriesS, [switch]$Intro, [switch]$NativeCompute, [switch]$AdaptiveMips, [switch]$Performance4K)
-if ($Performance4K -and $SeriesS) { throw "The 4K performance profile requires Series X." }
+param(
+    [switch]$SeriesS,
+    [switch]$Intro,
+    [switch]$NativeCompute = (-not $SeriesS),
+    [switch]$AdaptiveMips = (-not $SeriesS)
+)
 $ErrorActionPreference = 'Stop'
 $bin = $PSScriptRoot
 $here = Split-Path -Parent $bin
@@ -74,22 +78,11 @@ $env:LARP_ASYNC_PRESENT = '1'
 $env:LARP_PRESENT_FPS = '60'
 $env:LARP_FG_PRESENT_QUEUE = '0'
 $env:LARP_SUBRENDER_WORKERS = '7'
-if ($Performance4K) {
-    # Session-only overrides. Leave saved settings and streaming budgets alone.
-    $NativeCompute = $true
-    $AdaptiveMips = $true
-    $env:LARP_RESOLUTION = '3840x2160'
-    $env:LARP_DISPLAY_MODE = 'borderless'
-    $env:LARP_FRAME_RATE = '60'
-    $env:LARP_UPSCALER = 'dlss'
-    $env:LARP_UPSCALER_SCALE = 'performance'
-    $env:LARP_RR = 'on'
-    $env:LARP_RR_PRESET = 'f'
-    $env:LARP_FRAME_GENERATION = 'off'
-    $env:LARP_FRAME_GENERATOR = 'dlss'
+# Keep the Series X cache budget and wait for matching pipeline variants.
+# Resolution, upscaling, ray reconstruction and frame generation belong to F10.
+if (!$SeriesS) {
     $env:LARP_DSTORAGE_CACHE_GB = '10'
     $env:LARP_QUAD_VARIANT_WAIT = '1'
-    Write-Host 'Series X | 3840x2160 | DLSS Performance | RR F | Frame Generation Off'
 }
 if ($NativeCompute) {
     # With more than five workers the title cannot keep its async contexts.

@@ -12,7 +12,7 @@ Releases are published on [GitHub Releases](https://github.com/YuZhou0311/Larp-Y
 
 Both ZIPs have a top-level `Larp\` folder. Close the game first. Merge that folder into the existing installation without creating a second `Larp\` level. Back up customized launch scripts before updating. UPDATE leaves `data\`, `cache\`, `game-dir.txt`, `controls.ini` and `options.ini` intact. The optional xess-cuda and Streamline components are separate downloads.
 
-Start `series-s.cmd` or `series-x.cmd` for your saved settings. Choose `series-x-4k.cmd` on NVIDIA RTX for Series X at 3840×2160 with DLSS Performance, RR F, frame generation off and native compute. Supply your game directory if prompted, wait for pipeline preparation, then press A or Enter. Both modes share F10 settings and saves. [Full setup instructions](setup-and-quickstart.md).
+Start `series-s.cmd` or `series-x.cmd` for your saved settings. With the published yu.4 ZIP, use `series-x.cmd -NativeCompute -AdaptiveMips` to enable the optimized scheduling path while retaining F10 control. The [current source launcher](../tools/standalone) enables that path by default for Series X. Supply your game directory if prompted, wait for pipeline preparation, then press A or Enter. Both modes share F10 settings and saves. [Full setup instructions](setup-and-quickstart.md).
 
 ## Cache impact
 
