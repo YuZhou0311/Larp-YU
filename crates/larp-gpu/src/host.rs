@@ -10295,11 +10295,14 @@ impl Host {
                 list.Close()?;
                 let graphics = &self.queues[crate::queues::GRAPHICS];
                 graphics.ExecuteCommandLists(&[Some(list.cast::<ID3D12CommandList>()?)]);
-                graphics.Signal(fence, sent)?;
+                // Once submitted, returning None could drop the buffer and
+                // let the next reader reset an allocator still in flight.
+                graphics.Signal(fence, sent).unwrap_or_else(|e| fail(format_args!("could not signal a mip readback ({e})")));
                 self.card_sent(crate::queues::GRAPHICS);
-                fence.SetEventOnCompletion(sent, event)?;
+                fence.SetEventOnCompletion(sent, event)
+                    .unwrap_or_else(|e| fail(format_args!("could not arm a mip readback ({e})")));
                 let _waiting = larp_tracy::zone!("wait: the card (a level read back)");
-                wait_card(event, "a mip level read back");
+                wait_readback(event, fence, sent, "a mip level read back");
                 Ok(())
             })()
         };
@@ -10455,7 +10458,7 @@ impl Host {
                 self.card_sent(crate::queues::GRAPHICS);
                 fence.SetEventOnCompletion(sent, event)?;
                 let waiting = larp_tracy::zone!("wait: the card (card copies fetched)");
-                wait_card(event, "the relay's fetch");
+                wait_readback(event, &fence, sent, "the relay's fetch");
                 drop(waiting);
                 Ok(after)
             })()
@@ -10887,7 +10890,7 @@ impl Host {
                     let value = self.signal(submitted, crate::queues::GRAPHICS)?;
                     self.fences[crate::queues::GRAPHICS].SetEventOnCompletion(value, self.event)?;
                     let was_working = working(false);
-                    wait_card(self.event, "a submission waited for at once");
+                    wait_readback(self.event, &self.fences[crate::queues::GRAPHICS], value, "a submission waited for at once");
                     stood(waiting);
                     working(was_working);
                     Ok(())
@@ -15192,6 +15195,21 @@ fn wait_card(event: HANDLE, what: &'static str) {
         let _ = what;
         // SAFETY: an event of ours.
         unsafe { WaitForSingleObject(event, INFINITE) };
+    }
+}
+
+/// These copies run after any check on the original submission. Removal
+/// also wakes a D3D12 fence event, and a failed wait can return early.
+/// Check the copy's own fence before reading or reusing its resources.
+fn wait_readback(event: HANDLE, fence: &ID3D12Fence, target: u64, what: &'static str) {
+    wait_card(event, what);
+    // SAFETY: plain query on the fence held for this readback.
+    let done = unsafe { fence.GetCompletedValue() };
+    if done == u64::MAX {
+        fail(format_args!("device removed while waiting for {what}"));
+    }
+    if done < target {
+        fail(format_args!("wait for {what} returned early (fence {done}, expected {target})"));
     }
 }
 
